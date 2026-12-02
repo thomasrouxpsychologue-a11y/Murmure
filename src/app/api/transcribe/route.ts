@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
 import { materializeAudioFile } from "../../../lib/audio-file";
-import { REQUEST_MAX_BYTES } from "../../../lib/audio-limits";
+import { WHISPER_MAX_BYTES } from "../../../lib/audio-limits";
 import {
   hasOpenAiKey,
   maxAudioBytes,
@@ -46,7 +46,7 @@ export async function POST(request: Request) {
     }
     if (raw.size > maxAudioBytes()) {
       return jsonError(
-        `Partie trop volumineuse (max ~${Math.round(REQUEST_MAX_BYTES / (1024 * 1024))} Mo par envoi). Murmure doit découper le fichier côté appareil.`,
+        `Fichier trop volumineux pour Whisper (max ${Math.round(WHISPER_MAX_BYTES / (1024 * 1024))} Mo). Les fichiers plus lourds sont découpés automatiquement.`,
         413,
       );
     }

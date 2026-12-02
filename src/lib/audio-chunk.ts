@@ -4,11 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { extensionFromName, mimeForAudio, safeAudioFileName } from "./audio-file";
-import {
-  LONG_AUDIO_SECONDS,
-  REQUEST_MAX_BYTES,
-  SEGMENT_SECONDS,
-} from "./audio-limits";
+import { REQUEST_MAX_BYTES, SEGMENT_SECONDS, WHISPER_MAX_BYTES } from "./audio-limits";
 import { chunkWavBytes } from "./wav-split";
 
 export {
@@ -18,6 +14,7 @@ export {
   SEGMENT_SECONDS,
   UPLOAD_MAX_BYTES,
   WHISPER_CHUNK_BYTES,
+  WHISPER_MAX_BYTES,
 } from "./audio-limits";
 
 const execFileAsync = promisify(execFile);
@@ -37,28 +34,6 @@ export async function hasFfmpeg(): Promise<boolean> {
 
 function isWavLike(name: string, type: string): boolean {
   return /\.wav$/i.test(name) || type.includes("wav") || type.includes("wave");
-}
-
-async function probeDurationSeconds(inputPath: string): Promise<number | null> {
-  try {
-    const { stdout } = await execFileAsync(
-      "ffprobe",
-      [
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        inputPath,
-      ],
-      { timeout: 30_000 },
-    );
-    const n = Number.parseFloat(String(stdout).trim());
-    return Number.isFinite(n) && n > 0 ? n : null;
-  } catch {
-    return null;
-  }
 }
 
 /** @deprecated use chunkWavBytes — kept for Node Buffer callers. */
@@ -119,34 +94,21 @@ async function chunkWithFfmpeg(file: File): Promise<File[]> {
   }
 }
 
-async function shouldSplit(file: File): Promise<boolean> {
-  if (file.size > REQUEST_MAX_BYTES) return true;
-  if (!(await hasFfmpeg())) return file.size > REQUEST_MAX_BYTES;
-
-  const dir = await fs.mkdtemp(join(tmpdir(), "murmure-probe-"));
-  const ext = extensionFromName(file.name) || "bin";
-  const inputPath = join(dir, `probe.${ext}`);
-  try {
-    const bytes = Buffer.from(await file.arrayBuffer());
-    await fs.writeFile(inputPath, bytes);
-    const duration = await probeDurationSeconds(inputPath);
-    if (duration != null && duration > LONG_AUDIO_SECONDS) return true;
-    return file.size > REQUEST_MAX_BYTES;
-  } finally {
-    await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
+/** Split only above Whisper’s 25 Mo cap — never under. */
+function shouldSplit(file: File): boolean {
+  return file.size > WHISPER_MAX_BYTES;
 }
 
 /**
- * Returns one or more short files for Whisper.
- * Splits by size OR duration (long Plaud mp3s crash the host on a single call).
+ * Returns one or more files for Whisper.
+ * Files ≤ 25 Mo are never split.
  */
 export async function prepareWhisperParts(file: File): Promise<{
   parts: File[];
   chunked: boolean;
   method: "none" | "ffmpeg" | "wav";
 }> {
-  if (!(await shouldSplit(file))) {
+  if (!shouldSplit(file)) {
     return { parts: [file], chunked: false, method: "none" };
   }
 
@@ -159,7 +121,7 @@ export async function prepareWhisperParts(file: File): Promise<{
   const type = mimeForAudio(name, file.type);
   if (isWavLike(name, type)) {
     const buf = new Uint8Array(await file.arrayBuffer());
-    const chunks = chunkWavBytes(buf, REQUEST_MAX_BYTES);
+    const chunks = chunkWavBytes(buf, WHISPER_MAX_BYTES);
     const parts = chunks.map(
       (c, i) =>
         new File([c], `part-${String(i + 1).padStart(3, "0")}.wav`, {
@@ -169,7 +131,6 @@ export async function prepareWhisperParts(file: File): Promise<{
     return { parts, chunked: parts.length > 1, method: "wav" };
   }
 
-  // No ffmpeg + compressed audio: only if already under per-request max.
   if (file.size <= REQUEST_MAX_BYTES) {
     return { parts: [file], chunked: false, method: "none" };
   }
