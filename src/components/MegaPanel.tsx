@@ -55,68 +55,20 @@ export function MegaPanel({
   const [audios, setAudios] = useState<MegaAudioItem[]>([]);
   const [conn, setConn] = useState<MegaConn>({ state: "checking" });
 
-  const probeSession = useCallback(async (): Promise<boolean> => {
-    setConn({ state: "checking" });
-    try {
-      const res = await fetch("/api/mega/status", { cache: "no-store" });
-      const data = (await res.json()) as {
-        megaReady?: boolean;
-        ready?: boolean;
-        code?: string;
-        message?: string;
-        error?: string | null;
-        emailHint?: string | null;
-        secretsUrl?: string;
-        megaConfigured?: boolean;
-      };
-      const ready = Boolean(data.megaReady ?? data.ready);
-      if (ready) {
-        setConn({
-          state: "ready",
-          code: data.code,
-          message: data.message || "Session MEGA ouverte.",
-          emailHint: data.emailHint,
-          secretsUrl: data.secretsUrl || DEFAULT_SECRETS_URL,
-        });
-        onMegaSession?.(true);
-        return true;
-      }
-      const configured = data.megaConfigured ?? megaConfigured;
-      setConn({
-        state: configured ? "fail" : "missing",
-        code: data.code,
-        message:
-          data.error ||
-          data.message ||
-          "Login MEGA refusé. Vérifiez les secrets Cursor.",
-        emailHint: data.emailHint,
-        secretsUrl: data.secretsUrl || DEFAULT_SECRETS_URL,
-      });
-      onMegaSession?.(false);
-      return false;
-    } catch {
-      setConn({
-        state: megaConfigured ? "fail" : "missing",
-        message: "Impossible de vérifier la session MEGA.",
-        secretsUrl: DEFAULT_SECRETS_URL,
-      });
-      onMegaSession?.(false);
-      return false;
-    }
-  }, [megaConfigured, onMegaSession]);
-
   const loadAudios = useCallback(async () => {
     setBusy("list");
     setMsg(null);
+    setConn({ state: "checking" });
+    setAudios([]);
+    setFolder(null);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 28_000);
     try {
-      const ok = await probeSession();
-      if (!ok) {
-        setAudios([]);
-        setFolder(null);
-        return;
-      }
-      // from=root : liste depuis la racine — pas de navigation dossier, MEGA_AUDIO_FOLDER non requis.
-      const res = await fetch("/api/mega/audio?from=root", { cache: "no-store" });
+      // One MEGA login via list (avoids double probe that can hang).
+      const res = await fetch("/api/mega/audio?from=root", {
+        cache: "no-store",
+        signal: controller.signal,
+      });
       const data = (await res.json()) as {
         error?: string;
         folder?: string;
@@ -126,6 +78,12 @@ export function MegaPanel({
       if (!res.ok) {
         throw new Error(data.error || "Liste MEGA impossible");
       }
+      setConn({
+        state: "ready",
+        message: "Session MEGA ouverte.",
+        secretsUrl: DEFAULT_SECRETS_URL,
+      });
+      onMegaSession?.(true);
       setFolder(data.folder ?? "/ (racine)");
       setAudios(data.files ?? []);
       if (data.warning) {
@@ -140,22 +98,28 @@ export function MegaPanel({
         );
       }
     } catch (err) {
-      const text = err instanceof Error ? err.message : "Erreur MEGA.";
+      const aborted =
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof Error && err.name === "AbortError");
+      const text = aborted
+        ? "Login MEGA trop long (délai dépassé). Souvent : mauvais mot de passe, 2FA active, ou réseau. Corrigez Secrets Cursor puis réessayez."
+        : err instanceof Error
+          ? err.message
+          : "Erreur MEGA.";
       setMsg(text);
       setAudios([]);
-      // Login-ish failures → demote status
-      if (/Login MEGA|Secrets Cursor|2FA|refus/i.test(text)) {
-        setConn({
-          state: "fail",
-          message: text,
-          secretsUrl: DEFAULT_SECRETS_URL,
-        });
-        onMegaSession?.(false);
-      }
+      setFolder(null);
+      setConn({
+        state: megaConfigured ? "fail" : "missing",
+        message: text,
+        secretsUrl: DEFAULT_SECRETS_URL,
+      });
+      onMegaSession?.(false);
     } finally {
+      window.clearTimeout(timer);
       setBusy(null);
     }
-  }, [onMegaSession, probeSession]);
+  }, [megaConfigured, onMegaSession]);
 
   useEffect(() => {
     void loadAudios();

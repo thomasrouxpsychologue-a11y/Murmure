@@ -136,6 +136,24 @@ export class MegaAuthError extends Error {
   }
 }
 
+const MEGA_LOGIN_TIMEOUT_MS = 22_000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => Error): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(onTimeout()), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 export async function openMegaStorage(): Promise<Storage> {
   const email = process.env.MEGA_EMAIL?.trim();
   const password = process.env.MEGA_PASSWORD?.trim();
@@ -151,13 +169,22 @@ export async function openMegaStorage(): Promise<Storage> {
     keepalive: false,
   });
   try {
-    await storage.ready;
+    await withTimeout(
+      storage.ready,
+      MEGA_LOGIN_TIMEOUT_MS,
+      () =>
+        new MegaAuthError(
+          "network",
+          "Login MEGA trop long (délai dépassé). Vérifiez le réseau, le mot de passe, ou une 2FA active — puis réessayez.",
+        ),
+    );
   } catch (err) {
+    if (err instanceof MegaAuthError) throw err;
     const { code, message } = classifyMegaLoginError(err);
     throw new MegaAuthError(code, message);
   }
   try {
-    await storage.reload(true);
+    await withTimeout(storage.reload(true), 12_000, () => new Error("reload-timeout"));
   } catch {
     // tree from ready is still usable
   }
