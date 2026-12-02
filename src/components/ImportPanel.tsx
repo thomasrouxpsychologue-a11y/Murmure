@@ -58,7 +58,7 @@ export function ImportPanel({
         value={reportKind || DEFAULT_REPORT_KIND}
         onChange={onReportKindChange}
         disabled={busy}
-        legend="Avant import — type de compte rendu"
+        legend="Plan pour ChatGPT (après le texte brut)"
       />
 
       <button

@@ -200,14 +200,15 @@ export async function chatReportMarkdown(opts: {
         {
           role: "system",
           content: [
-            `Tu rédiges un « ${opts.label} » en Markdown français, à partir d’une transcription.`,
+            `Tu es le rédacteur de Murmure. On t’envoie le TEXTE BRUT d’une retranscription.`,
+            `Tu proposes un résultat d’écriture : « ${opts.label} » en Markdown français.`,
             "Règles :",
             "- Réponds UNIQUEMENT en Markdown, sans préambule ni fences.",
             `- Commence par « # ${opts.label} ».`,
             "- Puis exactement ces sections H2, dans cet ordre, chacune remplie :",
             sectionList,
             "- Utilise des listes à puces quand c’est clair ; phrases courtes, ton professionnel.",
-            "- Si une info manque dans la transcription, écris « Non précisé dans l’audio » (ne pas inventer).",
+            "- Si une info manque dans le texte brut, écris « Non précisé dans l’audio » (ne pas inventer).",
             "- N’ajoute pas d’autres sections H2.",
           ].join("\n"),
         },
@@ -216,7 +217,7 @@ export async function chatReportMarkdown(opts: {
           content: [
             opts.title?.trim() ? `Titre : ${opts.title.trim()}` : "Titre : Note",
             "",
-            "Transcription :",
+            "Texte brut (retranscription) :",
             opts.transcript.slice(0, 14000),
           ].join("\n"),
         },

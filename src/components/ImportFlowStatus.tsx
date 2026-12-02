@@ -14,13 +14,14 @@ export type ImportPhase =
       background?: boolean;
       note?: string;
     }
-  | { kind: "summary"; fileName: string }
+  | { kind: "write"; fileName: string; planLabel?: string }
   | {
       kind: "done";
       fileName: string;
       demo?: boolean;
       chunked?: boolean;
       parts?: number;
+      reportLabel?: string;
     }
   | { kind: "error"; fileName?: string; reason: string };
 
@@ -30,30 +31,43 @@ type Props = {
 
 const STEPS = [
   { id: "file_ok", label: "Fichier" },
-  { id: "verify", label: "Vérification" },
-  { id: "transcribe", label: "Transcription" },
+  { id: "transcribe", label: "Texte brut" },
+  { id: "write", label: "Rédaction" },
+  { id: "done", label: "Résultat" },
 ] as const;
+
+function uiStepIndex(phase: ImportPhase): number {
+  switch (phase.kind) {
+    case "idle":
+      return -1;
+    case "file_ok":
+    case "verify":
+      return 0;
+    case "transcribe":
+      return 1;
+    case "write":
+      return 2;
+    case "done":
+      return 3;
+    case "error":
+      return 1;
+  }
+}
 
 function stepState(
   phase: ImportPhase,
   id: (typeof STEPS)[number]["id"],
 ): "todo" | "active" | "done" | "error" {
   if (phase.kind === "idle") return "todo";
+  const thisIdx = STEPS.findIndex((s) => s.id === id);
   if (phase.kind === "error") {
     if (id === "file_ok" && phase.fileName) return "done";
-    if (id === "verify" && phase.fileName) return "done";
     return id === "transcribe" ? "error" : "todo";
   }
-  const order = ["file_ok", "verify", "transcribe", "summary", "done"] as const;
-  const idx = order.indexOf(
-    phase.kind === "summary" || phase.kind === "done" ? "transcribe" : phase.kind,
-  );
-  const stepIdx = order.indexOf(id);
-  if (phase.kind === "done" || phase.kind === "summary") {
-    return "done";
-  }
-  if (stepIdx < idx) return "done";
-  if (stepIdx === idx) return "active";
+  if (phase.kind === "done") return "done";
+  const uiIdx = uiStepIndex(phase);
+  if (thisIdx < uiIdx) return "done";
+  if (thisIdx === uiIdx) return "active";
   return "todo";
 }
 
@@ -89,31 +103,39 @@ export function ImportFlowStatus({ phase }: Props) {
           phase.note ||
           "Écran verrouillé ou onglet en arrière-plan. La transcription reprendra sans erreur à la réouverture.";
       } else if (phase.parts && phase.parts > 1 && phase.part) {
-        headline = `Transcription — partie ${phase.part} / ${phase.parts}`;
+        headline = `Texte brut — partie ${phase.part} / ${phase.parts}`;
         detail =
           phase.note ||
-          "Fichier volumineux : chaque partie est transcrite, puis le texte est reconstitué.";
+          "Retranscription Whisper : le texte brut sera ensuite envoyé à ChatGPT.";
       } else if (phase.chunking) {
-        headline = "Transcription en cours…";
+        headline = "Retranscription en cours…";
         detail =
           phase.note ||
-          "Fichier volumineux : découpage automatique, puis reconstitution du texte.";
+          "Découpage automatique, puis reconstitution du texte brut.";
       } else {
-        headline = "Transcription en cours…";
+        headline = "Retranscription → texte brut…";
         detail =
-          phase.note || "Envoi à Whisper — cela peut prendre une minute.";
+          phase.note ||
+          "Whisper produit le texte brut — ensuite ChatGPT rédige selon le plan.";
       }
       break;
-    case "summary":
-      headline = "Résumé en cours…";
-      detail = phase.fileName;
+    case "write":
+      headline = phase.planLabel
+        ? `Rédaction « ${phase.planLabel} »…`
+        : "Rédaction ChatGPT…";
+      detail =
+        "Le texte brut est envoyé à ChatGPT, qui rédige selon le plan choisi.";
       break;
     case "done":
-      headline = phase.demo ? "Note créée (mode démo)" : "Transcription terminée";
+      headline = phase.demo
+        ? "Résultat proposé (mode démo)"
+        : phase.reportLabel
+          ? `Résultat proposé — ${phase.reportLabel}`
+          : "Résultat proposé";
       detail =
         phase.chunked && phase.parts && phase.parts > 1
-          ? `${phase.fileName} — texte reconstitué depuis ${phase.parts} parties.`
-          : phase.fileName;
+          ? `${phase.fileName} — texte brut reconstitué (${phase.parts} parties), puis rédaction.`
+          : `${phase.fileName} — Murmure propose le compte rendu ci-dessous.`;
       break;
     case "error":
       headline = "Échec de l’import";
