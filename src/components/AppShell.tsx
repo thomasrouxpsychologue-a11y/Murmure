@@ -10,6 +10,7 @@ import {
   prepareClientWhisperParts,
   shouldClientSplit,
   UPLOAD_MAX_BYTES,
+  CHUNK_PART_BYTES,
   WHISPER_MAX_BYTES,
 } from "../lib/client-audio-chunk";
 import {
@@ -129,7 +130,7 @@ export function AppShell() {
           kind: "verify",
           fileName: label,
           note: split
-            ? "Fichier > 25 Mo : découpage automatique avant envoi…"
+            ? "Fichier > 25 Mo : découpage en morceaux d’environ 8 Mo…"
             : "Préparation (pas de découpage sous 25 Mo)…",
         });
 
@@ -154,8 +155,18 @@ export function AppShell() {
         for (const p of parts) {
           if (p.size > WHISPER_MAX_BYTES) {
             throw new Error(
-              "Une partie dépasse 25 Mo. Réessayez, ou exportez un fichier plus léger.",
+              "Une partie dépasse la limite Whisper (25 Mo). Réessayez.",
             );
+          }
+        }
+        // After an intentional split, parts should stay near the ~8 Mo budget.
+        if (clientChunked) {
+          for (const p of parts) {
+            if (p.size > CHUNK_PART_BYTES + 256 * 1024) {
+              throw new Error(
+                "Une partie reste trop lourde. Réessayez, ou exportez un WAV plus léger.",
+              );
+            }
           }
         }
 
