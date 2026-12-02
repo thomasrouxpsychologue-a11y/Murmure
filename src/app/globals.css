@@ -476,6 +476,13 @@ button {
   text-transform: capitalize;
 }
 
+.detail-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  margin-top: 0.25rem;
+}
+
 .field {
   display: flex;
   flex-direction: column;
