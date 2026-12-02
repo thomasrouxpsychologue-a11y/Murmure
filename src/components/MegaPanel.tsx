@@ -11,13 +11,26 @@ type MegaAudioItem = {
   mimeType: string;
 };
 
+type MegaConn =
+  | { state: "checking" }
+  | {
+      state: "ready" | "fail" | "missing";
+      code?: string;
+      message: string;
+      emailHint?: string | null;
+      secretsUrl?: string;
+    };
+
 type Props = {
   entries: DiaryEntry[];
-  megaReady: boolean;
+  /** Secrets present on the host (not proof of login). */
+  megaConfigured: boolean;
   /** audio = liste MEGA only (écran Importer); full = + sauvegarde journal */
   mode?: "audio" | "full";
   onRestored: (entries: DiaryEntry[]) => Promise<void>;
   onImportAudio: (blob: Blob, meta: { source: "mega"; fileName: string }) => Promise<void>;
+  /** Notify shell when a real login probe succeeds/fails. */
+  onMegaSession?: (ready: boolean) => void;
 };
 
 function formatBytes(n: number): string {
@@ -26,23 +39,83 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(1)} Mo`;
 }
 
+const DEFAULT_SECRETS_URL = "https://cursor.com/dashboard";
+
 export function MegaPanel({
   entries,
-  megaReady,
+  megaConfigured,
   mode = "full",
   onRestored,
   onImportAudio,
+  onMegaSession,
 }: Props) {
   const [busy, setBusy] = useState<"backup" | "restore" | "list" | string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [folder, setFolder] = useState<string | null>(null);
   const [audios, setAudios] = useState<MegaAudioItem[]>([]);
+  const [conn, setConn] = useState<MegaConn>({ state: "checking" });
+
+  const probeSession = useCallback(async (): Promise<boolean> => {
+    setConn({ state: "checking" });
+    try {
+      const res = await fetch("/api/mega/status", { cache: "no-store" });
+      const data = (await res.json()) as {
+        megaReady?: boolean;
+        ready?: boolean;
+        code?: string;
+        message?: string;
+        error?: string | null;
+        emailHint?: string | null;
+        secretsUrl?: string;
+        megaConfigured?: boolean;
+      };
+      const ready = Boolean(data.megaReady ?? data.ready);
+      if (ready) {
+        setConn({
+          state: "ready",
+          code: data.code,
+          message: data.message || "Session MEGA ouverte.",
+          emailHint: data.emailHint,
+          secretsUrl: data.secretsUrl || DEFAULT_SECRETS_URL,
+        });
+        onMegaSession?.(true);
+        return true;
+      }
+      const configured = data.megaConfigured ?? megaConfigured;
+      setConn({
+        state: configured ? "fail" : "missing",
+        code: data.code,
+        message:
+          data.error ||
+          data.message ||
+          "Login MEGA refusé. Vérifiez les secrets Cursor.",
+        emailHint: data.emailHint,
+        secretsUrl: data.secretsUrl || DEFAULT_SECRETS_URL,
+      });
+      onMegaSession?.(false);
+      return false;
+    } catch {
+      setConn({
+        state: megaConfigured ? "fail" : "missing",
+        message: "Impossible de vérifier la session MEGA.",
+        secretsUrl: DEFAULT_SECRETS_URL,
+      });
+      onMegaSession?.(false);
+      return false;
+    }
+  }, [megaConfigured, onMegaSession]);
 
   const loadAudios = useCallback(async () => {
     setBusy("list");
     setMsg(null);
     try {
-      const res = await fetch("/api/mega/audio");
+      const ok = await probeSession();
+      if (!ok) {
+        setAudios([]);
+        setFolder(null);
+        return;
+      }
+      const res = await fetch("/api/mega/audio", { cache: "no-store" });
       const data = (await res.json()) as {
         error?: string;
         folder?: string;
@@ -58,23 +131,28 @@ export function MegaPanel({
         setMsg(data.warning);
       } else if ((data.files?.length ?? 0) === 0) {
         setMsg(
-          "MEGA connecté, mais aucun audio trouvé. Vérifiez MEGA_AUDIO_FOLDER (ex. le nom exact du dossier sur MEGA) ou laissez-le vide pour tout scanner.",
+          "Session MEGA OK, mais aucun audio trouvé. Vérifiez MEGA_AUDIO_FOLDER ou laissez-le vide pour tout scanner.",
         );
       } else {
         setMsg(`${data.files!.length} audio(s) trouvé(s) — tapez Importer à côté d’un fichier.`);
       }
     } catch (err) {
       const text = err instanceof Error ? err.message : "Erreur MEGA.";
-      setMsg(
-        !megaReady
-          ? "MEGA non prêt : ajoutez MEGA_EMAIL et MEGA_PASSWORD dans Secrets Cursor (pas dans le chat)."
-          : text,
-      );
+      setMsg(text);
       setAudios([]);
+      // Login-ish failures → demote status
+      if (/Login MEGA|Secrets Cursor|2FA|refus/i.test(text)) {
+        setConn({
+          state: "fail",
+          message: text,
+          secretsUrl: DEFAULT_SECRETS_URL,
+        });
+        onMegaSession?.(false);
+      }
     } finally {
       setBusy(null);
     }
-  }, [megaReady]);
+  }, [onMegaSession, probeSession]);
 
   useEffect(() => {
     void loadAudios();
@@ -164,6 +242,28 @@ export function MegaPanel({
     setMsg("Fichier JSON téléchargé.");
   }
 
+  const sessionOk = conn.state === "ready";
+  const secretsUrl =
+    conn.state === "checking" ? DEFAULT_SECRETS_URL : conn.secretsUrl || DEFAULT_SECRETS_URL;
+
+  let statusText: string;
+  if (conn.state === "checking") {
+    statusText = "Statut MEGA : vérification du login…";
+  } else if (conn.state === "ready") {
+    statusText = folder
+      ? `Statut MEGA : connecté · dossier scanné « ${folder} »${
+          conn.emailHint ? ` · ${conn.emailHint}` : ""
+        }`
+      : `Statut MEGA : connecté${conn.emailHint ? ` · ${conn.emailHint}` : ""}`;
+  } else if (conn.state === "missing") {
+    statusText =
+      "Statut MEGA : secrets manquants (MEGA_EMAIL / MEGA_PASSWORD) — pas de session.";
+  } else {
+    statusText = `Statut MEGA : login échoué${
+      conn.emailHint ? ` (secret e-mail ${conn.emailHint})` : ""
+    } — secrets présents mais session refusée.`;
+  }
+
   return (
     <section className="mega-panel" aria-labelledby="mega-title">
       <h2 id="mega-title" className="mega-title">
@@ -176,12 +276,29 @@ export function MegaPanel({
       </p>
 
       <p className="mega-status" role="status">
-        {megaReady
-          ? folder
-            ? `Statut MEGA : connecté · dossier scanné « ${folder} »`
-            : "Statut MEGA : connecté — appuyez sur « Charger mes audios MEGA »"
-          : "Statut MEGA : non connecté (secrets MEGA_EMAIL / MEGA_PASSWORD manquants côté app)"}
+        {statusText}
       </p>
+
+      {conn.state === "fail" || conn.state === "missing" ? (
+        <div className="mega-help" role="alert">
+          <p className="mega-help-msg">{conn.message}</p>
+          <p className="mega-help-steps">
+            1. Ouvrez{" "}
+            <a href={secretsUrl} target="_blank" rel="noreferrer">
+              Secrets Cursor
+            </a>{" "}
+            (dashboard).
+            <br />
+            2. Corrigez <code>MEGA_EMAIL</code> et <code>MEGA_PASSWORD</code>{" "}
+            (mot de passe du compte MEGA — ne le collez pas dans le chat).
+            <br />
+            3. Si le compte a une <strong>2FA</strong>, désactivez-la pour ce
+            compte ou utilisez un compte MEGA sans 2FA.
+            <br />
+            4. Republiez / rouvrez Murmure, puis « Charger mes audios MEGA ».
+          </p>
+        </div>
+      ) : null}
 
       <div className="mega-actions">
         <button
@@ -190,7 +307,9 @@ export function MegaPanel({
           disabled={busy !== null}
           onClick={() => void loadAudios()}
         >
-          {busy === "list" ? "Chargement MEGA…" : "Charger mes audios MEGA"}
+          {busy === "list" || conn.state === "checking"
+            ? "Chargement MEGA…"
+            : "Charger mes audios MEGA"}
         </button>
       </div>
 
@@ -225,7 +344,7 @@ export function MegaPanel({
             <button
               type="button"
               className="btn-ghost"
-              disabled={!megaReady || busy !== null}
+              disabled={!sessionOk || busy !== null}
               onClick={() => void backup()}
             >
               {busy === "backup" ? "Envoi…" : "Sauvegarder le journal JSON"}
@@ -233,7 +352,7 @@ export function MegaPanel({
             <button
               type="button"
               className="btn-ghost"
-              disabled={!megaReady || busy !== null}
+              disabled={!sessionOk || busy !== null}
               onClick={() => void restore()}
             >
               {busy === "restore" ? "Restauration…" : "Restaurer le journal JSON"}
