@@ -170,9 +170,9 @@ export function MegaPanel({
         Depuis MEGA
       </h2>
       <p className="mega-lede">
-        Murmure liste vos audios via l’API MEGA (compte lié dans Secrets Cursor).
-        Pas besoin d’ouvrir mega.nz ici — l’app MEGA sur téléphone suffit pour
-        y déposer les fichiers.
+        Les audios apparaissent ici via l’API serveur (Secrets Cursor) — sans
+        ouvrir le site MEGA dans le navigateur. Déposez vos fichiers dans l’app
+        MEGA sur téléphone, puis appuyez sur « Charger mes audios MEGA ».
       </p>
 
       <p className="mega-status" role="status">
