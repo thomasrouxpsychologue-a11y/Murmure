@@ -5,7 +5,7 @@ import { hasOpenAiKey } from "../../../lib/openai";
 export const runtime = "nodejs";
 
 /** Bump when shipping UI users must not confuse with cache. */
-const BUILD_ID = "mega-login-timeout-2026-12-02k";
+const BUILD_ID = "mega-settings-creds-2026-12-02m";
 
 export async function GET() {
   const ready = hasOpenAiKey();

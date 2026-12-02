@@ -591,6 +591,53 @@ button {
   font-size: 0.84em;
 }
 
+.mega-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 0.85rem 0.9rem;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--sand) 6%, transparent);
+}
+
+.mega-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  font-size: 0.88rem;
+  color: var(--muted);
+}
+
+.mega-field input {
+  font: inherit;
+  font-size: 1rem;
+  color: var(--ink);
+  background: color-mix(in srgb, var(--bg) 80%, black);
+  border: 1px solid var(--line);
+  border-radius: 0;
+  padding: 0.65rem 0.75rem;
+}
+
+.mega-check {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+
+.mega-settings-actions {
+  flex-direction: row;
+  flex-wrap: wrap;
+}
+
+.mega-settings-hint {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
 .mega-actions {
   display: flex;
   flex-direction: column;

@@ -165,15 +165,39 @@ function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => Error)
   });
 }
 
-export async function openMegaStorage(): Promise<Storage> {
+export type MegaCredsInput = { email: string; password: string };
+
+/** Prefer UI-provided creds; fall back to Cursor Secrets env. */
+export function resolveMegaCreds(override?: MegaCredsInput | null): MegaCredsInput | null {
+  if (override?.email?.trim() && override?.password) {
+    return {
+      email: sanitizeSecret(override.email).toLowerCase(),
+      password: sanitizeSecret(override.password),
+    };
+  }
   const email = sanitizeSecret(process.env.MEGA_EMAIL).toLowerCase();
   const password = sanitizeSecret(process.env.MEGA_PASSWORD);
-  if (!email || !password) {
+  if (!email || !password) return null;
+  return { email, password };
+}
+
+/** Read optional device-saved creds from request headers (HTTPS private app). */
+export function megaCredsFromRequest(request: Request): MegaCredsInput | null {
+  const email = request.headers.get("x-murmure-mega-email");
+  const password = request.headers.get("x-murmure-mega-password");
+  if (!email?.trim() || !password) return null;
+  return { email, password };
+}
+
+export async function openMegaStorage(override?: MegaCredsInput | null): Promise<Storage> {
+  const creds = resolveMegaCreds(override);
+  if (!creds?.email || !creds.password) {
     throw new MegaAuthError(
       "missing",
-      "Secrets MEGA manquants. Ajoutez MEGA_EMAIL et MEGA_PASSWORD dans Secrets Cursor (pas dans le chat).",
+      "Identifiants MEGA manquants. Enregistrez e-mail et mot de passe dans Paramètres Murmure (Compte), ou via Secrets Cursor.",
     );
   }
+  const { email, password } = creds;
   const storage = new Storage({
     email,
     password,
@@ -203,22 +227,23 @@ export async function openMegaStorage(): Promise<Storage> {
 }
 
 /** Real login probe — used for honest UI status (secrets ≠ session). */
-export async function probeMegaLogin(): Promise<MegaLoginProbe> {
-  const email = sanitizeSecret(process.env.MEGA_EMAIL).toLowerCase();
-  const password = sanitizeSecret(process.env.MEGA_PASSWORD);
-  if (!email || !password) {
+export async function probeMegaLogin(
+  override?: MegaCredsInput | null,
+): Promise<MegaLoginProbe> {
+  const creds = resolveMegaCreds(override);
+  if (!creds) {
     return {
       configured: false,
       ready: false,
       code: "missing",
       message:
-        "Secrets MEGA manquants. Ajoutez MEGA_EMAIL et MEGA_PASSWORD dans Secrets Cursor (pas dans le chat).",
+        "Identifiants MEGA manquants. Enregistrez-les dans Paramètres Murmure (Compte).",
     };
   }
-  const emailHint = maskMegaEmail(email);
+  const emailHint = maskMegaEmail(creds.email);
   let storage: Storage | undefined;
   try {
-    storage = await openMegaStorage();
+    storage = await openMegaStorage(creds);
     return {
       configured: true,
       ready: true,

@@ -3,10 +3,10 @@ import { requireIdentity } from "../../../../../cursor/identity";
 import {
   buildBackup,
   closeMega,
-  hasMegaCredentials,
   openMegaStorage,
   uploadBackup,
 } from "../../../../lib/mega";
+import { credsForMegaRequest } from "../../../../lib/mega-request";
 import { rateLimit } from "../../../../lib/openai";
 import type { DiaryEntry } from "../../../../lib/types";
 
@@ -23,11 +23,12 @@ export async function POST(request: Request) {
     );
   }
 
-  if (!hasMegaCredentials()) {
+  const creds = credsForMegaRequest(request);
+  if (!creds) {
     return NextResponse.json(
       {
         error:
-          "MEGA non configuré. Ajoutez MEGA_EMAIL et MEGA_PASSWORD dans les Secrets Cursor.",
+          "MEGA non configuré. Enregistrez e-mail et mot de passe dans Paramètres (Compte).",
       },
       { status: 503 },
     );
@@ -61,7 +62,7 @@ export async function POST(request: Request) {
   const backup = buildBackup(body.entries, identity.sub);
   let storage;
   try {
-    storage = await openMegaStorage();
+    storage = await openMegaStorage(creds);
     const result = await uploadBackup(storage, backup, identity.sub);
     return NextResponse.json(
       {

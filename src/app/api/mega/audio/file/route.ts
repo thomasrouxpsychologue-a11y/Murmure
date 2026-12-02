@@ -3,9 +3,9 @@ import { requireIdentity } from "../../../../../../cursor/identity";
 import {
   closeMega,
   downloadMegaAudio,
-  hasMegaCredentials,
   openMegaStorage,
 } from "../../../../../lib/mega";
+import { credsForMegaRequest } from "../../../../../lib/mega-request";
 import { rateLimit } from "../../../../../lib/openai";
 
 export const runtime = "nodejs";
@@ -21,11 +21,12 @@ export async function GET(request: Request) {
     );
   }
 
-  if (!hasMegaCredentials()) {
+  const creds = credsForMegaRequest(request);
+  if (!creds) {
     return NextResponse.json(
       {
         error:
-          "MEGA non configuré. Ajoutez MEGA_EMAIL et MEGA_PASSWORD dans les Secrets Cursor.",
+          "MEGA non configuré. Enregistrez e-mail et mot de passe dans Paramètres (Compte).",
       },
       { status: 503 },
     );
@@ -38,7 +39,7 @@ export async function GET(request: Request) {
 
   let storage;
   try {
-    storage = await openMegaStorage();
+    storage = await openMegaStorage(creds);
     const { name, mimeType, buffer } = await downloadMegaAudio(storage, nodeId);
     return new NextResponse(new Uint8Array(buffer), {
       status: 200,
@@ -58,6 +59,7 @@ export async function GET(request: Request) {
       msg.includes("reconnu") ||
       msg.includes("autorisé") ||
       msg.includes("Connexion MEGA") ||
+      msg.includes("Login MEGA") ||
       msg.includes("refus")
         ? msg
         : "Téléchargement MEGA impossible (login, fichier ou réseau).";

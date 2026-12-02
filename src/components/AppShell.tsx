@@ -288,9 +288,9 @@ export function AppShell() {
         {view === "compte" ? (
           <div className="compte">
             <p className="brand">Murmure</p>
-            <h1 className="headline">Compte &amp; sauvegarde</h1>
+            <h1 className="headline">Compte &amp; MEGA</h1>
             <p className="lede">
-              Audios MEGA aussi sur l’écran Importer. Ici : sauvegarde JSON du journal.
+              Paramètres MEGA (e-mail / mot de passe) et sauvegarde du journal.
             </p>
             <MegaPanel
               mode="full"
