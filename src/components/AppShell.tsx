@@ -5,6 +5,8 @@ import { ImportPanel } from "./ImportPanel";
 import { ImportFlowStatus, type ImportPhase } from "./ImportFlowStatus";
 import { JournalList } from "./JournalList";
 import { EntryDetail } from "./EntryDetail";
+import { DocPreview } from "./DocPreview";
+import { ReportKindPicker } from "./ReportKindPicker";
 import { materializeAudioFile, displayTitleFromFileName } from "../lib/audio-file";
 import {
   prepareClientWhisperParts,
@@ -51,6 +53,19 @@ import { withScreenWakeLock } from "../lib/wake-lock";
 
 type View = "home" | "journal" | "detail" | "compte";
 
+type Draft = {
+  fileName: string;
+  transcript: string;
+  title: string;
+  demoMode: boolean;
+  demoMessage?: string;
+  audioMimeType?: string;
+  durationMs?: number;
+  jobId?: string;
+  reportKind?: ReportKind;
+  reportMd?: string;
+};
+
 function newId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
     return crypto.randomUUID();
@@ -67,24 +82,22 @@ export function AppShell() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [importPhase, setImportPhase] = useState<ImportPhase>({ kind: "idle" });
   const [completedNotice, setCompletedNotice] = useState<string | null>(null);
-  const [lastReportDocx, setLastReportDocx] = useState<{
-    title: string;
-    markdown: string;
-  } | null>(null);
   const [apiStatus, setApiStatus] = useState<StatusResponse | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(null);
   const [reportKind, setReportKind] = useState<ReportKind>(DEFAULT_REPORT_KIND);
-  const reportKindRef = useRef<ReportKind>(DEFAULT_REPORT_KIND);
+  const [writeBusy, setWriteBusy] = useState(false);
 
-  function announceStepDone(message: string) {
-    setCompletedNotice(message);
-    setStatusMsg(message);
-  }
   const [, startTransition] = useTransition();
   const resumeStarted = useRef(false);
   const busyRef = useRef(false);
   const resumingRef = useRef(false);
   const importPhaseRef = useRef<ImportPhase>({ kind: "idle" });
   importPhaseRef.current = importPhase;
+
+  function announceStepDone(message: string) {
+    setCompletedNotice(message);
+    setStatusMsg(message);
+  }
 
   const refresh = useCallback(async () => {
     const rows = await listEntries();
@@ -108,7 +121,6 @@ export function AppShell() {
   const active = entries.find((e) => e.id === activeId) ?? null;
 
   async function postTranscribe(file: File): Promise<TranscribeResponse> {
-    // Materialize bytes once so retries don't depend on a consumed stream.
     const bytes = await file.arrayBuffer();
     const type = file.type || "application/octet-stream";
     const name = file.name || "audio.bin";
@@ -122,14 +134,10 @@ export function AppShell() {
           res = await fetch("/api/transcribe", {
             method: "POST",
             body: form,
-            // keepalive helps tiny requests only; audio is too large — omit.
             cache: "no-store",
           });
         } catch (err) {
-          // Surface as Error so withBackgroundRetries can classify it.
-          throw err instanceof Error
-            ? err
-            : new TypeError("Failed to fetch");
+          throw err instanceof Error ? err : new TypeError("Failed to fetch");
         }
         const rawBody = await res.text();
         let data: TranscribeResponse & { error?: string; detail?: string };
@@ -146,7 +154,6 @@ export function AppShell() {
           }
           const gateway =
             res.status === 502 || res.status === 504 || res.status === 524;
-          // Empty / HTML body often means the connection dropped mid-flight.
           if (!res.ok && (gateway || !rawBody.trim())) {
             throw new TypeError(`Load failed (${res.status})`);
           }
@@ -180,21 +187,23 @@ export function AppShell() {
         maxAttempts: 8,
         onWaiting: ({ hidden }) => {
           setImportPhase((prev) => {
-            if (prev.kind !== "transcribe") {
+            if (prev.kind !== "raw") {
               return {
-                kind: "transcribe",
+                kind: "raw",
                 fileName: name,
+                progress: true,
                 background: hidden,
                 note: hidden
-                  ? "Connexion interrompue en arrière-plan — reprise automatique…"
+                  ? "Connexion interrompue — reprise automatique…"
                   : "Nouvel essai silencieux…",
               };
             }
             return {
               ...prev,
+              progress: true,
               background: hidden,
               note: hidden
-                ? "Connexion interrompue en arrière-plan — reprise automatique…"
+                ? "Connexion interrompue — reprise automatique…"
                 : "Nouvel essai silencieux…",
             };
           });
@@ -203,117 +212,38 @@ export function AppShell() {
     );
   }
 
-  async function finishEntry(opts: {
+  /** Step 2 complete → stop. Step 3 is plan choice (user). */
+  async function onRawReady(opts: {
     label: string;
     fullText: string;
     demoMode?: boolean;
     demoMessage?: string;
-    chunked: boolean;
-    partCount: number;
     durationMs?: number;
     fileName?: string;
     audioMimeType?: string;
     jobId?: string;
   }) {
-    let reportMd: string | undefined;
-    const kind = reportKindRef.current;
-    const tpl = getReportTemplate(kind);
     const titleFromFile = displayTitleFromFileName(opts.fileName);
-    const now = new Date();
-    const entryTitle = titleFromFile || defaultTitle(now);
-
-    announceStepDone("Étape terminée : texte brut prêt.");
-
-    // Fil : texte brut → ChatGPT rédige selon le plan → résultat proposé.
-    if (opts.fullText.length >= 20) {
-      setImportPhase({
-        kind: "write",
-        fileName: opts.label,
-        planLabel: tpl.shortLabel,
-      });
-      try {
-        const rRes = await withBackgroundRetries(
-          async () => {
-            try {
-              return await fetch("/api/report", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  transcript: opts.fullText,
-                  title: entryTitle,
-                  createdAt: now.toISOString(),
-                  kind,
-                }),
-                cache: "no-store",
-              });
-            } catch (err) {
-              throw err instanceof Error ? err : new TypeError("Failed to fetch");
-            }
-          },
-          { maxAttempts: 2 },
-        );
-        if (rRes.ok) {
-          const rData = (await rRes.json()) as ReportResponse;
-          if (rData.markdown?.trim()) {
-            reportMd = ensureReportSections(rData.markdown, kind);
-          }
-        }
-      } catch {
-        reportMd = emptyReportMarkdown({
-          kind,
-          title: entryTitle,
-          createdAt: now.toISOString(),
-          transcriptHint: opts.fullText,
-        });
-      }
-      announceStepDone(`Étape terminée : rédaction « ${tpl.shortLabel} » prête.`);
-    }
-
-    const entry: DiaryEntry = {
-      id: newId(),
-      createdAt: now.toISOString(),
-      updatedAt: now.toISOString(),
-      title: entryTitle,
-      transcript: opts.fullText,
-      reportKind: kind,
-      reportMd,
-      durationMs: opts.durationMs,
-      source: "upload",
-      demoMode: Boolean(opts.demoMode),
-      audioMimeType: opts.audioMimeType,
-    };
-    await saveEntry(entry);
-    if (opts.jobId) {
-      try {
-        await clearImportJob(opts.jobId);
-      } catch {
-        // ignore
-      }
-    }
-    await refresh();
-    if (reportMd?.trim()) {
-      setLastReportDocx({
-        title: `${tpl.shortLabel}_${entryTitle}`,
-        markdown: reportMd,
-      });
-    } else {
-      setLastReportDocx(null);
-    }
-    setImportPhase({
-      kind: "done",
+    const entryTitle = titleFromFile || defaultTitle(new Date());
+    const next: Draft = {
       fileName: opts.label,
-      demo: opts.demoMode,
-      chunked: opts.chunked,
-      parts: opts.partCount,
-      reportLabel: tpl.shortLabel,
+      transcript: opts.fullText,
+      title: entryTitle,
+      demoMode: Boolean(opts.demoMode),
+      demoMessage: opts.demoMessage,
+      audioMimeType: opts.audioMimeType,
+      durationMs: opts.durationMs,
+      jobId: opts.jobId,
+    };
+    setDraft(next);
+    setImportPhase({
+      kind: "plan",
+      fileName: opts.label,
+      transcript: opts.fullText,
     });
-    announceStepDone(
-      opts.demoMode
-        ? "Étape terminée : résultat proposé (démo). Lisez-le en .docx."
-        : `Étape terminée : résultat proposé (« ${tpl.shortLabel} »). Lisez le document final en .docx.`,
-    );
-    setActiveId(entry.id);
-    setView("detail");
+    announceStepDone("Étape terminée : texte brut prêt. Choisissez le plan.");
+    setBusy(false);
+    busyRef.current = false;
   }
 
   async function runTranscriptionJob(opts: {
@@ -330,7 +260,6 @@ export function AppShell() {
     const {
       label,
       parts,
-      clientChunked,
       durationMs,
       fileName,
       jobId,
@@ -342,18 +271,19 @@ export function AppShell() {
     const texts = initialTexts.slice();
     let demoMode = false;
     let demoMessage: string | undefined;
-    let serverChunked = false;
-    let serverParts = parts.length;
 
     for (let i = startIndex; i < parts.length; i++) {
       const part = parts[i]!;
       setImportPhase({
-        kind: "transcribe",
+        kind: "raw",
         fileName: label,
+        progress: true,
         part: parts.length > 1 ? i + 1 : undefined,
         parts: parts.length > 1 ? parts.length : undefined,
-        chunking: splitHint && parts.length === 1,
-        background: false,
+        note:
+          splitHint && parts.length === 1
+            ? "Découpage puis retranscription…"
+            : undefined,
       });
 
       const data = await postTranscribe(part);
@@ -362,9 +292,6 @@ export function AppShell() {
         demoMode = true;
         demoMessage = data.message;
       }
-      if (data.chunked) serverChunked = true;
-      if (data.parts && data.parts > serverParts) serverParts = data.parts;
-
       try {
         await updateImportJobProgress(jobId, {
           texts: texts.slice(),
@@ -373,7 +300,7 @@ export function AppShell() {
           demoMessage,
         });
       } catch {
-        // Progress persist is best-effort.
+        // best-effort
       }
     }
 
@@ -382,16 +309,11 @@ export function AppShell() {
       throw new Error("Aucun texte renvoyé par la transcription.");
     }
 
-    const chunked = clientChunked || serverChunked || parts.length > 1;
-    const partCount = Math.max(parts.length, serverParts);
-
-    await finishEntry({
+    await onRawReady({
       label,
       fullText,
       demoMode,
       demoMessage,
-      chunked,
-      partCount,
       durationMs,
       fileName,
       audioMimeType: parts[0]?.type,
@@ -404,20 +326,19 @@ export function AppShell() {
     meta: { source: "upload"; durationMs?: number; fileName?: string },
   ) {
     const label = meta.fileName?.trim() || "audio";
-    // New pick wins over any stuck resume job.
     try {
       await clearAllImportJobs();
     } catch {
       // ignore
     }
     resumingRef.current = false;
+    setDraft(null);
     setBusy(true);
     busyRef.current = true;
     setStatusMsg(null);
-    setLastReportDocx(null);
     setCompletedNotice(null);
-    setImportPhase({ kind: "file_ok", fileName: label });
-    announceStepDone("Étape terminée : fichier accepté.");
+    setImportPhase({ kind: "file", fileName: label });
+    announceStepDone("Étape terminée : fichier choisi.");
 
     await withScreenWakeLock(async () => {
       try {
@@ -429,32 +350,20 @@ export function AppShell() {
 
         const split = await shouldClientSplit(blob);
         setImportPhase({
-          kind: "verify",
+          kind: "raw",
           fileName: label,
+          progress: true,
           note: split
-            ? "Fichier > 25 Mo : découpage en morceaux d’environ 8 Mo…"
-            : "Préparation (fichier entier, pas de découpage)…",
+            ? "Préparation / découpage puis retranscription…"
+            : "Retranscription brute…",
         });
-        announceStepDone(
-          split
-            ? "Étape terminée : vérification OK — découpage en cours."
-            : "Étape terminée : vérification OK — envoi du fichier.",
-        );
 
         let parts: File[] = [];
         let clientChunked = false;
         if (split) {
-          try {
-            const prepared = await prepareClientWhisperParts(blob, meta.fileName);
-            parts = prepared.parts;
-            clientChunked = prepared.chunked;
-          } catch (err) {
-            throw new Error(
-              err instanceof Error
-                ? err.message
-                : "Impossible de découper ce fichier avant envoi.",
-            );
-          }
+          const prepared = await prepareClientWhisperParts(blob, meta.fileName);
+          parts = prepared.parts;
+          clientChunked = prepared.chunked;
         } else {
           parts = [await materializeAudioFile(blob, meta.fileName)];
         }
@@ -464,15 +373,6 @@ export function AppShell() {
             throw new Error(
               "Une partie dépasse la limite Whisper (25 Mo). Réessayez.",
             );
-          }
-        }
-        if (clientChunked) {
-          for (const p of parts) {
-            if (p.size > CHUNK_PART_BYTES + 256 * 1024) {
-              throw new Error(
-                "Une partie reste trop lourde. Réessayez, ou exportez un WAV plus léger.",
-              );
-            }
           }
         }
 
@@ -491,24 +391,19 @@ export function AppShell() {
         try {
           await saveImportJob(job, parts);
         } catch {
-          // Persistence optional if quota fails — in-memory still works.
+          // optional
         }
 
-        async function forceSplitAndTranscribe(partBytes: number, note: string) {
-          setImportPhase({ kind: "verify", fileName: label, note });
+        async function forceSplitAndTranscribe(partBytes: number) {
           const prepared = await prepareClientWhisperParts(blob, meta.fileName, {
             force: true,
             partBytes,
           });
           parts = prepared.parts;
           clientChunked = prepared.chunked || parts.length > 1;
-          try {
-            await clearImportJob(jobId);
-          } catch {
-            // ignore
-          }
           const nextJobId = newId();
           try {
+            await clearImportJob(jobId);
             await saveImportJob(
               {
                 ...job,
@@ -548,19 +443,13 @@ export function AppShell() {
           const msg = err instanceof Error ? err.message : "";
           const retriable =
             isTransientNetworkError(err) ||
-            /Serveur indisponible \(50[24]\)|Nouvel essai avec découpage|trop lourd.*413|413|timeout|trop longue|Load failed/i.test(
+            /Serveur indisponible \(50[24]\)|413|timeout|trop longue|Load failed/i.test(
               msg,
             );
           if (!retriable) throw err;
 
           if (blob.size <= WHISPER_MAX_BYTES) {
-            setImportPhase({
-              kind: "verify",
-              fileName: label,
-              note: "Nouvel essai sans découpage…",
-            });
             parts = [await materializeAudioFile(blob, meta.fileName)];
-            clientChunked = false;
             const retryId = newId();
             try {
               await clearImportJob(jobId);
@@ -588,63 +477,152 @@ export function AppShell() {
             });
           } else {
             try {
-              await forceSplitAndTranscribe(
-                CHUNK_PART_BYTES,
-                "Nouvel essai : découpage ~8 Mo…",
-              );
+              await forceSplitAndTranscribe(CHUNK_PART_BYTES);
             } catch (err2) {
-              const msg2 = err2 instanceof Error ? err2.message : "";
               if (
                 !(
                   isTransientNetworkError(err2) ||
-                  /Serveur indisponible \(50[24]\)|413|timeout|trop longue|trop lourd|Load failed/i.test(
-                    msg2,
+                  /413|timeout|trop|Load failed|50[24]/i.test(
+                    err2 instanceof Error ? err2.message : "",
                   )
                 )
               ) {
                 throw err2;
               }
-              try {
-                await forceSplitAndTranscribe(
-                  CHUNK_RETRY_BYTES,
-                  "Dernier essai : découpage plus fin (~4 Mo)…",
-                );
-              } catch {
-                throw new Error(
-                  "Impossible de transcrire ce fichier malgré plusieurs essais. Réessayez en wav / mp3.",
-                );
-              }
+              await forceSplitAndTranscribe(CHUNK_RETRY_BYTES);
             }
           }
         }
       } catch (err) {
-        // Never surface a transient background abort as a hard failure if we
-        // still have a persisted job — user can reopen and it will resume.
         if (isTransientNetworkError(err)) {
           setImportPhase({
-            kind: "transcribe",
+            kind: "raw",
             fileName: label,
+            progress: true,
             background: true,
-            note:
-              "Import en attente (arrière-plan). Rouvrez Murmure — la reprise est automatique.",
+            note: "Pause — reprise à la réouverture, ou Annuler.",
           });
-          setStatusMsg(
-            "Transcription en pause — elle reprendra à la réouverture de l’app.",
-          );
-          // Keep busy=false so UI is usable; resume effect will pick up.
+          setStatusMsg("Retranscription en pause.");
         } else {
           const raw = err instanceof Error ? err.message : "Erreur inattendue.";
-          const reason = /did not match the expected pattern/i.test(raw)
-            ? "Envoi du fichier impossible (Safari). Réessayez, ou convertissez en mp3 / m4a."
-            : raw;
-          setImportPhase({ kind: "error", fileName: label, reason });
-          setStatusMsg(reason);
+          setImportPhase({ kind: "error", fileName: label, reason: raw });
+          setStatusMsg(raw);
         }
       } finally {
-        setBusy(false);
-        busyRef.current = false;
+        // onRawReady already clears busy on success
+        if (importPhaseRef.current.kind !== "plan") {
+          setBusy(false);
+          busyRef.current = false;
+        }
       }
     });
+  }
+
+  /** Step 3 → 4 : plan chosen, ChatGPT writes, show docx preview. */
+  async function runPlanAndShowDocx() {
+    if (!draft?.transcript.trim()) return;
+    const tpl = getReportTemplate(reportKind);
+    setWriteBusy(true);
+    setImportPhase({
+      kind: "docx",
+      fileName: draft.fileName,
+      planLabel: tpl.shortLabel,
+      writing: true,
+    });
+    announceStepDone(`Étape terminée : plan « ${tpl.shortLabel} » choisi.`);
+
+    let markdown = "";
+    try {
+      const rRes = await withBackgroundRetries(
+        async () => {
+          try {
+            return await fetch("/api/report", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                transcript: draft.transcript,
+                title: draft.title,
+                createdAt: new Date().toISOString(),
+                kind: reportKind,
+              }),
+              cache: "no-store",
+            });
+          } catch (err) {
+            throw err instanceof Error ? err : new TypeError("Failed to fetch");
+          }
+        },
+        { maxAttempts: 3 },
+      );
+      if (rRes.ok) {
+        const rData = (await rRes.json()) as ReportResponse;
+        markdown = rData.markdown?.trim()
+          ? ensureReportSections(rData.markdown, reportKind)
+          : "";
+      }
+    } catch {
+      // fallback below
+    }
+    if (!markdown) {
+      markdown = emptyReportMarkdown({
+        kind: reportKind,
+        title: draft.title,
+        createdAt: new Date().toISOString(),
+        transcriptHint: draft.transcript,
+      });
+    }
+
+    setDraft({ ...draft, reportKind, reportMd: markdown });
+    setImportPhase({
+      kind: "docx",
+      fileName: draft.fileName,
+      planLabel: tpl.shortLabel,
+      writing: false,
+    });
+    announceStepDone("Étape terminée : document prêt — affichez / relisez.");
+    setWriteBusy(false);
+  }
+
+  /** Step 5 : validate and save to journal. */
+  async function validateAndSave() {
+    if (!draft?.reportMd?.trim()) return;
+    const tpl = getReportTemplate(draft.reportKind || reportKind);
+    setImportPhase({
+      kind: "save",
+      fileName: draft.fileName,
+      planLabel: tpl.shortLabel,
+    });
+    const now = new Date();
+    const entry: DiaryEntry = {
+      id: newId(),
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      title: draft.title,
+      transcript: draft.transcript,
+      reportKind: draft.reportKind || reportKind,
+      reportMd: draft.reportMd,
+      durationMs: draft.durationMs,
+      source: "upload",
+      demoMode: draft.demoMode,
+      audioMimeType: draft.audioMimeType,
+    };
+    await saveEntry(entry);
+    if (draft.jobId) {
+      try {
+        await clearImportJob(draft.jobId);
+      } catch {
+        // ignore
+      }
+    }
+    await refresh();
+    setImportPhase({
+      kind: "done",
+      fileName: draft.fileName,
+      planLabel: tpl.shortLabel,
+    });
+    announceStepDone("Étape terminée : validé et enregistré dans le journal.");
+    setActiveId(entry.id);
+    setView("detail");
+    setDraft(null);
   }
 
   async function cancelBusyImport() {
@@ -656,13 +634,13 @@ export function AppShell() {
     setBusy(false);
     busyRef.current = false;
     resumingRef.current = false;
+    setWriteBusy(false);
+    setDraft(null);
     setImportPhase({ kind: "idle" });
     setCompletedNotice(null);
-    setStatusMsg("Import annulé — vous pouvez choisir un nouveau fichier audio.");
+    setStatusMsg("Annulé — recommencez à l’étape 1 (choix du fichier).");
   }
 
-  // Auto-resume interrupted jobs once on mount / when returning from background pause.
-  // Do NOT re-lock the UI on every visibilitychange — that blocked « ajouter audio ».
   useEffect(() => {
     const resume = async (reason: "mount" | "unpause") => {
       if (busyRef.current || resumingRef.current) return;
@@ -674,12 +652,9 @@ export function AppShell() {
       }
       if (!loaded) return;
       if (busyRef.current || resumingRef.current) return;
-
-      // On visibility: only resume if we were explicitly paused mid-import.
       if (reason === "unpause") {
         const phase = importPhaseRef.current;
-        const paused =
-          phase.kind === "transcribe" && phase.background === true;
+        const paused = phase.kind === "raw" && phase.background === true;
         if (!paused) return;
       }
 
@@ -689,13 +664,13 @@ export function AppShell() {
       busyRef.current = true;
       setView("home");
       setImportPhase({
-        kind: "transcribe",
+        kind: "raw",
         fileName: job.fileName,
+        progress: true,
         part: job.totalParts > 1 ? job.nextIndex + 1 : undefined,
         parts: job.totalParts > 1 ? job.totalParts : undefined,
-        note: "Reprise de la transcription interrompue…",
+        note: "Reprise de la retranscription…",
       });
-      setStatusMsg("Reprise automatique — ou Annuler pour importer un autre fichier.");
 
       await withScreenWakeLock(async () => {
         try {
@@ -713,33 +688,29 @@ export function AppShell() {
         } catch (err) {
           if (isTransientNetworkError(err)) {
             setImportPhase({
-              kind: "transcribe",
+              kind: "raw",
               fileName: job.fileName,
+              progress: true,
               background: true,
-              note:
-                "Toujours en pause — rouvrez Murmure, ou Annuler pour un nouvel import.",
+              note: "Toujours en pause — ou Annuler.",
             });
-            setStatusMsg(
-              "Transcription en pause — Annuler pour choisir un autre audio.",
-            );
           } else {
             try {
               await clearImportJob(job.id);
             } catch {
               // ignore
             }
-            const reasonMsg =
-              err instanceof Error ? err.message : "Erreur inattendue.";
             setImportPhase({
               kind: "error",
               fileName: job.fileName,
-              reason: reasonMsg,
+              reason: err instanceof Error ? err.message : "Erreur inattendue.",
             });
-            setStatusMsg(reasonMsg);
           }
         } finally {
-          setBusy(false);
-          busyRef.current = false;
+          if (importPhaseRef.current.kind !== "plan") {
+            setBusy(false);
+            busyRef.current = false;
+          }
           resumingRef.current = false;
         }
       });
@@ -749,15 +720,12 @@ export function AppShell() {
       resumeStarted.current = true;
       void resume("mount");
     }
-
     const onVisible = () => {
       if (document.visibilityState === "visible") void resume("unpause");
     };
     document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- mount + visibility only
+    return () => document.removeEventListener("visibilitychange", onVisible);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   async function patchActive(
@@ -802,6 +770,12 @@ export function AppShell() {
     setStatusMsg("Fichier JSON téléchargé.");
   }
 
+  const showFileStep =
+    importPhase.kind === "idle" ||
+    importPhase.kind === "error" ||
+    importPhase.kind === "done";
+  const tpl = getReportTemplate(reportKind);
+
   return (
     <div className="shell">
       <div className="atmosphere" aria-hidden />
@@ -813,7 +787,7 @@ export function AppShell() {
             className={view === "home" ? "tab is-active" : "tab"}
             onClick={() => setView("home")}
           >
-            Importer
+            Fil
           </button>
           <button
             type="button"
@@ -842,52 +816,156 @@ export function AppShell() {
         {view === "home" ? (
           <div className="home">
             <p className="brand">Murmure</p>
-            <h1 className="headline">Retranscrire vos audios.</h1>
+            <h1 className="headline">Fil exact</h1>
             <p className="lede">
-              Retranscription → texte brut → ChatGPT rédige selon le plan →
-              Murmure propose le résultat. Aucun micro.
+              1 fichier → 2 texte brut → 3 plan → 4 document → 5 validation.
+              Aucun micro.
             </p>
-
-            <ImportPanel
-              busy={busy}
-              reportKind={reportKind}
-              onReportKindChange={(kind) => {
-                setReportKind(kind);
-                reportKindRef.current = kind;
-              }}
-              onAudio={handleAudio}
-              onCancelBusy={() => {
-                void cancelBusyImport();
-              }}
-            />
 
             <ImportFlowStatus
               phase={importPhase}
               completedNotice={completedNotice}
-              onReadDocx={
-                lastReportDocx
-                  ? () => {
-                      downloadMarkdownAsDocx(
-                        lastReportDocx.title,
-                        lastReportDocx.markdown,
-                      );
-                      setStatusMsg("Document Word (.docx) téléchargé — ouvrez-le pour le lire.");
-                    }
-                  : undefined
-              }
             />
+
+            {showFileStep ? (
+              <ImportPanel
+                busy={busy}
+                onAudio={handleAudio}
+                onCancelBusy={() => {
+                  void cancelBusyImport();
+                }}
+              />
+            ) : null}
+
+            {busy && importPhase.kind === "raw" ? (
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={() => void cancelBusyImport()}
+              >
+                Annuler
+              </button>
+            ) : null}
+
+            {importPhase.kind === "plan" && draft ? (
+              <section className="pipeline-panel" aria-label="3. Choix du plan">
+                <p className="pipeline-step-label">2 — Texte brut (aperçu)</p>
+                <pre className="raw-preview">{draft.transcript.slice(0, 1200)}{draft.transcript.length > 1200 ? "…" : ""}</pre>
+                <p className="pipeline-step-label">3 — Choix du plan</p>
+                <ReportKindPicker
+                  value={reportKind}
+                  onChange={setReportKind}
+                  disabled={writeBusy}
+                  legend="Modèle de compte rendu"
+                />
+                <button
+                  type="button"
+                  className="solid-btn"
+                  disabled={writeBusy}
+                  onClick={() => void runPlanAndShowDocx()}
+                >
+                  {writeBusy ? "Rédaction…" : `Rédiger « ${tpl.shortLabel} » → document`}
+                </button>
+              </section>
+            ) : null}
+
+            {importPhase.kind === "docx" && draft ? (
+              <section className="pipeline-panel" aria-label="4. Affichage docx">
+                <p className="pipeline-step-label">4 — Affichage du document</p>
+                {importPhase.writing || !draft.reportMd ? (
+                  <p className="lede">Rédaction ChatGPT en cours…</p>
+                ) : (
+                  <>
+                    <DocPreview markdown={draft.reportMd} />
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      onClick={() =>
+                        downloadMarkdownAsDocx(
+                          `${getReportTemplate(draft.reportKind || reportKind).shortLabel}_${draft.title}`,
+                          draft.reportMd!,
+                        )
+                      }
+                    >
+                      Télécharger aussi en .docx
+                    </button>
+                    <button
+                      type="button"
+                      className="solid-btn"
+                      onClick={() => {
+                        const t = getReportTemplate(draft.reportKind || reportKind);
+                        setImportPhase({
+                          kind: "save",
+                          fileName: draft.fileName,
+                          planLabel: t.shortLabel,
+                        });
+                        announceStepDone(
+                          "Étape terminée : document relu. Validez pour enregistrer.",
+                        );
+                      }}
+                    >
+                      Continuer → validation
+                    </button>
+                  </>
+                )}
+              </section>
+            ) : null}
+
+            {importPhase.kind === "save" && draft?.reportMd ? (
+              <section className="pipeline-panel" aria-label="5. Validation">
+                <p className="pipeline-step-label">5 — Validation et enregistrement</p>
+                <DocPreview markdown={draft.reportMd} />
+                <button
+                  type="button"
+                  className="solid-btn"
+                  onClick={() => void validateAndSave()}
+                >
+                  Valider et enregistrer
+                </button>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => {
+                    const t = getReportTemplate(draft.reportKind || reportKind);
+                    setImportPhase({
+                      kind: "docx",
+                      fileName: draft.fileName,
+                      planLabel: t.shortLabel,
+                      writing: false,
+                    });
+                  }}
+                >
+                  ← Revoir le document
+                </button>
+              </section>
+            ) : null}
+
+            {importPhase.kind === "done" ? (
+              <button
+                type="button"
+                className="solid-btn"
+                onClick={() => {
+                  setImportPhase({ kind: "idle" });
+                  setCompletedNotice(null);
+                  setDraft(null);
+                }}
+              >
+                Nouveau fichier (étape 1)
+              </button>
+            ) : null}
 
             <p className="mode-hint" role="status">
               {apiStatus == null
-                ? "Vérification du mode transcription…"
+                ? "Vérification du mode…"
                 : apiStatus.whisperReady
-                  ? "Whisper prêt — transcription réelle activée."
-                  : "Mode démo — OPENAI_API_KEY manquante côté app."}
+                  ? "Whisper + rédaction prêts."
+                  : "Mode démo — OPENAI_API_KEY manquante."}
             </p>
-            {busy ? <div className="busy-bar" aria-hidden /> : null}
+            {busy || writeBusy ? <div className="busy-bar" aria-hidden /> : null}
             {apiStatus?.buildId ? (
               <p className="build-chip">build {apiStatus.buildId}</p>
             ) : null}
+            {statusMsg ? <p className="status-line">{statusMsg}</p> : null}
           </div>
         ) : null}
 
@@ -904,23 +982,16 @@ export function AppShell() {
         ) : null}
 
         {view === "detail" && active ? (
-          <>
-            {completedNotice || statusMsg ? (
-              <p className="step-complete-toast" role="status" aria-live="assertive">
-                {completedNotice || statusMsg}
-              </p>
-            ) : null}
-            <EntryDetail
-              key={active.id}
-              entry={active}
-              onSave={patchActive}
-              onDelete={removeActive}
-              onBack={() => {
-                setActiveId(null);
-                setView("journal");
-              }}
-            />
-          </>
+          <EntryDetail
+            key={active.id}
+            entry={active}
+            onSave={patchActive}
+            onDelete={removeActive}
+            onBack={() => {
+              setActiveId(null);
+              setView("journal");
+            }}
+          />
         ) : null}
 
         {view === "compte" ? (

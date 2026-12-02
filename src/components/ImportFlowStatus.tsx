@@ -1,58 +1,68 @@
 "use client";
 
+/** Exact Murmure pipeline — no parasitic steps. */
+export type PipelineStepId =
+  | "file"
+  | "raw"
+  | "plan"
+  | "docx"
+  | "save";
+
 export type ImportPhase =
   | { kind: "idle" }
-  | { kind: "file_ok"; fileName: string }
-  | { kind: "verify"; fileName: string; note?: string }
+  | { kind: "file"; fileName: string }
   | {
-      kind: "transcribe";
+      kind: "raw";
       fileName: string;
+      /** Transcription in progress */
+      progress?: boolean;
       part?: number;
       parts?: number;
-      chunking?: boolean;
-      /** Waiting for screen unlock / tab foreground — not an error. */
       background?: boolean;
       note?: string;
+      /** Raw text ready to show */
+      transcript?: string;
     }
-  | { kind: "write"; fileName: string; planLabel?: string }
+  | { kind: "plan"; fileName: string; transcript: string }
   | {
-      kind: "done";
+      kind: "docx";
       fileName: string;
-      demo?: boolean;
-      chunked?: boolean;
-      parts?: number;
-      reportLabel?: string;
+      planLabel: string;
+      writing?: boolean;
     }
+  | { kind: "save"; fileName: string; planLabel: string }
+  | { kind: "done"; fileName: string; planLabel?: string }
   | { kind: "error"; fileName?: string; reason: string };
 
 type Props = {
   phase: ImportPhase;
-  /** Fired when a pipeline step just completed (shown assertively). */
   completedNotice?: string | null;
-  /** Offer Word download when the final result is ready. */
-  onReadDocx?: () => void;
 };
 
-const STEPS = [
-  { id: "file_ok", label: "Fichier" },
-  { id: "transcribe", label: "Texte brut" },
-  { id: "write", label: "Rédaction" },
-  { id: "done", label: "Résultat" },
-] as const;
+const STEPS: { id: PipelineStepId; label: string }[] = [
+  { id: "file", label: "1. Fichier" },
+  { id: "raw", label: "2. Texte brut" },
+  { id: "plan", label: "3. Plan" },
+  { id: "docx", label: "4. Document" },
+  { id: "save", label: "5. Validation" },
+];
 
-function uiStepIndex(phase: ImportPhase): number {
+function activeStep(phase: ImportPhase): number {
   switch (phase.kind) {
     case "idle":
       return -1;
-    case "file_ok":
-    case "verify":
+    case "file":
       return 0;
-    case "transcribe":
+    case "raw":
       return 1;
-    case "write":
+    case "plan":
       return 2;
-    case "done":
+    case "docx":
       return 3;
+    case "save":
+      return 4;
+    case "done":
+      return 5;
     case "error":
       return 1;
   }
@@ -60,26 +70,20 @@ function uiStepIndex(phase: ImportPhase): number {
 
 function stepState(
   phase: ImportPhase,
-  id: (typeof STEPS)[number]["id"],
+  idx: number,
 ): "todo" | "active" | "done" | "error" {
   if (phase.kind === "idle") return "todo";
-  const thisIdx = STEPS.findIndex((s) => s.id === id);
   if (phase.kind === "error") {
-    if (id === "file_ok" && phase.fileName) return "done";
-    return id === "transcribe" ? "error" : "todo";
+    return idx === 0 ? "done" : idx === 1 ? "error" : "todo";
   }
   if (phase.kind === "done") return "done";
-  const uiIdx = uiStepIndex(phase);
-  if (thisIdx < uiIdx) return "done";
-  if (thisIdx === uiIdx) return "active";
+  const cur = activeStep(phase);
+  if (idx < cur) return "done";
+  if (idx === cur) return "active";
   return "todo";
 }
 
-export function ImportFlowStatus({
-  phase,
-  completedNotice,
-  onReadDocx,
-}: Props) {
+export function ImportFlowStatus({ phase, completedNotice }: Props) {
   if (phase.kind === "idle" && !completedNotice) return null;
 
   const tone =
@@ -87,71 +91,58 @@ export function ImportFlowStatus({
       ? "is-error"
       : phase.kind === "done"
         ? "is-done"
-        : phase.kind === "file_ok"
+        : phase.kind === "file"
           ? "is-ok"
-          : phase.kind === "idle"
-            ? "is-ok"
-            : "is-progress";
+          : "is-progress";
 
   let headline = "";
   let detail: string | null = null;
   switch (phase.kind) {
     case "idle":
-      headline = "";
       break;
-    case "file_ok":
-      headline = "Fichier accepté";
+    case "file":
+      headline = "1 — Fichier choisi";
       detail = phase.fileName;
       break;
-    case "verify":
-      headline = phase.note
-        ? "Préparation du fichier…"
-        : "Vérification du fichier…";
-      detail = phase.note || phase.fileName;
-      break;
-    case "transcribe":
+    case "raw":
       if (phase.background) {
-        headline = "En pause — reprise automatique";
-        detail =
-          phase.note ||
-          "Écran verrouillé ou onglet en arrière-plan. La transcription reprendra sans erreur à la réouverture.";
-      } else if (phase.parts && phase.parts > 1 && phase.part) {
-        headline = `Texte brut — partie ${phase.part} / ${phase.parts}`;
-        detail =
-          phase.note ||
-          "Retranscription Whisper : le texte brut sera ensuite envoyé à ChatGPT.";
-      } else if (phase.chunking) {
-        headline = "Retranscription en cours…";
-        detail =
-          phase.note ||
-          "Découpage automatique, puis reconstitution du texte brut.";
+        headline = "2 — Pause (reprise auto)";
+        detail = phase.note || "Écran verrouillé — la retranscription reprendra.";
+      } else if (phase.progress) {
+        headline =
+          phase.parts && phase.part
+            ? `2 — Retranscription ${phase.part}/${phase.parts}`
+            : "2 — Retranscription brute…";
+        detail = phase.note || "Production du texte brut (Whisper).";
       } else {
-        headline = "Retranscription → texte brut…";
-        detail =
-          phase.note ||
-          "Whisper produit le texte brut — ensuite ChatGPT rédige selon le plan.";
+        headline = "2 — Texte brut prêt";
+        detail = "Étape terminée. Choisissez ensuite le plan.";
       }
       break;
-    case "write":
-      headline = phase.planLabel
-        ? `Rédaction « ${phase.planLabel} »…`
-        : "Rédaction ChatGPT…";
-      detail =
-        "Le texte brut est envoyé à ChatGPT, qui rédige selon le plan choisi.";
+    case "plan":
+      headline = "3 — Choix du plan";
+      detail = "Sélectionnez le modèle de compte rendu, puis lancez la rédaction.";
+      break;
+    case "docx":
+      headline = phase.writing
+        ? `4 — Rédaction « ${phase.planLabel} »…`
+        : `4 — Affichage du document (« ${phase.planLabel} »)`;
+      detail = phase.writing
+        ? "ChatGPT rédige selon le plan choisi…"
+        : "Relisez le document (aperçu Word). Puis validez.";
+      break;
+    case "save":
+      headline = "5 — Validation et enregistrement";
+      detail = "Confirmez pour enregistrer dans le journal.";
       break;
     case "done":
-      headline = phase.demo
-        ? "Résultat proposé (mode démo)"
-        : phase.reportLabel
-          ? `Résultat proposé — ${phase.reportLabel}`
-          : "Résultat proposé";
-      detail =
-        phase.chunked && phase.parts && phase.parts > 1
-          ? `${phase.fileName} — texte brut reconstitué (${phase.parts} parties), puis rédaction.`
-          : `${phase.fileName} — Murmure propose le compte rendu. Vous pouvez le lire en Word (.docx).`;
+      headline = "Enregistré";
+      detail = phase.planLabel
+        ? `${phase.fileName} — ${phase.planLabel}`
+        : phase.fileName;
       break;
     case "error":
-      headline = "Échec de l’import";
+      headline = "Échec";
       detail = phase.reason;
       break;
   }
@@ -160,8 +151,8 @@ export function ImportFlowStatus({
     <div className={`import-flow ${tone}`} role="status" aria-live="polite">
       {phase.kind !== "idle" ? (
         <ol className="import-flow-steps">
-          {STEPS.map((s) => {
-            const st = stepState(phase, s.id);
+          {STEPS.map((s, idx) => {
+            const st = stepState(phase, idx);
             return (
               <li key={s.id} className={`import-flow-step is-${st}`}>
                 <span className="import-flow-dot" aria-hidden />
@@ -178,11 +169,6 @@ export function ImportFlowStatus({
       ) : null}
       {headline ? <p className="import-flow-title">{headline}</p> : null}
       {detail ? <p className="import-flow-detail">{detail}</p> : null}
-      {phase.kind === "done" && onReadDocx ? (
-        <button type="button" className="solid-btn docx-cta" onClick={onReadDocx}>
-          Lire le document final (.docx)
-        </button>
-      ) : null}
     </div>
   );
 }
