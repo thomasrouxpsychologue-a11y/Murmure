@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useId, useState } from "react";
 import { blobLooksLikeWav, isAcceptableAudioPick } from "../lib/audio-file";
 import {
   DEFAULT_REPORT_KIND,
@@ -13,43 +13,64 @@ type Props = {
   reportKind: ReportKind;
   onReportKindChange: (kind: ReportKind) => void;
   onAudio: (blob: Blob, meta: { source: "upload"; fileName?: string }) => void;
+  /** Optional: abandon a stuck resume so the user can pick a new file. */
+  onCancelBusy?: () => void;
 };
 
+/**
+ * Safari iOS: never use the `hidden` attribute + programmatic .click() —
+ * the picker often never opens. Overlay a real opacity-0 <input type="file">
+ * on the control so the tap hits the input directly.
+ */
 export function ImportPanel({
   busy,
   reportKind,
   onReportKindChange,
   onAudio,
+  onCancelBusy,
 }: Props) {
-  const fileRef = useRef<HTMLInputElement>(null);
+  const inputId = useId();
   const [error, setError] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
 
   async function onFileChange(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
+    const input = e.target;
+    const file = input.files?.[0];
+    // Reset after reading so the same file can be re-picked on iOS.
+    try {
+      if (!file) return;
 
-    // WAV always welcome — including iOS picks with empty MIME / no extension.
-    const wav =
-      /\.wa(?:v|ve)$/i.test(file.name || "") ||
-      /wav|wave/i.test(file.type || "") ||
-      (await blobLooksLikeWav(file));
+      let wav = false;
+      try {
+        wav =
+          /\.wa(?:v|ve)$/i.test(file.name || "") ||
+          /wav|wave/i.test(file.type || "") ||
+          (await blobLooksLikeWav(file));
+      } catch {
+        wav = /\.wa(?:v|ve)$/i.test(file.name || "");
+      }
 
-    if (!wav && !isAcceptableAudioPick(file)) {
-      setError("Choisissez un fichier audio (wav, mp3, m4a, ogg, webm…).");
-      return;
+      if (!wav && !isAcceptableAudioPick(file)) {
+        setError("Choisissez un fichier audio (wav, mp3, m4a, ogg, webm…).");
+        return;
+      }
+
+      const label = file.name?.trim() || (wav ? "audio.wav" : "audio");
+      const ensuredName =
+        wav && !/\.wa(?:v|ve)$/i.test(label) ? `${label}.wav` : label;
+
+      setError(null);
+      setFileName(ensuredName);
+      onAudio(file, { source: "upload", fileName: ensuredName });
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? `Impossible d’ajouter l’audio : ${err.message}`
+          : "Impossible d’ajouter l’audio. Réessayez.",
+      );
+    } finally {
+      input.value = "";
     }
-
-    const label =
-      file.name?.trim() ||
-      (wav ? "audio.wav" : "audio");
-    const ensuredName =
-      wav && !/\.wa(?:v|ve)$/i.test(label) ? `${label}.wav` : label;
-
-    setError(null);
-    setFileName(ensuredName);
-    onAudio(file, { source: "upload", fileName: ensuredName });
   }
 
   return (
@@ -61,53 +82,63 @@ export function ImportPanel({
         legend="Plan pour ChatGPT (après le texte brut)"
       />
 
-      <button
-        type="button"
-        className="import-file-btn"
-        disabled={busy}
-        onClick={() => fileRef.current?.click()}
+      <div
+        className={
+          busy ? "import-file-wrap is-disabled" : "import-file-wrap"
+        }
       >
-        <span className="import-file-icon" aria-hidden>
-          <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
-            <path
-              d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              strokeLinejoin="round"
-            />
-            <path
-              d="M14 3v5h5"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              strokeLinejoin="round"
-            />
-            <path
-              d="M12 18v-6m0 0 2.5 2.5M12 12l-2.5 2.5"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </span>
-        <span className="import-file-copy">
-          <span className="import-hero-label">Choisir un fichier audio</span>
-          <span className="import-hero-hint">
-            WAV, mp3, m4a. ≤25 Mo d’un coup ; au-delà ~8 Mo. Reprise auto en fond.
+        {/*
+          Keep accept short — Safari iOS can ignore / break on huge lists.
+          WAV + common phone formats; audio/* as catch-all.
+        */}
+        <input
+          id={inputId}
+          className="import-file-input"
+          type="file"
+          accept="audio/*,.wav,.wave,.mp3,.m4a,.caf,.aac,.ogg,.webm,.flac"
+          disabled={busy}
+          onChange={(ev) => {
+            void onFileChange(ev);
+          }}
+        />
+        <label htmlFor={inputId} className="import-file-btn">
+          <span className="import-file-icon" aria-hidden>
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
+              <path
+                d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M14 3v5h5"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M12 18v-6m0 0 2.5 2.5M12 12l-2.5 2.5"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
           </span>
-        </span>
-      </button>
+          <span className="import-file-copy">
+            <span className="import-hero-label">Choisir un fichier audio</span>
+            <span className="import-hero-hint">
+              WAV, mp3, m4a (Plaud / iPhone). Touchez ici pour ajouter.
+            </span>
+          </span>
+        </label>
+      </div>
 
-      {/* WAV MIMEs first: iOS « audio/* » alone often hides .wav in Fichiers. */}
-      <input
-        ref={fileRef}
-        type="file"
-        accept="audio/wav,audio/x-wav,audio/wave,.wav,.wave,audio/mpeg,audio/mp4,audio/x-m4a,audio/*,.mp3,.m4a,.ogg,.opus,.webm,.flac,.aac,.caf,.aiff,.aif,.amr"
-        hidden
-        onChange={(ev) => {
-          void onFileChange(ev);
-        }}
-      />
+      {busy && onCancelBusy ? (
+        <button type="button" className="ghost-btn" onClick={onCancelBusy}>
+          Annuler et choisir un autre fichier
+        </button>
+      ) : null}
 
       {fileName && !busy ? (
         <p className="import-file" aria-live="polite">

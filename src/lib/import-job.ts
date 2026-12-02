@@ -131,6 +131,12 @@ export async function loadActiveImportJob(): Promise<{
   const job = jobs
     .slice()
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]!;
+  // Drop stale jobs so a failed resume can't block new imports forever.
+  const ageMs = Date.now() - Date.parse(job.updatedAt || job.createdAt);
+  if (!Number.isFinite(ageMs) || ageMs > 6 * 60 * 60 * 1000) {
+    await clearImportJob(job.id);
+    return null;
+  }
   if (job.nextIndex >= job.totalParts) {
     await clearImportJob(job.id);
     return null;
