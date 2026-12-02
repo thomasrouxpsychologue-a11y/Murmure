@@ -7,7 +7,7 @@ export function GET() {
     {
       name: "Murmure",
       short_name: "Murmure",
-      description: "Journal vocal privé — capture, transcription, notes.",
+      description: "Journal audio privé — import, transcription Whisper, notes.",
       start_url: "/",
       display: "standalone",
       background_color: "#102018",

@@ -34,7 +34,7 @@ export async function POST(request: Request) {
   let storage;
   try {
     storage = await openMegaStorage();
-    const { name, backup } = await downloadLatestBackup(storage);
+    const { name, backup } = await downloadLatestBackup(storage, identity.sub);
     return NextResponse.json(
       {
         ok: true,
@@ -50,7 +50,10 @@ export async function POST(request: Request) {
     console.error("mega restore failed", err instanceof Error ? err.message : "unknown");
     const msg = err instanceof Error ? err.message : "";
     const friendly =
-      msg.includes("Aucune") || msg.includes("dossier")
+      msg.includes("Aucune") ||
+      msg.includes("dossier") ||
+      msg.includes("autre compte") ||
+      msg.includes("propriétaire")
         ? msg
         : "Échec de la restauration MEGA. Vérifiez les identifiants ou l’existence d’une sauvegarde.";
     return NextResponse.json({ error: friendly }, { status: 502 });

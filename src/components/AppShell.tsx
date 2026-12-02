@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState, useTransition } from "react";
-import { RecorderPanel } from "./RecorderPanel";
+import { ImportPanel } from "./ImportPanel";
 import { JournalList } from "./JournalList";
 import { EntryDetail } from "./EntryDetail";
 import { MegaPanel } from "./MegaPanel";
@@ -54,7 +54,7 @@ export function AppShell() {
 
   async function handleAudio(
     blob: Blob,
-    meta: { source: "record" | "upload" | "mega"; durationMs?: number; fileName?: string },
+    meta: { source: "upload" | "mega"; durationMs?: number; fileName?: string },
   ) {
     setBusy(true);
     setStatusMsg("Transcription en cours…");
@@ -123,7 +123,7 @@ export function AppShell() {
       setStatusMsg(
         data.demoMode
           ? data.message || "Note enregistrée en mode démo."
-          : "Note enregistrée.",
+          : "Note transcrite.",
       );
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Erreur inattendue.");
@@ -164,7 +164,7 @@ export function AppShell() {
             className={view === "home" ? "tab is-active" : "tab"}
             onClick={() => setView("home")}
           >
-            Capturer
+            Importer
           </button>
           <button
             type="button"
@@ -193,12 +193,13 @@ export function AppShell() {
         {view === "home" ? (
           <div className="home">
             <p className="brand">Murmure</p>
-            <h1 className="headline">Votre journal vocal, en texte.</h1>
+            <h1 className="headline">Retranscrire vos audios.</h1>
             <p className="lede">
-              Enregistrez ou importez un audio — il devient une note datée, cherchable.
+              Importez un export Plaud, un enregistrement téléphone ou tout fichier audio —
+              Murmure le transforme en note datée, cherchable. Pas d’enregistrement micro.
             </p>
 
-            <RecorderPanel busy={busy} onAudio={handleAudio} />
+            <ImportPanel busy={busy} onAudio={handleAudio} />
 
             <p className="mode-hint" role="status">
               {apiStatus == null
@@ -240,9 +241,10 @@ export function AppShell() {
         {view === "compte" ? (
           <div className="compte">
             <p className="brand">Murmure</p>
-            <h1 className="headline">Compte &amp; sauvegarde</h1>
+            <h1 className="headline">Compte &amp; MEGA</h1>
             <p className="lede">
-              Vos audios MEGA → transcription Whisper → notes locales. Sauvegarde JSON optionnelle.
+              Importez vos audios depuis MEGA, puis transcrivez-les. Sauvegarde JSON du journal
+              isolée par compte.
             </p>
             <MegaPanel
               entries={entries}
