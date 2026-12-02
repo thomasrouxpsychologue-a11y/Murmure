@@ -2,7 +2,8 @@ import { materializeAudioFile, safeAudioFileName, mimeForAudio } from "./audio-f
 import { prepareWhisperParts } from "./audio-chunk";
 import { REQUEST_MAX_BYTES } from "./audio-limits";
 
-const WHISPER_TIMEOUT_MS = 75_000;
+/** Allow up to ~25 Mo single-shot Whisper calls. */
+const WHISPER_TIMEOUT_MS = 120_000;
 
 /** Strip quotes/whitespace that break Authorization headers. */
 export function sanitizeApiKey(value: string | undefined | null): string {
