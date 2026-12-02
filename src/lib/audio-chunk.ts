@@ -4,14 +4,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { extensionFromName, mimeForAudio, safeAudioFileName } from "./audio-file";
-import { REQUEST_MAX_BYTES, SEGMENT_SECONDS, WHISPER_MAX_BYTES } from "./audio-limits";
+import {
+  CHUNK_PART_BYTES,
+  REQUEST_MAX_BYTES,
+  SEGMENT_SECONDS,
+  SPLIT_THRESHOLD_BYTES,
+  WHISPER_MAX_BYTES,
+} from "./audio-limits";
 import { chunkWavBytes } from "./wav-split";
 
 export {
+  CHUNK_PART_BYTES,
   CLIENT_CHUNK_BYTES,
   LONG_AUDIO_SECONDS,
   REQUEST_MAX_BYTES,
   SEGMENT_SECONDS,
+  SPLIT_THRESHOLD_BYTES,
   UPLOAD_MAX_BYTES,
   WHISPER_CHUNK_BYTES,
   WHISPER_MAX_BYTES,
@@ -94,14 +102,14 @@ async function chunkWithFfmpeg(file: File): Promise<File[]> {
   }
 }
 
-/** Split only above Whisper’s 25 Mo cap — never under. */
+/** Split only above 25 Mo — never under. Pieces use CHUNK_PART_BYTES (~8 Mo). */
 function shouldSplit(file: File): boolean {
-  return file.size > WHISPER_MAX_BYTES;
+  return file.size > SPLIT_THRESHOLD_BYTES;
 }
 
 /**
  * Returns one or more files for Whisper.
- * Files ≤ 25 Mo are never split.
+ * Files ≤ 25 Mo are never split; oversized files are cut into ~8 Mo parts.
  */
 export async function prepareWhisperParts(file: File): Promise<{
   parts: File[];
@@ -121,7 +129,7 @@ export async function prepareWhisperParts(file: File): Promise<{
   const type = mimeForAudio(name, file.type);
   if (isWavLike(name, type)) {
     const buf = new Uint8Array(await file.arrayBuffer());
-    const chunks = chunkWavBytes(buf, WHISPER_MAX_BYTES);
+    const chunks = chunkWavBytes(buf, CHUNK_PART_BYTES);
     const parts = chunks.map(
       (c, i) =>
         new File([c], `part-${String(i + 1).padStart(3, "0")}.wav`, {

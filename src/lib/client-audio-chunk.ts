@@ -1,8 +1,10 @@
 import { blobLooksLikeWav } from "./audio-file";
 import {
+  CHUNK_PART_BYTES,
   CLIENT_CHUNK_BYTES,
   REQUEST_MAX_BYTES,
   SEGMENT_SECONDS,
+  SPLIT_THRESHOLD_BYTES,
   UPLOAD_MAX_BYTES,
   WHISPER_CHUNK_BYTES,
   WHISPER_MAX_BYTES,
@@ -10,8 +12,10 @@ import {
 import { splitWavBlobToFiles } from "./wav-split";
 
 export {
+  CHUNK_PART_BYTES,
   CLIENT_CHUNK_BYTES,
   REQUEST_MAX_BYTES,
+  SPLIT_THRESHOLD_BYTES,
   UPLOAD_MAX_BYTES,
   WHISPER_CHUNK_BYTES,
   WHISPER_MAX_BYTES,
@@ -72,9 +76,9 @@ export function encodeWavSlice(
   return new Blob([ab], { type: "audio/wav" });
 }
 
-/** Split only when the file exceeds Whisper’s 25 Mo cap. */
+/** Split only when the original file exceeds 25 Mo. */
 export async function shouldClientSplit(blob: Blob): Promise<boolean> {
-  return blob.size > WHISPER_MAX_BYTES;
+  return blob.size > SPLIT_THRESHOLD_BYTES;
 }
 
 export type ClientChunkResult = {
@@ -100,8 +104,8 @@ async function splitViaWebAudio(blob: Blob): Promise<ClientChunkResult> {
     const audio = await ctx.decodeAudioData(raw.slice(0));
     const total = audio.length;
     const rate = audio.sampleRate;
-    // Keep each re-encoded WAV under the 25 Mo Whisper cap.
-    const maxSamplesByBytes = Math.floor((WHISPER_MAX_BYTES - 44) / 2);
+    // Keep each re-encoded WAV under the piece budget (~8 Mo).
+    const maxSamplesByBytes = Math.floor((CHUNK_PART_BYTES - 44) / 2);
     const maxSamplesByTime = Math.floor(SEGMENT_SECONDS * rate);
     const windowSamples = Math.max(
       rate,
@@ -149,7 +153,7 @@ export async function prepareClientWhisperParts(
     /wav|wave/i.test(blob.type || "") ||
     (await blobLooksLikeWav(blob));
 
-  if (!force && blob.size <= WHISPER_MAX_BYTES) {
+  if (!force && blob.size <= SPLIT_THRESHOLD_BYTES) {
     const file =
       blob instanceof File
         ? blob
@@ -160,7 +164,7 @@ export async function prepareClientWhisperParts(
   }
 
   if (looksWav) {
-    const parts = await splitWavBlobToFiles(blob, WHISPER_MAX_BYTES);
+    const parts = await splitWavBlobToFiles(blob, CHUNK_PART_BYTES);
     return { parts, chunked: parts.length > 1, method: "wav" };
   }
 

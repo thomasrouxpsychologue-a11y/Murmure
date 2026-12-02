@@ -74,7 +74,7 @@ export function ImportPanel({ busy, onAudio }: Props) {
         <span className="import-file-copy">
           <span className="import-hero-label">Choisir un fichier audio</span>
           <span className="import-hero-hint">
-            WAV, mp3, m4a acceptés. Découpage seulement au-delà de 25 Mo.
+            WAV, mp3, m4a. Découpage seulement au-delà de 25 Mo (~8 Mo / part).
           </span>
         </span>
       </button>
