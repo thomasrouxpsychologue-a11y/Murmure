@@ -1,5 +1,6 @@
 /**
  * Keep the screen awake during long imports so iOS/Android don't suspend the tab.
+ * Wake Lock is released on lock — we re-acquire on visibility / pageshow / resume.
  */
 
 export async function withScreenWakeLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -7,7 +8,6 @@ export async function withScreenWakeLock<T>(fn: () => Promise<T>): Promise<T> {
     return fn();
   }
 
-  // Use the platform WakeLock when available (Safari iOS 16.4+).
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let lock: any = null;
 
@@ -16,6 +16,7 @@ export async function withScreenWakeLock<T>(fn: () => Promise<T>): Promise<T> {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const wl = (navigator as any).wakeLock;
       if (!wl?.request) return;
+      if (document.visibilityState !== "visible") return;
       lock = await wl.request("screen");
     } catch {
       // Permission denied / unsupported — import still runs.
@@ -32,6 +33,9 @@ export async function withScreenWakeLock<T>(fn: () => Promise<T>): Promise<T> {
     }
   };
   document.addEventListener("visibilitychange", onVisibility);
+  window.addEventListener("pageshow", onVisibility);
+  // Page Lifecycle: resume after freeze (Chrome / some Android).
+  document.addEventListener("resume", onVisibility as EventListener);
 
   const onBeforeUnload = (e: BeforeUnloadEvent) => {
     e.preventDefault();
@@ -43,6 +47,8 @@ export async function withScreenWakeLock<T>(fn: () => Promise<T>): Promise<T> {
     return await fn();
   } finally {
     document.removeEventListener("visibilitychange", onVisibility);
+    window.removeEventListener("pageshow", onVisibility);
+    document.removeEventListener("resume", onVisibility as EventListener);
     window.removeEventListener("beforeunload", onBeforeUnload);
     try {
       if (lock && !lock.released) await lock.release();

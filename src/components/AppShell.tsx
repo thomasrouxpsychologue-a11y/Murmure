@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, useTransition } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { ImportPanel } from "./ImportPanel";
 import { ImportFlowStatus, type ImportPhase } from "./ImportFlowStatus";
 import { JournalList } from "./JournalList";
@@ -15,12 +15,23 @@ import {
   WHISPER_MAX_BYTES,
 } from "../lib/client-audio-chunk";
 import {
+  clearImportJob,
+  loadActiveImportJob,
+  saveImportJob,
+  updateImportJobProgress,
+  type PersistedImportJob,
+} from "../lib/import-job";
+import {
   defaultTitle,
   deleteEntry,
   listEntries,
   saveEntry,
   searchEntries,
 } from "../lib/storage";
+import {
+  isTransientNetworkError,
+  withBackgroundRetries,
+} from "../lib/transient-network";
 import type { DiaryEntry, StatusResponse, SummarizeResponse, TranscribeResponse } from "../lib/types";
 import { withScreenWakeLock } from "../lib/wake-lock";
 
@@ -43,6 +54,9 @@ export function AppShell() {
   const [importPhase, setImportPhase] = useState<ImportPhase>({ kind: "idle" });
   const [apiStatus, setApiStatus] = useState<StatusResponse | null>(null);
   const [, startTransition] = useTransition();
+  const resumeStarted = useRef(false);
+  const busyRef = useRef(false);
+  const resumingRef = useRef(false);
 
   const refresh = useCallback(async () => {
     const rows = await listEntries();
@@ -66,45 +80,263 @@ export function AppShell() {
   const active = entries.find((e) => e.id === activeId) ?? null;
 
   async function postTranscribe(file: File): Promise<TranscribeResponse> {
-    const form = new FormData();
-    form.append("audio", file);
-    const res = await fetch("/api/transcribe", { method: "POST", body: form });
-    const rawBody = await res.text();
-    let data: TranscribeResponse & { error?: string; detail?: string };
-    try {
-      data = JSON.parse(rawBody) as TranscribeResponse & {
-        error?: string;
-        detail?: string;
-      };
-    } catch {
-      if (res.status === 413) {
-        throw new Error(
-          "Fichier trop lourd pour un seul envoi (413). Nouvel essai avec découpage…",
+    // Materialize bytes once so retries don't depend on a consumed stream.
+    const bytes = await file.arrayBuffer();
+    const type = file.type || "application/octet-stream";
+    const name = file.name || "audio.bin";
+
+    return withBackgroundRetries(
+      async () => {
+        const form = new FormData();
+        form.append("audio", new File([bytes], name, { type }));
+        let res: Response;
+        try {
+          res = await fetch("/api/transcribe", {
+            method: "POST",
+            body: form,
+            // keepalive helps tiny requests only; audio is too large — omit.
+            cache: "no-store",
+          });
+        } catch (err) {
+          // Surface as Error so withBackgroundRetries can classify it.
+          throw err instanceof Error
+            ? err
+            : new TypeError("Failed to fetch");
+        }
+        const rawBody = await res.text();
+        let data: TranscribeResponse & { error?: string; detail?: string };
+        try {
+          data = JSON.parse(rawBody) as TranscribeResponse & {
+            error?: string;
+            detail?: string;
+          };
+        } catch {
+          if (res.status === 413) {
+            throw new Error(
+              "Fichier trop lourd pour un seul envoi (413). Nouvel essai avec découpage…",
+            );
+          }
+          const gateway =
+            res.status === 502 || res.status === 504 || res.status === 524;
+          // Empty / HTML body often means the connection dropped mid-flight.
+          if (!res.ok && (gateway || !rawBody.trim())) {
+            throw new TypeError(`Load failed (${res.status})`);
+          }
+          throw new Error(
+            res.ok
+              ? "Réponse serveur illisible."
+              : gateway
+                ? `Serveur indisponible (${res.status}). Nouvel essai avec découpage plus court…`
+                : `Serveur indisponible (${res.status}). Réessayez dans un moment.`,
+          );
+        }
+        if (!res.ok) {
+          if (res.status === 413) {
+            throw new Error(
+              data.error ||
+                "Fichier trop lourd pour un seul envoi (413). Nouvel essai avec découpage…",
+            );
+          }
+          if (res.status === 502 || res.status === 504 || res.status === 524) {
+            throw new TypeError(`Load failed (${res.status})`);
+          }
+          const reason = [data.error, data.detail].filter(Boolean).join(" — ");
+          throw new Error(reason || `Transcription impossible (${res.status})`);
+        }
+        if (!data.text?.trim()) {
+          throw new Error("Aucun texte renvoyé par la transcription.");
+        }
+        return data;
+      },
+      {
+        maxAttempts: 8,
+        onWaiting: ({ hidden }) => {
+          setImportPhase((prev) => {
+            if (prev.kind !== "transcribe") {
+              return {
+                kind: "transcribe",
+                fileName: name,
+                background: hidden,
+                note: hidden
+                  ? "Connexion interrompue en arrière-plan — reprise automatique…"
+                  : "Nouvel essai silencieux…",
+              };
+            }
+            return {
+              ...prev,
+              background: hidden,
+              note: hidden
+                ? "Connexion interrompue en arrière-plan — reprise automatique…"
+                : "Nouvel essai silencieux…",
+            };
+          });
+        },
+      },
+    );
+  }
+
+  async function finishEntry(opts: {
+    label: string;
+    fullText: string;
+    demoMode?: boolean;
+    demoMessage?: string;
+    chunked: boolean;
+    partCount: number;
+    durationMs?: number;
+    fileName?: string;
+    audioMimeType?: string;
+    jobId?: string;
+  }) {
+    let summary: string | undefined;
+    if (!opts.demoMode && opts.fullText.length >= 40) {
+      setImportPhase({ kind: "summary", fileName: opts.label });
+      try {
+        const sRes = await withBackgroundRetries(
+          async () => {
+            try {
+              return await fetch("/api/summarize", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ transcript: opts.fullText }),
+                cache: "no-store",
+              });
+            } catch (err) {
+              throw err instanceof Error ? err : new TypeError("Failed to fetch");
+            }
+          },
+          { maxAttempts: 3 },
         );
+        if (sRes.ok) {
+          const sData = (await sRes.json()) as SummarizeResponse;
+          if (sData.summary) summary = sData.summary;
+        }
+      } catch {
+        // summary is optional
       }
-      const gateway = res.status === 502 || res.status === 504 || res.status === 524;
-      throw new Error(
-        res.ok
-          ? "Réponse serveur illisible."
-          : gateway
-            ? `Serveur indisponible (${res.status}). Nouvel essai avec découpage plus court…`
-            : `Serveur indisponible (${res.status}). Réessayez dans un moment.`,
-      );
     }
-    if (!res.ok) {
-      if (res.status === 413) {
-        throw new Error(
-          data.error ||
-            "Fichier trop lourd pour un seul envoi (413). Nouvel essai avec découpage…",
-        );
+
+    const now = new Date();
+    const titleFromFile = displayTitleFromFileName(opts.fileName);
+    const entry: DiaryEntry = {
+      id: newId(),
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      title: titleFromFile || defaultTitle(now),
+      transcript: opts.fullText,
+      summary,
+      durationMs: opts.durationMs,
+      source: "upload",
+      demoMode: Boolean(opts.demoMode),
+      audioMimeType: opts.audioMimeType,
+    };
+    await saveEntry(entry);
+    if (opts.jobId) {
+      try {
+        await clearImportJob(opts.jobId);
+      } catch {
+        // ignore
       }
-      const reason = [data.error, data.detail].filter(Boolean).join(" — ");
-      throw new Error(reason || `Transcription impossible (${res.status})`);
     }
-    if (!data.text?.trim()) {
+    await refresh();
+    setImportPhase({
+      kind: "done",
+      fileName: opts.label,
+      demo: opts.demoMode,
+      chunked: opts.chunked,
+      parts: opts.partCount,
+    });
+    setActiveId(entry.id);
+    setView("detail");
+    setStatusMsg(
+      opts.demoMode
+        ? opts.demoMessage || "Note créée en mode démo."
+        : opts.chunked && opts.partCount > 1
+          ? `Note transcrite (${opts.partCount} parties reconstituées).`
+          : "Note transcrite.",
+    );
+  }
+
+  async function runTranscriptionJob(opts: {
+    label: string;
+    parts: File[];
+    clientChunked: boolean;
+    durationMs?: number;
+    fileName?: string;
+    jobId: string;
+    initialTexts?: string[];
+    startIndex?: number;
+    splitHint?: boolean;
+  }) {
+    const {
+      label,
+      parts,
+      clientChunked,
+      durationMs,
+      fileName,
+      jobId,
+      initialTexts = [],
+      startIndex = 0,
+      splitHint = false,
+    } = opts;
+
+    const texts = initialTexts.slice();
+    let demoMode = false;
+    let demoMessage: string | undefined;
+    let serverChunked = false;
+    let serverParts = parts.length;
+
+    for (let i = startIndex; i < parts.length; i++) {
+      const part = parts[i]!;
+      setImportPhase({
+        kind: "transcribe",
+        fileName: label,
+        part: parts.length > 1 ? i + 1 : undefined,
+        parts: parts.length > 1 ? parts.length : undefined,
+        chunking: splitHint && parts.length === 1,
+        background: false,
+      });
+
+      const data = await postTranscribe(part);
+      texts.push(data.text);
+      if (data.demoMode) {
+        demoMode = true;
+        demoMessage = data.message;
+      }
+      if (data.chunked) serverChunked = true;
+      if (data.parts && data.parts > serverParts) serverParts = data.parts;
+
+      try {
+        await updateImportJobProgress(jobId, {
+          texts: texts.slice(),
+          nextIndex: i + 1,
+          demoMode,
+          demoMessage,
+        });
+      } catch {
+        // Progress persist is best-effort.
+      }
+    }
+
+    const fullText = texts.filter(Boolean).join("\n\n").trim();
+    if (!fullText) {
       throw new Error("Aucun texte renvoyé par la transcription.");
     }
-    return data;
+
+    const chunked = clientChunked || serverChunked || parts.length > 1;
+    const partCount = Math.max(parts.length, serverParts);
+
+    await finishEntry({
+      label,
+      fullText,
+      demoMode,
+      demoMessage,
+      chunked,
+      partCount,
+      durationMs,
+      fileName,
+      audioMimeType: parts[0]?.type,
+      jobId,
+    });
   }
 
   async function handleAudio(
@@ -113,10 +345,10 @@ export function AppShell() {
   ) {
     const label = meta.fileName?.trim() || "audio";
     setBusy(true);
+    busyRef.current = true;
     setStatusMsg(null);
     setImportPhase({ kind: "file_ok", fileName: label });
 
-    // Keep screen awake so the phone doesn’t suspend the tab mid-import.
     await withScreenWakeLock(async () => {
       try {
         if (blob.size > UPLOAD_MAX_BYTES) {
@@ -125,7 +357,6 @@ export function AppShell() {
           );
         }
 
-        // Split only when the original file itself is > 25 Mo (parts ~8 Mo).
         const split = await shouldClientSplit(blob);
         setImportPhase({
           kind: "verify",
@@ -170,52 +401,22 @@ export function AppShell() {
           }
         }
 
-        async function transcribeParts(list: File[], chunkingHint: boolean) {
-          const texts: string[] = [];
-          let demoMode = false;
-          let demoMessage: string | undefined;
-          let serverChunked = false;
-          let serverParts = list.length;
-
-          for (let i = 0; i < list.length; i++) {
-            const part = list[i]!;
-            // If the screen locked mid-flight, wait until we’re visible again.
-            if (
-              typeof document !== "undefined" &&
-              document.visibilityState === "hidden"
-            ) {
-              setImportPhase({
-                kind: "transcribe",
-                fileName: label,
-                chunking: true,
-              });
-              await new Promise<void>((resolve) => {
-                const onVis = () => {
-                  if (document.visibilityState === "visible") {
-                    document.removeEventListener("visibilitychange", onVis);
-                    resolve();
-                  }
-                };
-                document.addEventListener("visibilitychange", onVis);
-              });
-            }
-            setImportPhase({
-              kind: "transcribe",
-              fileName: label,
-              part: list.length > 1 ? i + 1 : undefined,
-              parts: list.length > 1 ? list.length : undefined,
-              chunking: chunkingHint && list.length === 1,
-            });
-            const data = await postTranscribe(part);
-            texts.push(data.text);
-            if (data.demoMode) {
-              demoMode = true;
-              demoMessage = data.message;
-            }
-            if (data.chunked) serverChunked = true;
-            if (data.parts && data.parts > serverParts) serverParts = data.parts;
-          }
-          return { texts, demoMode, demoMessage, serverChunked, serverParts };
+        const jobId = newId();
+        const job: PersistedImportJob = {
+          id: jobId,
+          fileName: label,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          texts: [],
+          nextIndex: 0,
+          totalParts: parts.length,
+          durationMs: meta.durationMs,
+          source: "upload",
+        };
+        try {
+          await saveImportJob(job, parts);
+        } catch {
+          // Persistence optional if quota fails — in-memory still works.
         }
 
         async function forceSplitAndTranscribe(partBytes: number, note: string) {
@@ -226,21 +427,57 @@ export function AppShell() {
           });
           parts = prepared.parts;
           clientChunked = prepared.chunked || parts.length > 1;
-          return transcribeParts(parts, true);
+          try {
+            await clearImportJob(jobId);
+          } catch {
+            // ignore
+          }
+          const nextJobId = newId();
+          try {
+            await saveImportJob(
+              {
+                ...job,
+                id: nextJobId,
+                texts: [],
+                nextIndex: 0,
+                totalParts: parts.length,
+                updatedAt: new Date().toISOString(),
+              },
+              parts,
+            );
+          } catch {
+            // ignore
+          }
+          await runTranscriptionJob({
+            label,
+            parts,
+            clientChunked,
+            durationMs: meta.durationMs,
+            fileName: meta.fileName,
+            jobId: nextJobId,
+            splitHint: true,
+          });
         }
 
-        let result: Awaited<ReturnType<typeof transcribeParts>>;
         try {
-          result = await transcribeParts(parts, split);
+          await runTranscriptionJob({
+            label,
+            parts,
+            clientChunked,
+            durationMs: meta.durationMs,
+            fileName: meta.fileName,
+            jobId,
+            splitHint: split,
+          });
         } catch (err) {
           const msg = err instanceof Error ? err.message : "";
           const retriable =
-            /Serveur indisponible \(50[24]\)|Nouvel essai avec découpage|trop lourd.*413|413|timeout|trop longue/i.test(
+            isTransientNetworkError(err) ||
+            /Serveur indisponible \(50[24]\)|Nouvel essai avec découpage|trop lourd.*413|413|timeout|trop longue|Load failed/i.test(
               msg,
             );
           if (!retriable) throw err;
 
-          // Small files: one simple retry — never explode into many Web Audio parts.
           if (blob.size <= WHISPER_MAX_BYTES) {
             setImportPhase({
               kind: "verify",
@@ -249,109 +486,181 @@ export function AppShell() {
             });
             parts = [await materializeAudioFile(blob, meta.fileName)];
             clientChunked = false;
-            result = await transcribeParts(parts, false);
+            const retryId = newId();
+            try {
+              await clearImportJob(jobId);
+              await saveImportJob(
+                {
+                  ...job,
+                  id: retryId,
+                  texts: [],
+                  nextIndex: 0,
+                  totalParts: 1,
+                  updatedAt: new Date().toISOString(),
+                },
+                parts,
+              );
+            } catch {
+              // ignore
+            }
+            await runTranscriptionJob({
+              label,
+              parts,
+              clientChunked: false,
+              durationMs: meta.durationMs,
+              fileName: meta.fileName,
+              jobId: retryId,
+            });
           } else {
             try {
-              result = await forceSplitAndTranscribe(
+              await forceSplitAndTranscribe(
                 CHUNK_PART_BYTES,
                 "Nouvel essai : découpage ~8 Mo…",
               );
             } catch (err2) {
               const msg2 = err2 instanceof Error ? err2.message : "";
               if (
-                !/Serveur indisponible \(50[24]\)|413|timeout|trop longue|trop lourd/i.test(
-                  msg2,
+                !(
+                  isTransientNetworkError(err2) ||
+                  /Serveur indisponible \(50[24]\)|413|timeout|trop longue|trop lourd|Load failed/i.test(
+                    msg2,
+                  )
                 )
               ) {
                 throw err2;
               }
               try {
-                result = await forceSplitAndTranscribe(
+                await forceSplitAndTranscribe(
                   CHUNK_RETRY_BYTES,
                   "Dernier essai : découpage plus fin (~4 Mo)…",
                 );
               } catch {
                 throw new Error(
-                  "Impossible de transcrire ce fichier malgré le découpage. Réessayez en wav / mp3.",
+                  "Impossible de transcrire ce fichier malgré plusieurs essais. Réessayez en wav / mp3.",
                 );
               }
             }
           }
         }
-
-        const { texts, demoMode, demoMessage, serverChunked, serverParts } =
-          result;
-
-        const fullText = texts.filter(Boolean).join("\n\n").trim();
-        if (!fullText) {
-          throw new Error("Aucun texte renvoyé par la transcription.");
-        }
-
-        const chunked = clientChunked || serverChunked || parts.length > 1;
-        const partCount = Math.max(parts.length, serverParts);
-
-        let summary: string | undefined;
-        if (!demoMode && fullText.length >= 40) {
-          setImportPhase({ kind: "summary", fileName: label });
-          try {
-            const sRes = await fetch("/api/summarize", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ transcript: fullText }),
-            });
-            if (sRes.ok) {
-              const sData = (await sRes.json()) as SummarizeResponse;
-              if (sData.summary) summary = sData.summary;
-            }
-          } catch {
-            // summary is optional
-          }
-        }
-
-        const now = new Date();
-        const titleFromFile = displayTitleFromFileName(meta.fileName);
-        const entry: DiaryEntry = {
-          id: newId(),
-          createdAt: now.toISOString(),
-          updatedAt: now.toISOString(),
-          title: titleFromFile || defaultTitle(now),
-          transcript: fullText,
-          summary,
-          durationMs: meta.durationMs,
-          source: "upload",
-          demoMode,
-          audioMimeType: parts[0]?.type || blob.type,
-        };
-        await saveEntry(entry);
-        await refresh();
-        setImportPhase({
-          kind: "done",
-          fileName: label,
-          demo: demoMode,
-          chunked,
-          parts: partCount,
-        });
-        setActiveId(entry.id);
-        setView("detail");
-        setStatusMsg(
-          demoMode
-            ? demoMessage || "Note créée en mode démo."
-            : chunked && partCount > 1
-              ? `Note transcrite (${partCount} parties reconstituées).`
-              : "Note transcrite.",
-        );
       } catch (err) {
-        const raw = err instanceof Error ? err.message : "Erreur inattendue.";
-        const reason = /did not match the expected pattern/i.test(raw)
-          ? "Envoi du fichier impossible (Safari). Réessayez, ou convertissez en mp3 / m4a."
-          : raw;
-        setImportPhase({ kind: "error", fileName: label, reason });
-        setStatusMsg(reason);
+        // Never surface a transient background abort as a hard failure if we
+        // still have a persisted job — user can reopen and it will resume.
+        if (isTransientNetworkError(err)) {
+          setImportPhase({
+            kind: "transcribe",
+            fileName: label,
+            background: true,
+            note:
+              "Import en attente (arrière-plan). Rouvrez Murmure — la reprise est automatique.",
+          });
+          setStatusMsg(
+            "Transcription en pause — elle reprendra à la réouverture de l’app.",
+          );
+          // Keep busy=false so UI is usable; resume effect will pick up.
+        } else {
+          const raw = err instanceof Error ? err.message : "Erreur inattendue.";
+          const reason = /did not match the expected pattern/i.test(raw)
+            ? "Envoi du fichier impossible (Safari). Réessayez, ou convertissez en mp3 / m4a."
+            : raw;
+          setImportPhase({ kind: "error", fileName: label, reason });
+          setStatusMsg(reason);
+        }
       } finally {
         setBusy(false);
+        busyRef.current = false;
       }
     });
   }
+
+  // Auto-resume an interrupted job after lock / reload / bfcache / unlock.
+  useEffect(() => {
+    const resume = async () => {
+      if (busyRef.current || resumingRef.current) return;
+      let loaded: Awaited<ReturnType<typeof loadActiveImportJob>> = null;
+      try {
+        loaded = await loadActiveImportJob();
+      } catch {
+        return;
+      }
+      if (!loaded) return;
+      if (busyRef.current || resumingRef.current) return;
+      const { job, parts } = loaded;
+
+      resumingRef.current = true;
+      setBusy(true);
+      busyRef.current = true;
+      setView("home");
+      setImportPhase({
+        kind: "transcribe",
+        fileName: job.fileName,
+        part: job.totalParts > 1 ? job.nextIndex + 1 : undefined,
+        parts: job.totalParts > 1 ? job.totalParts : undefined,
+        note: "Reprise de la transcription interrompue…",
+      });
+      setStatusMsg("Reprise automatique de la transcription…");
+
+      await withScreenWakeLock(async () => {
+        try {
+          await runTranscriptionJob({
+            label: job.fileName,
+            parts,
+            clientChunked: job.totalParts > 1,
+            durationMs: job.durationMs,
+            fileName: job.fileName,
+            jobId: job.id,
+            initialTexts: job.texts,
+            startIndex: job.nextIndex,
+            splitHint: job.totalParts > 1,
+          });
+        } catch (err) {
+          if (isTransientNetworkError(err)) {
+            setImportPhase({
+              kind: "transcribe",
+              fileName: job.fileName,
+              background: true,
+              note:
+                "Toujours en pause — rouvrez Murmure pour continuer automatiquement.",
+            });
+            setStatusMsg(
+              "Transcription en pause — elle reprendra à la réouverture.",
+            );
+          } else {
+            const reason =
+              err instanceof Error ? err.message : "Erreur inattendue.";
+            setImportPhase({
+              kind: "error",
+              fileName: job.fileName,
+              reason,
+            });
+            setStatusMsg(reason);
+          }
+        } finally {
+          setBusy(false);
+          busyRef.current = false;
+          resumingRef.current = false;
+        }
+      });
+    };
+
+    if (!resumeStarted.current) {
+      resumeStarted.current = true;
+      void resume();
+    }
+
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void resume();
+    };
+    const onPageShow = () => {
+      void resume();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("pageshow", onPageShow);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- resume helpers close over latest runTranscriptionJob via mount + events
+  }, []);
 
   async function patchActive(
     patch: Pick<DiaryEntry, "title" | "transcript" | "summary">,

@@ -1,9 +1,11 @@
 import type { DiaryEntry } from "./types";
 
 const DB_NAME = "murmure-diary";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE = "entries";
 const SETTINGS_STORE = "settings";
+const JOB_STORE = "importJobs";
+const PART_STORE = "importParts";
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -17,6 +19,13 @@ function openDb(): Promise<IDBDatabase> {
       // Keep settings store for DB version compatibility (legacy MEGA rows ignored).
       if (!db.objectStoreNames.contains(SETTINGS_STORE)) {
         db.createObjectStore(SETTINGS_STORE, { keyPath: "id" });
+      }
+      // In-progress transcription (resume after lock / background).
+      if (!db.objectStoreNames.contains(JOB_STORE)) {
+        db.createObjectStore(JOB_STORE, { keyPath: "id" });
+      }
+      if (!db.objectStoreNames.contains(PART_STORE)) {
+        db.createObjectStore(PART_STORE, { keyPath: "key" });
       }
     };
     req.onsuccess = () => resolve(req.result);
