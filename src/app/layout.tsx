@@ -1,17 +1,26 @@
 import type { Metadata, Viewport } from "next";
-import { Fraunces, Figtree } from "next/font/google";
+import localFont from "next/font/local";
 import "./globals.css";
 
-const display = Fraunces({
+const display = localFont({
+  src: [
+    { path: "../fonts/fraunces-latin-500-normal.woff2", weight: "500", style: "normal" },
+    { path: "../fonts/fraunces-latin-600-normal.woff2", weight: "600", style: "normal" },
+    { path: "../fonts/fraunces-latin-700-normal.woff2", weight: "700", style: "normal" },
+  ],
   variable: "--font-display",
-  subsets: ["latin"],
-  weight: ["500", "600", "700"],
+  display: "swap",
 });
 
-const sans = Figtree({
+const sans = localFont({
+  src: [
+    { path: "../fonts/figtree-latin-400-normal.woff2", weight: "400", style: "normal" },
+    { path: "../fonts/figtree-latin-500-normal.woff2", weight: "500", style: "normal" },
+    { path: "../fonts/figtree-latin-600-normal.woff2", weight: "600", style: "normal" },
+    { path: "../fonts/figtree-latin-700-normal.woff2", weight: "700", style: "normal" },
+  ],
   variable: "--font-sans",
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
+  display: "swap",
 });
 
 export const metadata: Metadata = {
