@@ -4,7 +4,7 @@ import { hasOpenAiKey } from "../../../lib/openai";
 export const runtime = "nodejs";
 
 /** Bump when shipping UI users must not confuse with cache. */
-const BUILD_ID = "fix-wav-formdata-2026-12-02o";
+const BUILD_ID = "any-filename-audio-2026-12-02p";
 
 export async function GET() {
   const ready = hasOpenAiKey();

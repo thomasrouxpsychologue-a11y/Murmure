@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useState, useTransition } from "react"
 import { ImportPanel } from "./ImportPanel";
 import { JournalList } from "./JournalList";
 import { EntryDetail } from "./EntryDetail";
-import { toWhisperFile } from "../lib/audio-file";
+import { displayTitleFromFileName, toWhisperFile } from "../lib/audio-file";
 import {
   defaultTitle,
   deleteEntry,
@@ -67,7 +67,17 @@ export function AppShell() {
       // « The string did not match the expected pattern. »
       form.append("audio", safeFile);
 
-      const res = await fetch("/api/transcribe", { method: "POST", body: form });
+      const headers: HeadersInit = {};
+      if (meta.fileName) {
+        // Original name for server (may include accents/spaces); upload File stays ASCII-safe.
+        try {
+          headers["x-murmure-filename"] = encodeURIComponent(meta.fileName);
+        } catch {
+          // ignore header if encode fails
+        }
+      }
+
+      const res = await fetch("/api/transcribe", { method: "POST", headers, body: form });
       const data = (await res.json()) as TranscribeResponse & { error?: string };
       if (!res.ok) {
         throw new Error(data.error || "Transcription impossible");
@@ -92,9 +102,8 @@ export function AppShell() {
       }
 
       const now = new Date();
-      const titleFromFile = (meta.fileName || safeFile.name)
-        .replace(/\.[^.]+$/, "")
-        .trim();
+      // Keep original name for the journal title (accents, spaces, etc.).
+      const titleFromFile = displayTitleFromFileName(meta.fileName);
       const entry: DiaryEntry = {
         id: newId(),
         createdAt: now.toISOString(),
