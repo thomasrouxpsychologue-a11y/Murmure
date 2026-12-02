@@ -67,18 +67,22 @@ export function AppShell() {
       form.append("audio", safeFile);
 
       const res = await fetch("/api/transcribe", { method: "POST", body: form });
-      let data: TranscribeResponse & { error?: string };
+      const rawBody = await res.text();
+      let data: TranscribeResponse & { error?: string; detail?: string };
       try {
-        data = (await res.json()) as TranscribeResponse & { error?: string };
+        data = JSON.parse(rawBody) as TranscribeResponse & {
+          error?: string;
+          detail?: string;
+        };
       } catch {
         throw new Error(
           res.ok
             ? "Réponse serveur illisible."
-            : `Transcription impossible (${res.status}).`,
+            : `Transcription impossible (${res.status}). Réessayez ; si ça continue, le serveur a planté avant la réponse.`,
         );
       }
       if (!res.ok) {
-        throw new Error(data.error || "Transcription impossible");
+        throw new Error(data.error || `Transcription impossible (${res.status})`);
       }
       if (!data.text?.trim()) {
         throw new Error("Aucun texte renvoyé par la transcription.");
