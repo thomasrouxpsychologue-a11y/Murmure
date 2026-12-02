@@ -4,16 +4,18 @@ import { useCallback, useEffect, useMemo, useState, useTransition } from "react"
 import { RecorderPanel } from "./RecorderPanel";
 import { JournalList } from "./JournalList";
 import { EntryDetail } from "./EntryDetail";
+import { MegaPanel } from "./MegaPanel";
 import {
   defaultTitle,
   deleteEntry,
   listEntries,
+  replaceAllEntries,
   saveEntry,
   searchEntries,
 } from "../lib/storage";
 import type { DiaryEntry, StatusResponse, SummarizeResponse, TranscribeResponse } from "../lib/types";
 
-type View = "home" | "journal" | "detail";
+type View = "home" | "journal" | "detail" | "compte";
 
 function newId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
@@ -42,7 +44,9 @@ export function AppShell() {
     void fetch("/api/status")
       .then((r) => r.json())
       .then((d: StatusResponse) => setApiStatus(d))
-      .catch(() => setApiStatus({ whisperReady: false, llmReady: false }));
+      .catch(() =>
+        setApiStatus({ whisperReady: false, llmReady: false, megaReady: false }),
+      );
   }, [refresh]);
 
   const filtered = useMemo(() => searchEntries(entries, query), [entries, query]);
@@ -160,6 +164,16 @@ export function AppShell() {
           >
             Journal
           </button>
+          <button
+            type="button"
+            className={view === "compte" ? "tab is-active" : "tab"}
+            onClick={() => {
+              setView("compte");
+              setActiveId(null);
+            }}
+          >
+            Compte
+          </button>
         </nav>
       </header>
 
@@ -209,6 +223,24 @@ export function AppShell() {
               setView("journal");
             }}
           />
+        ) : null}
+
+        {view === "compte" ? (
+          <div className="compte">
+            <p className="brand">Murmure</p>
+            <h1 className="headline">Compte &amp; sauvegarde</h1>
+            <p className="lede">
+              Whisper via OpenAI, journal local IndexedDB, copie chiffrée optionnelle sur MEGA.
+            </p>
+            <MegaPanel
+              entries={entries}
+              megaReady={Boolean(apiStatus?.megaReady)}
+              onRestored={async (rows) => {
+                await replaceAllEntries(rows);
+                await refresh();
+              }}
+            />
+          </div>
         ) : null}
       </main>
     </div>

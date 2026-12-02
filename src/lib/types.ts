@@ -26,4 +26,5 @@ export type SummarizeResponse = {
 export type StatusResponse = {
   whisperReady: boolean;
   llmReady: boolean;
+  megaReady?: boolean;
 };
