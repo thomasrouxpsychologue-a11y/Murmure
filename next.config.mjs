@@ -1,6 +1,5 @@
-import type { NextConfig } from "next";
-
-const nextConfig: NextConfig = {
+/** @type {import('next').NextConfig} */
+const nextConfig = {
   // identity.ts imports ./identity.dev.js (TS ESM style); map .js → .ts for webpack.
   webpack: (config) => {
     config.resolve.extensionAlias = {
