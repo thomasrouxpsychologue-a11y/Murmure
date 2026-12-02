@@ -31,12 +31,22 @@ export async function GET(request: Request) {
     );
   }
 
+  const from = new URL(request.url).searchParams.get("from")?.trim().toLowerCase();
+  // Default root: list/import without navigating MEGA folders or requiring MEGA_AUDIO_FOLDER.
+  const scope = from === "folder" ? "folder" : "root";
+
   let storage;
   try {
     storage = await openMegaStorage();
-    const { folder, files, warning } = await listMegaAudio(storage);
+    const { folder, files, warning } = await listMegaAudio(storage, 250, { scope });
     return NextResponse.json(
-      { folder, files, count: files.length, warning: warning ?? null },
+      {
+        folder,
+        files,
+        count: files.length,
+        warning: warning ?? null,
+        scope,
+      },
       { headers: { "cache-control": "private, no-store" } },
     );
   } catch (err) {
