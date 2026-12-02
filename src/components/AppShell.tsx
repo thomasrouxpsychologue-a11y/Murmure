@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useState, useTransition } from "react"
 import { ImportPanel } from "./ImportPanel";
 import { JournalList } from "./JournalList";
 import { EntryDetail } from "./EntryDetail";
-import { displayTitleFromFileName, toWhisperFile } from "../lib/audio-file";
+import { buildUploadAudioFile, displayTitleFromFileName } from "../lib/audio-file";
 import {
   defaultTitle,
   deleteEntry,
@@ -61,30 +61,31 @@ export function AppShell() {
     setBusy(true);
     setStatusMsg("Transcription en cours…");
     try {
-      const safeFile = toWhisperFile(blob, meta.fileName);
+      // Copy bytes + fixed name `audio.<ext>` — Safari-safe FormData.
+      const safeFile = await buildUploadAudioFile(blob, meta.fileName);
       const form = new FormData();
-      // Avoid FormData 3rd-arg filename — Safari iOS throws
-      // « The string did not match the expected pattern. »
       form.append("audio", safeFile);
 
-      const headers: HeadersInit = {};
-      if (meta.fileName) {
-        // Original name for server (may include accents/spaces); upload File stays ASCII-safe.
-        try {
-          headers["x-murmure-filename"] = encodeURIComponent(meta.fileName);
-        } catch {
-          // ignore header if encode fails
-        }
+      const res = await fetch("/api/transcribe", { method: "POST", body: form });
+      let data: TranscribeResponse & { error?: string };
+      try {
+        data = (await res.json()) as TranscribeResponse & { error?: string };
+      } catch {
+        throw new Error(
+          res.ok
+            ? "Réponse serveur illisible."
+            : `Transcription impossible (${res.status}).`,
+        );
       }
-
-      const res = await fetch("/api/transcribe", { method: "POST", headers, body: form });
-      const data = (await res.json()) as TranscribeResponse & { error?: string };
       if (!res.ok) {
         throw new Error(data.error || "Transcription impossible");
       }
+      if (!data.text?.trim()) {
+        throw new Error("Aucun texte renvoyé par la transcription.");
+      }
 
       let summary: string | undefined;
-      if (!data.demoMode && data.text && data.text.length >= 40) {
+      if (!data.demoMode && data.text.length >= 40) {
         setStatusMsg("Résumé en cours…");
         try {
           const sRes = await fetch("/api/summarize", {

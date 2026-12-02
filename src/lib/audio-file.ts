@@ -1,6 +1,6 @@
 /**
- * Accept any original filename for display; always ship an ASCII-safe
- * File to FormData / Whisper (Safari iOS throws on odd names).
+ * Accept any original filename for display; always ship a tiny ASCII
+ * `audio.<ext>` File to FormData / Whisper (Safari iOS is strict).
  */
 
 const EXT_MIME: Record<string, string> = {
@@ -29,7 +29,6 @@ export function extensionFromName(name: string | undefined | null): string {
   if (!name) return "";
   const m = name.match(EXT_RE);
   if (m?.[1]) return m[1].toLowerCase();
-  // last segment after a dot, if it looks like an extension
   if (!name.includes(".")) return "";
   const tail = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
   if (/^[a-z0-9]{1,5}$/.test(tail) && EXT_MIME[tail]) return tail;
@@ -61,36 +60,23 @@ export function displayTitleFromFileName(rawName: string | undefined | null): st
   return title.trim() || rawName.trim();
 }
 
+/** Resolve extension for Whisper — never empty. */
+export function resolveAudioExt(
+  rawName: string | undefined | null,
+  mime: string | undefined | null,
+): string {
+  return extensionFromName(rawName) || extensionFromMime(mime) || "wav";
+}
+
 /**
- * Strict ASCII basename for FormData / Whisper.
- * Original name may contain anything — never used as upload filename.
+ * Upload filename is ALWAYS `audio.<ext>` — never derived from the original.
+ * Original names (spaces, accents, apostrophes, no extension…) stay for UI only.
  */
 export function safeAudioFileName(
   rawName: string | undefined | null,
   mime: string | undefined | null,
 ): string {
-  const ext =
-    extensionFromName(rawName) ||
-    extensionFromMime(mime) ||
-    "wav";
-
-  const withoutExt = (rawName ?? "")
-    .replace(EXT_RE, "")
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, ""); // strip combining accents
-
-  // Only [A-Za-z0-9._-] — Safari FormData / File constructor are strict.
-  let base = withoutExt
-    .replace(/[^A-Za-z0-9._-]+/g, "_")
-    .replace(/_+/g, "_")
-    .replace(/^[._-]+|[._-]+$/g, "")
-    .slice(0, 60);
-
-  if (!base || !/^[A-Za-z0-9]/.test(base)) {
-    base = `audio_${Date.now().toString(36)}`;
-  }
-
-  return `${base}.${ext}`;
+  return `audio.${resolveAudioExt(rawName, mime)}`;
 }
 
 export function mimeForAudio(
@@ -99,9 +85,8 @@ export function mimeForAudio(
 ): string {
   const raw = (mime ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
   if (raw.startsWith("audio/")) return raw;
-  // iOS sometimes labels m4a as video/mp4
   if (raw === "video/mp4" || raw === "video/quicktime") return "audio/mp4";
-  const ext = extensionFromName(name) || extensionFromMime(mime) || "wav";
+  const ext = resolveAudioExt(name, mime);
   return EXT_MIME[ext] ?? "audio/wav";
 }
 
@@ -110,17 +95,24 @@ export function isAcceptableAudioPick(file: File): boolean {
   if (!file || file.size <= 0) return false;
   const t = (file.type || "").toLowerCase().split(";")[0]?.trim() ?? "";
   if (t.startsWith("audio/")) return true;
-  if (t === "video/mp4" || t === "video/quicktime") return true; // m4a / voice memos
+  if (t === "video/mp4" || t === "video/quicktime") return true;
   if (t.startsWith("image/") || t.startsWith("text/") || t.includes("pdf") || t.includes("zip")) {
     return false;
   }
-  // Empty / octet-stream / unknown: accept any name (incl. no extension).
   if (!t || t === "application/octet-stream") return true;
   if (EXT_RE.test(file.name || "")) return true;
   return false;
 }
 
-/** Build a File Safari + Whisper accept — never throws on exotic original names. */
+function makeFile(bits: BlobPart[], name: string, type: string): File {
+  try {
+    return new File(bits, name, { type, lastModified: Date.now() });
+  } catch {
+    return new File(bits, "audio.wav", { type: "audio/wav", lastModified: Date.now() });
+  }
+}
+
+/** Sync helper (server + simple clients). Prefer {@link buildUploadAudioFile} on iOS. */
 export function toWhisperFile(blob: Blob, rawName?: string | null): File {
   const original =
     rawName ||
@@ -128,13 +120,27 @@ export function toWhisperFile(blob: Blob, rawName?: string | null): File {
     "note";
   const name = safeAudioFileName(original, blob.type);
   const type = mimeForAudio(original, blob.type);
+  return makeFile([blob], name, type);
+}
+
+/**
+ * Safari-safe upload File: copy bytes via arrayBuffer so iOS File metadata
+ * cannot leak into FormData (avoids « The string did not match the expected pattern »).
+ */
+export async function buildUploadAudioFile(
+  blob: Blob,
+  rawName?: string | null,
+): Promise<File> {
+  const original =
+    rawName ||
+    (blob instanceof File && blob.name ? blob.name : null) ||
+    "note";
+  const name = safeAudioFileName(original, blob.type);
+  const type = mimeForAudio(original, blob.type);
   try {
-    return new File([blob], name, { type, lastModified: Date.now() });
+    const buf = await blob.arrayBuffer();
+    return makeFile([buf], name, type);
   } catch {
-    // Absolute fallback if the runtime still rejects the name/type.
-    return new File([blob], `audio_${Date.now().toString(36)}.wav`, {
-      type: "audio/wav",
-      lastModified: Date.now(),
-    });
+    return makeFile([blob], "audio.wav", "audio/wav");
   }
 }
