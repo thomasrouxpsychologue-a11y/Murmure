@@ -34,18 +34,19 @@ export async function GET(request: Request) {
   let storage;
   try {
     storage = await openMegaStorage();
-    const { folder, files } = await listMegaAudio(storage);
+    const { folder, files, warning } = await listMegaAudio(storage);
     return NextResponse.json(
-      { folder, files, count: files.length },
+      { folder, files, count: files.length, warning: warning ?? null },
       { headers: { "cache-control": "private, no-store" } },
     );
   } catch (err) {
     console.error("mega audio list failed", err instanceof Error ? err.message : "unknown");
+    const msg = err instanceof Error ? err.message : "";
     return NextResponse.json(
       {
         error:
-          err instanceof Error && err.message.includes("Dossier MEGA")
-            ? err.message
+          msg.includes("Connexion MEGA") || msg.includes("Dossier")
+            ? msg
             : "Impossible de lister les audios MEGA.",
       },
       { status: 502 },
