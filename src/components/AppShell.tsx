@@ -7,6 +7,11 @@ import { JournalList } from "./JournalList";
 import { EntryDetail } from "./EntryDetail";
 import { materializeAudioFile, displayTitleFromFileName } from "../lib/audio-file";
 import {
+  prepareClientWhisperParts,
+  UPLOAD_MAX_BYTES,
+  WHISPER_CHUNK_BYTES,
+} from "../lib/client-audio-chunk";
+import {
   defaultTitle,
   deleteEntry,
   listEntries,
@@ -56,6 +61,34 @@ export function AppShell() {
   const filtered = useMemo(() => searchEntries(entries, query), [entries, query]);
   const active = entries.find((e) => e.id === activeId) ?? null;
 
+  async function postTranscribe(file: File): Promise<TranscribeResponse> {
+    const form = new FormData();
+    form.append("audio", file);
+    const res = await fetch("/api/transcribe", { method: "POST", body: form });
+    const rawBody = await res.text();
+    let data: TranscribeResponse & { error?: string; detail?: string };
+    try {
+      data = JSON.parse(rawBody) as TranscribeResponse & {
+        error?: string;
+        detail?: string;
+      };
+    } catch {
+      throw new Error(
+        res.ok
+          ? "Réponse serveur illisible."
+          : `Serveur indisponible (${res.status}). Réessayez ; si ça continue, le plantage a lieu avant la réponse JSON.`,
+      );
+    }
+    if (!res.ok) {
+      const reason = [data.error, data.detail].filter(Boolean).join(" — ");
+      throw new Error(reason || `Transcription impossible (${res.status})`);
+    }
+    if (!data.text?.trim()) {
+      throw new Error("Aucun texte renvoyé par la transcription.");
+    }
+    return data;
+  }
+
   async function handleAudio(
     blob: Blob,
     meta: { source: "upload"; durationMs?: number; fileName?: string },
@@ -65,44 +98,77 @@ export function AppShell() {
     setStatusMsg(null);
     setImportPhase({ kind: "file_ok", fileName: label });
     try {
-      setImportPhase({ kind: "verify", fileName: label });
-      // Copy bytes + fixed name `audio.<ext>` — Safari-safe FormData.
-      const safeFile = await materializeAudioFile(blob, meta.fileName);
-      const form = new FormData();
-      form.append("audio", safeFile);
-
-      setImportPhase({ kind: "transcribe", fileName: label });
-      const res = await fetch("/api/transcribe", { method: "POST", body: form });
-      const rawBody = await res.text();
-      let data: TranscribeResponse & { error?: string; detail?: string };
-      try {
-        data = JSON.parse(rawBody) as TranscribeResponse & {
-          error?: string;
-          detail?: string;
-        };
-      } catch {
+      if (blob.size > UPLOAD_MAX_BYTES) {
         throw new Error(
-          res.ok
-            ? "Réponse serveur illisible."
-            : `Serveur indisponible (${res.status}). Réessayez ; si ça continue, le plantage a lieu avant la réponse JSON.`,
+          `Fichier trop volumineux (max ~${Math.round(UPLOAD_MAX_BYTES / (1024 * 1024))} Mo).`,
         );
       }
-      if (!res.ok) {
-        const reason = [data.error, data.detail].filter(Boolean).join(" — ");
-        throw new Error(reason || `Transcription impossible (${res.status})`);
+
+      const large = blob.size > WHISPER_CHUNK_BYTES;
+      setImportPhase({
+        kind: "verify",
+        fileName: label,
+        note: large
+          ? "Fichier volumineux : découpage automatique en cours…"
+          : undefined,
+      });
+
+      let parts: File[] = [];
+      let clientChunked = false;
+      if (large) {
+        try {
+          const prepared = await prepareClientWhisperParts(blob, meta.fileName);
+          parts = prepared.parts;
+          clientChunked = prepared.chunked;
+        } catch {
+          // Fallback: send whole file — server may ffmpeg-split.
+          parts = [await materializeAudioFile(blob, meta.fileName)];
+        }
+      } else {
+        parts = [await materializeAudioFile(blob, meta.fileName)];
       }
-      if (!data.text?.trim()) {
+
+      const texts: string[] = [];
+      let demoMode = false;
+      let demoMessage: string | undefined;
+      let serverChunked = false;
+      let serverParts = parts.length;
+
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i]!;
+        setImportPhase({
+          kind: "transcribe",
+          fileName: label,
+          part: parts.length > 1 ? i + 1 : undefined,
+          parts: parts.length > 1 ? parts.length : undefined,
+          chunking: large && parts.length === 1,
+        });
+        const data = await postTranscribe(part);
+        texts.push(data.text);
+        if (data.demoMode) {
+          demoMode = true;
+          demoMessage = data.message;
+        }
+        if (data.chunked) serverChunked = true;
+        if (data.parts && data.parts > serverParts) serverParts = data.parts;
+      }
+
+      const fullText = texts.filter(Boolean).join("\n\n").trim();
+      if (!fullText) {
         throw new Error("Aucun texte renvoyé par la transcription.");
       }
 
+      const chunked = clientChunked || serverChunked || parts.length > 1;
+      const partCount = Math.max(parts.length, serverParts);
+
       let summary: string | undefined;
-      if (!data.demoMode && data.text.length >= 40) {
+      if (!demoMode && fullText.length >= 40) {
         setImportPhase({ kind: "summary", fileName: label });
         try {
           const sRes = await fetch("/api/summarize", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ transcript: data.text }),
+            body: JSON.stringify({ transcript: fullText }),
           });
           if (sRes.ok) {
             const sData = (await sRes.json()) as SummarizeResponse;
@@ -114,29 +180,36 @@ export function AppShell() {
       }
 
       const now = new Date();
-      // Keep original name for the journal title (accents, spaces, etc.).
       const titleFromFile = displayTitleFromFileName(meta.fileName);
       const entry: DiaryEntry = {
         id: newId(),
         createdAt: now.toISOString(),
         updatedAt: now.toISOString(),
         title: titleFromFile || defaultTitle(now),
-        transcript: data.text,
+        transcript: fullText,
         summary,
         durationMs: meta.durationMs,
         source: "upload",
-        demoMode: data.demoMode,
-        audioMimeType: safeFile.type || blob.type,
+        demoMode,
+        audioMimeType: parts[0]?.type || blob.type,
       };
       await saveEntry(entry);
       await refresh();
-      setImportPhase({ kind: "done", fileName: label, demo: data.demoMode });
+      setImportPhase({
+        kind: "done",
+        fileName: label,
+        demo: demoMode,
+        chunked,
+        parts: partCount,
+      });
       setActiveId(entry.id);
       setView("detail");
       setStatusMsg(
-        data.demoMode
-          ? data.message || "Note créée en mode démo."
-          : "Note transcrite.",
+        demoMode
+          ? demoMessage || "Note créée en mode démo."
+          : chunked && partCount > 1
+            ? `Note transcrite (${partCount} parties reconstituées).`
+            : "Note transcrite.",
       );
     } catch (err) {
       const raw = err instanceof Error ? err.message : "Erreur inattendue.";

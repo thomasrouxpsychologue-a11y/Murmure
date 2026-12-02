@@ -62,7 +62,8 @@ export function ImportPanel({ busy, onAudio }: Props) {
         <span className="import-file-copy">
           <span className="import-hero-label">Choisir un fichier audio</span>
           <span className="import-hero-hint">
-            Export Plaud Note Pro, fichier du téléphone, mp3 / m4a / wav…
+            Export Plaud, téléphone… Les gros fichiers sont découpés
+            automatiquement.
           </span>
         </span>
       </button>

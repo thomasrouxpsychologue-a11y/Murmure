@@ -16,6 +16,9 @@ export type TranscribeResponse = {
   text: string;
   demoMode: boolean;
   message?: string;
+  chunked?: boolean;
+  parts?: number;
+  method?: string;
 };
 
 export type SummarizeResponse = {

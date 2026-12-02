@@ -1,6 +1,7 @@
 import { materializeAudioFile, safeAudioFileName, mimeForAudio } from "./audio-file";
+import { prepareWhisperParts } from "./audio-chunk";
+import { UPLOAD_MAX_BYTES } from "./audio-limits";
 
-const MAX_AUDIO_BYTES = 24 * 1024 * 1024; // under Whisper 25 MB limit
 const WHISPER_TIMEOUT_MS = 90_000;
 
 /** Strip quotes/whitespace that break Authorization headers. */
@@ -14,7 +15,7 @@ export function hasOpenAiKey(): boolean {
 }
 
 export function maxAudioBytes(): number {
-  return MAX_AUDIO_BYTES;
+  return UPLOAD_MAX_BYTES;
 }
 
 export async function whisperTranscribe(file: File): Promise<string> {
@@ -68,6 +69,30 @@ export async function whisperTranscribe(file: File): Promise<string> {
 
   const data = (await res.json()) as { text?: string };
   return (data.text ?? "").trim();
+}
+
+export type WhisperSmartResult = {
+  text: string;
+  chunked: boolean;
+  parts: number;
+  method: "none" | "ffmpeg" | "wav";
+};
+
+/** Découpe si besoin, transcrit chaque part, fusionne le texte. */
+export async function whisperTranscribeSmart(
+  file: File,
+): Promise<WhisperSmartResult> {
+  const prepared = await prepareWhisperParts(file);
+  const texts: string[] = [];
+  for (const part of prepared.parts) {
+    texts.push(await whisperTranscribe(part));
+  }
+  return {
+    text: texts.filter(Boolean).join("\n\n").trim(),
+    chunked: prepared.chunked,
+    parts: prepared.parts.length,
+    method: prepared.method,
+  };
 }
 
 export async function chatSummary(transcript: string): Promise<string> {
