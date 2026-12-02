@@ -46,7 +46,7 @@ export async function POST(request: Request) {
     }
     if (raw.size > maxAudioBytes()) {
       return jsonError(
-        `Fichier trop volumineux pour Whisper (max ${Math.round(WHISPER_MAX_BYTES / (1024 * 1024))} Mo). Les fichiers plus lourds sont découpés automatiquement.`,
+        `Partie trop volumineuse pour Whisper (max ${Math.round(WHISPER_MAX_BYTES / (1024 * 1024))} Mo). Murmure découpe automatiquement les gros fichiers.`,
         413,
       );
     }

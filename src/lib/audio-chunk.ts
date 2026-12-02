@@ -9,12 +9,12 @@ import {
   REQUEST_MAX_BYTES,
   SEGMENT_SECONDS,
   SPLIT_THRESHOLD_BYTES,
-  WHISPER_MAX_BYTES,
 } from "./audio-limits";
 import { chunkWavBytes } from "./wav-split";
 
 export {
   CHUNK_PART_BYTES,
+  CHUNK_RETRY_BYTES,
   CLIENT_CHUNK_BYTES,
   LONG_AUDIO_SECONDS,
   REQUEST_MAX_BYTES,
@@ -102,14 +102,14 @@ async function chunkWithFfmpeg(file: File): Promise<File[]> {
   }
 }
 
-/** Split only above 25 Mo — never under. Pieces use CHUNK_PART_BYTES (~8 Mo). */
+/** Split above the piece budget so any original size can be transcribed. */
 function shouldSplit(file: File): boolean {
   return file.size > SPLIT_THRESHOLD_BYTES;
 }
 
 /**
  * Returns one or more files for Whisper.
- * Files ≤ 25 Mo are never split; oversized files are cut into ~8 Mo parts.
+ * Oversized inputs are cut into ~8 Mo parts (ffmpeg or WAV).
  */
 export async function prepareWhisperParts(file: File): Promise<{
   parts: File[];

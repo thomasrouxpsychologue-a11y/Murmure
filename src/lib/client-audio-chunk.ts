@@ -1,6 +1,7 @@
 import { blobLooksLikeWav } from "./audio-file";
 import {
   CHUNK_PART_BYTES,
+  CHUNK_RETRY_BYTES,
   CLIENT_CHUNK_BYTES,
   REQUEST_MAX_BYTES,
   SEGMENT_SECONDS,
@@ -13,6 +14,7 @@ import { splitWavBlobToFiles } from "./wav-split";
 
 export {
   CHUNK_PART_BYTES,
+  CHUNK_RETRY_BYTES,
   CLIENT_CHUNK_BYTES,
   REQUEST_MAX_BYTES,
   SPLIT_THRESHOLD_BYTES,
@@ -76,7 +78,7 @@ export function encodeWavSlice(
   return new Blob([ab], { type: "audio/wav" });
 }
 
-/** Split only when the original file exceeds 25 Mo. */
+/** Split when the file exceeds the piece budget — any larger size is OK. */
 export async function shouldClientSplit(blob: Blob): Promise<boolean> {
   return blob.size > SPLIT_THRESHOLD_BYTES;
 }
@@ -87,7 +89,10 @@ export type ClientChunkResult = {
   method: "none" | "wav" | "webaudio";
 };
 
-async function splitViaWebAudio(blob: Blob): Promise<ClientChunkResult> {
+async function splitViaWebAudio(
+  blob: Blob,
+  partBytes: number,
+): Promise<ClientChunkResult> {
   const AudioCtx =
     typeof window !== "undefined"
       ? window.AudioContext ||
@@ -104,8 +109,7 @@ async function splitViaWebAudio(blob: Blob): Promise<ClientChunkResult> {
     const audio = await ctx.decodeAudioData(raw.slice(0));
     const total = audio.length;
     const rate = audio.sampleRate;
-    // Keep each re-encoded WAV under the piece budget (~8 Mo).
-    const maxSamplesByBytes = Math.floor((CHUNK_PART_BYTES - 44) / 2);
+    const maxSamplesByBytes = Math.floor((partBytes - 44) / 2);
     const maxSamplesByTime = Math.floor(SEGMENT_SECONDS * rate);
     const windowSamples = Math.max(
       rate,
@@ -138,15 +142,20 @@ async function splitViaWebAudio(blob: Blob): Promise<ClientChunkResult> {
 }
 
 /**
- * Découpe côté navigateur uniquement si > 25 Mo (sauf force=true après erreur).
+ * Découpe pour que Whisper reçoive toujours des parts gérables.
  * WAV → split RIFF ; autres → Web Audio → WAV.
+ * `partBytes` permet un retry plus fin (ex. 4 Mo).
  */
 export async function prepareClientWhisperParts(
   blob: Blob,
   fileName?: string,
-  opts?: { force?: boolean },
+  opts?: { force?: boolean; partBytes?: number },
 ): Promise<ClientChunkResult> {
   const force = Boolean(opts?.force);
+  const partBytes = Math.max(
+    1024 * 1024,
+    Math.min(opts?.partBytes ?? CHUNK_PART_BYTES, WHISPER_MAX_BYTES),
+  );
   const name = fileName || (blob instanceof File ? blob.name : "audio");
   const looksWav =
     /\.wa(?:v|ve)$/i.test(name) ||
@@ -164,9 +173,9 @@ export async function prepareClientWhisperParts(
   }
 
   if (looksWav) {
-    const parts = await splitWavBlobToFiles(blob, CHUNK_PART_BYTES);
+    const parts = await splitWavBlobToFiles(blob, partBytes);
     return { parts, chunked: parts.length > 1, method: "wav" };
   }
 
-  return splitViaWebAudio(blob);
+  return splitViaWebAudio(blob, partBytes);
 }
