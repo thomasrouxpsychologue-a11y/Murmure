@@ -10,6 +10,9 @@ export type ImportPhase =
       part?: number;
       parts?: number;
       chunking?: boolean;
+      /** Waiting for screen unlock / tab foreground — not an error. */
+      background?: boolean;
+      note?: string;
     }
   | { kind: "summary"; fileName: string }
   | {
@@ -80,17 +83,25 @@ export function ImportFlowStatus({ phase }: Props) {
       detail = phase.note || phase.fileName;
       break;
     case "transcribe":
-      if (phase.parts && phase.parts > 1 && phase.part) {
+      if (phase.background) {
+        headline = "En pause — reprise automatique";
+        detail =
+          phase.note ||
+          "Écran verrouillé ou onglet en arrière-plan. La transcription reprendra sans erreur à la réouverture.";
+      } else if (phase.parts && phase.parts > 1 && phase.part) {
         headline = `Transcription — partie ${phase.part} / ${phase.parts}`;
         detail =
+          phase.note ||
           "Fichier volumineux : chaque partie est transcrite, puis le texte est reconstitué.";
       } else if (phase.chunking) {
         headline = "Transcription en cours…";
         detail =
+          phase.note ||
           "Fichier volumineux : découpage automatique, puis reconstitution du texte.";
       } else {
         headline = "Transcription en cours…";
-        detail = "Envoi à Whisper — cela peut prendre une minute.";
+        detail =
+          phase.note || "Envoi à Whisper — cela peut prendre une minute.";
       }
       break;
     case "summary":
