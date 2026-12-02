@@ -162,7 +162,6 @@ button {
   display: flex;
   flex-direction: column;
   gap: 0.85rem;
-  min-height: calc(100dvh - 5.5rem);
   padding-bottom: 1rem;
 }
 
