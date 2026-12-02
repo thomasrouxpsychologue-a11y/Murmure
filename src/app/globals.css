@@ -717,6 +717,23 @@ button {
   color: var(--muted);
 }
 
+.step-complete-toast {
+  margin: 0.65rem 0 0.35rem;
+  padding: 0.65rem 0.8rem;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--lichen) 45%, var(--line));
+  background: rgba(63, 107, 82, 0.28);
+  color: var(--sand-bright);
+  font-size: 0.9rem;
+  line-height: 1.4;
+  font-weight: 600;
+}
+
+.docx-cta {
+  margin-top: 0.75rem;
+  width: 100%;
+}
+
 .result-propose h2 {
   margin: 0 0 0.55rem;
   font-family: var(--font-display);

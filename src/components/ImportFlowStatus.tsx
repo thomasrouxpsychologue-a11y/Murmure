@@ -27,6 +27,10 @@ export type ImportPhase =
 
 type Props = {
   phase: ImportPhase;
+  /** Fired when a pipeline step just completed (shown assertively). */
+  completedNotice?: string | null;
+  /** Offer Word download when the final result is ready. */
+  onReadDocx?: () => void;
 };
 
 const STEPS = [
@@ -71,8 +75,12 @@ function stepState(
   return "todo";
 }
 
-export function ImportFlowStatus({ phase }: Props) {
-  if (phase.kind === "idle") return null;
+export function ImportFlowStatus({
+  phase,
+  completedNotice,
+  onReadDocx,
+}: Props) {
+  if (phase.kind === "idle" && !completedNotice) return null;
 
   const tone =
     phase.kind === "error"
@@ -81,11 +89,16 @@ export function ImportFlowStatus({ phase }: Props) {
         ? "is-done"
         : phase.kind === "file_ok"
           ? "is-ok"
-          : "is-progress";
+          : phase.kind === "idle"
+            ? "is-ok"
+            : "is-progress";
 
   let headline = "";
   let detail: string | null = null;
   switch (phase.kind) {
+    case "idle":
+      headline = "";
+      break;
     case "file_ok":
       headline = "Fichier accepté";
       detail = phase.fileName;
@@ -135,7 +148,7 @@ export function ImportFlowStatus({ phase }: Props) {
       detail =
         phase.chunked && phase.parts && phase.parts > 1
           ? `${phase.fileName} — texte brut reconstitué (${phase.parts} parties), puis rédaction.`
-          : `${phase.fileName} — Murmure propose le compte rendu ci-dessous.`;
+          : `${phase.fileName} — Murmure propose le compte rendu. Vous pouvez le lire en Word (.docx).`;
       break;
     case "error":
       headline = "Échec de l’import";
@@ -145,19 +158,31 @@ export function ImportFlowStatus({ phase }: Props) {
 
   return (
     <div className={`import-flow ${tone}`} role="status" aria-live="polite">
-      <ol className="import-flow-steps">
-        {STEPS.map((s) => {
-          const st = stepState(phase, s.id);
-          return (
-            <li key={s.id} className={`import-flow-step is-${st}`}>
-              <span className="import-flow-dot" aria-hidden />
-              <span>{s.label}</span>
-            </li>
-          );
-        })}
-      </ol>
-      <p className="import-flow-title">{headline}</p>
+      {phase.kind !== "idle" ? (
+        <ol className="import-flow-steps">
+          {STEPS.map((s) => {
+            const st = stepState(phase, s.id);
+            return (
+              <li key={s.id} className={`import-flow-step is-${st}`}>
+                <span className="import-flow-dot" aria-hidden />
+                <span>{s.label}</span>
+              </li>
+            );
+          })}
+        </ol>
+      ) : null}
+      {completedNotice ? (
+        <p className="step-complete-toast" role="status" aria-live="assertive">
+          {completedNotice}
+        </p>
+      ) : null}
+      {headline ? <p className="import-flow-title">{headline}</p> : null}
       {detail ? <p className="import-flow-detail">{detail}</p> : null}
+      {phase.kind === "done" && onReadDocx ? (
+        <button type="button" className="solid-btn docx-cta" onClick={onReadDocx}>
+          Lire le document final (.docx)
+        </button>
+      ) : null}
     </div>
   );
 }
