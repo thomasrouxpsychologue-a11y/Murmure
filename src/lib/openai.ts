@@ -1,3 +1,5 @@
+import { toWhisperFile } from "./audio-file";
+
 const MAX_AUDIO_BYTES = 24 * 1024 * 1024; // under Whisper 25 MB limit
 
 export function hasOpenAiKey(): boolean {
@@ -13,8 +15,10 @@ export async function whisperTranscribe(file: File): Promise<string> {
   if (!key) {
     throw new Error("OPENAI_API_KEY missing");
   }
+  const safe = toWhisperFile(file, file.name);
   const form = new FormData();
-  form.append("file", file, file.name || "audio.webm");
+  // Pass File alone — third-arg filename can throw on some runtimes.
+  form.append("file", safe);
   form.append("model", "whisper-1");
   form.append("language", "fr");
   form.append("response_format", "json");
