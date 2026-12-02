@@ -63,10 +63,12 @@ export async function POST(request: Request) {
       { headers: { "cache-control": "private, no-store" } },
     );
   } catch (err) {
-    console.error("transcribe failed", err instanceof Error ? err.message : "unknown");
-    return NextResponse.json(
-      { error: "Échec de la transcription. Réessayez plus tard." },
-      { status: 502 },
-    );
+    const detail = err instanceof Error ? err.message : "unknown";
+    console.error("transcribe failed", detail);
+    const hint =
+      /format|unsupported|invalid|pattern|codec|wav|audio/i.test(detail)
+        ? "Format audio non pris en charge ou fichier corrompu. Réessayez en mp3 / m4a / wav."
+        : "Échec de la transcription. Réessayez plus tard.";
+    return NextResponse.json({ error: hint }, { status: 502 });
   }
 }

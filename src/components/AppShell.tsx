@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState, useTransition } from "react"
 import { ImportPanel } from "./ImportPanel";
 import { JournalList } from "./JournalList";
 import { EntryDetail } from "./EntryDetail";
+import { toWhisperFile } from "../lib/audio-file";
 import {
   defaultTitle,
   deleteEntry,
@@ -60,22 +61,11 @@ export function AppShell() {
     setBusy(true);
     setStatusMsg("Transcription en cours…");
     try {
+      const safeFile = toWhisperFile(blob, meta.fileName);
       const form = new FormData();
-      const fromName = meta.fileName?.includes(".")
-        ? meta.fileName.slice(meta.fileName.lastIndexOf(".") + 1).toLowerCase()
-        : "";
-      const ext =
-        fromName ||
-        (blob.type.includes("mpeg") || blob.type.includes("mp3")
-          ? "mp3"
-          : blob.type.includes("mp4") || blob.type.includes("m4a")
-            ? "m4a"
-            : blob.type.includes("ogg")
-              ? "ogg"
-              : blob.type.includes("wav")
-                ? "wav"
-                : "webm");
-      form.append("audio", blob, meta.fileName || `note.${ext}`);
+      // Avoid FormData 3rd-arg filename — Safari iOS throws
+      // « The string did not match the expected pattern. »
+      form.append("audio", safeFile);
 
       const res = await fetch("/api/transcribe", { method: "POST", body: form });
       const data = (await res.json()) as TranscribeResponse & { error?: string };
@@ -102,9 +92,9 @@ export function AppShell() {
       }
 
       const now = new Date();
-      const titleFromFile = meta.fileName
-        ? meta.fileName.replace(/\.[^.]+$/, "").trim()
-        : "";
+      const titleFromFile = (meta.fileName || safeFile.name)
+        .replace(/\.[^.]+$/, "")
+        .trim();
       const entry: DiaryEntry = {
         id: newId(),
         createdAt: now.toISOString(),
@@ -115,7 +105,7 @@ export function AppShell() {
         durationMs: meta.durationMs,
         source: "upload",
         demoMode: data.demoMode,
-        audioMimeType: blob.type,
+        audioMimeType: safeFile.type || blob.type,
       };
       await saveEntry(entry);
       await refresh();
@@ -127,7 +117,12 @@ export function AppShell() {
           : "Note transcrite.",
       );
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Erreur inattendue.");
+      const raw = err instanceof Error ? err.message : "Erreur inattendue.";
+      setStatusMsg(
+        /did not match the expected pattern/i.test(raw)
+          ? "Envoi du fichier impossible (Safari). Réessayez, ou convertissez en mp3 / m4a."
+          : raw,
+      );
     } finally {
       setBusy(false);
     }
