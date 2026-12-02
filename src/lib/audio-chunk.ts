@@ -5,11 +5,9 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { extensionFromName, mimeForAudio, safeAudioFileName } from "./audio-file";
 import {
-  CLIENT_CHUNK_BYTES,
   LONG_AUDIO_SECONDS,
   REQUEST_MAX_BYTES,
   SEGMENT_SECONDS,
-  WHISPER_CHUNK_BYTES,
 } from "./audio-limits";
 import { chunkWavBytes } from "./wav-split";
 
