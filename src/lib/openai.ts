@@ -1,10 +1,16 @@
-import { toWhisperFile } from "./audio-file";
+import { materializeAudioFile, safeAudioFileName, mimeForAudio } from "./audio-file";
 
 const MAX_AUDIO_BYTES = 24 * 1024 * 1024; // under Whisper 25 MB limit
 const WHISPER_TIMEOUT_MS = 90_000;
 
+/** Strip quotes/whitespace that break Authorization headers. */
+export function sanitizeApiKey(value: string | undefined | null): string {
+  if (!value) return "";
+  return value.trim().replace(/^["']+|["']+$/g, "").trim();
+}
+
 export function hasOpenAiKey(): boolean {
-  return Boolean(process.env.OPENAI_API_KEY?.trim());
+  return Boolean(sanitizeApiKey(process.env.OPENAI_API_KEY));
 }
 
 export function maxAudioBytes(): number {
@@ -12,22 +18,24 @@ export function maxAudioBytes(): number {
 }
 
 export async function whisperTranscribe(file: File): Promise<string> {
-  const key = process.env.OPENAI_API_KEY?.trim();
+  const key = sanitizeApiKey(process.env.OPENAI_API_KEY);
   if (!key) {
     throw new Error("OPENAI_API_KEY missing");
   }
-  const safe = toWhisperFile(file, file.name);
+
+  // Fresh byte copy — never re-stream the inbound multipart Blob.
+  const safe = await materializeAudioFile(file, file.name);
   if (!safe.size) {
     throw new Error("Fichier audio vide après normalisation.");
   }
 
+  const name = safeAudioFileName(safe.name, safe.type) || "audio.wav";
+  const type = mimeForAudio(name, safe.type);
+  const bytes = new Uint8Array(await safe.arrayBuffer());
+  const outbound = new File([bytes], name, { type });
+
   const form = new FormData();
-  // Prefer File (filename in multipart). Fallback Blob+name for older runtimes.
-  try {
-    form.append("file", safe);
-  } catch {
-    form.append("file", new Blob([await safe.arrayBuffer()], { type: safe.type || "audio/wav" }), safe.name);
-  }
+  form.append("file", outbound);
   form.append("model", "whisper-1");
   form.append("language", "fr");
   form.append("response_format", "json");
@@ -63,7 +71,7 @@ export async function whisperTranscribe(file: File): Promise<string> {
 }
 
 export async function chatSummary(transcript: string): Promise<string> {
-  const key = process.env.OPENAI_API_KEY?.trim();
+  const key = sanitizeApiKey(process.env.OPENAI_API_KEY);
   if (!key) {
     throw new Error("OPENAI_API_KEY missing");
   }

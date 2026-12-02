@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
-import { toWhisperFile } from "../../../lib/audio-file";
+import { materializeAudioFile } from "../../../lib/audio-file";
 import {
   hasOpenAiKey,
   maxAudioBytes,
@@ -9,6 +9,7 @@ import {
 } from "../../../lib/openai";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 /** Allow Whisper on longer Plaud / phone recordings. */
 export const maxDuration = 120;
 
@@ -48,7 +49,22 @@ export async function POST(request: Request) {
 
     const originalName =
       (raw instanceof File && raw.name ? raw.name : null) || "audio";
-    const file = toWhisperFile(raw, originalName);
+
+    // Materialize immediately so the request body stream is fully consumed
+    // before we open an outbound OpenAI multipart (avoids host 502 crashes).
+    let file: File;
+    try {
+      file = await materializeAudioFile(raw, originalName);
+    } catch (err) {
+      return jsonError(
+        "Impossible de lire le fichier audio.",
+        400,
+        err instanceof Error ? err.message : undefined,
+      );
+    }
+    if (!file.size) {
+      return jsonError("Fichier audio vide.", 400);
+    }
 
     if (!hasOpenAiKey()) {
       return NextResponse.json(
@@ -90,6 +106,9 @@ export async function POST(request: Request) {
     }
     if (/Whisper error 429|rate.?limit/i.test(detail)) {
       return jsonError("OpenAI est saturé. Réessayez dans une minute.", 429, detail);
+    }
+    if (/Whisper error 413|too large/i.test(detail)) {
+      return jsonError("Fichier trop volumineux pour Whisper.", 413, detail);
     }
     if (/format|unsupported|invalid|codec|corrupt|audio/i.test(detail)) {
       return jsonError(

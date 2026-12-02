@@ -4,7 +4,7 @@ import { hasOpenAiKey } from "../../../lib/openai";
 export const runtime = "nodejs";
 
 /** Bump when shipping UI users must not confuse with cache. */
-const BUILD_ID = "fix-whisper-502-2026-12-02t";
+const BUILD_ID = "whisper-status-ui-2026-12-02u";
 
 export async function GET() {
   const ready = hasOpenAiKey();

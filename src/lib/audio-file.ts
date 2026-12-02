@@ -112,7 +112,7 @@ function makeFile(bits: BlobPart[], name: string, type: string): File {
   }
 }
 
-/** Sync helper (server + simple clients). Prefer {@link buildUploadAudioFile} on iOS. */
+/** Sync helper — may keep a live Blob reference (prefer {@link materializeAudioFile}). */
 export function toWhisperFile(blob: Blob, rawName?: string | null): File {
   const original =
     rawName ||
@@ -124,10 +124,11 @@ export function toWhisperFile(blob: Blob, rawName?: string | null): File {
 }
 
 /**
- * Safari-safe upload File: copy bytes via arrayBuffer so iOS File metadata
- * cannot leak into FormData (avoids « The string did not match the expected pattern »).
+ * Always copy bytes into a fresh File. Avoids:
+ * - Safari FormData « expected pattern » on exotic names
+ * - Node/undici crashes when re-streaming a consumed request Blob to OpenAI (502)
  */
-export async function buildUploadAudioFile(
+export async function materializeAudioFile(
   blob: Blob,
   rawName?: string | null,
 ): Promise<File> {
@@ -139,8 +140,16 @@ export async function buildUploadAudioFile(
   const type = mimeForAudio(original, blob.type);
   try {
     const buf = await blob.arrayBuffer();
-    return makeFile([buf], name, type);
+    if (!buf.byteLength) {
+      throw new Error("empty");
+    }
+    // Detach from the source buffer (important for request body streams).
+    const copy = buf.slice(0);
+    return makeFile([copy], name, type);
   } catch {
     return makeFile([blob], "audio.wav", "audio/wav");
   }
 }
+
+/** @deprecated alias — use {@link materializeAudioFile} */
+export const buildUploadAudioFile = materializeAudioFile;
