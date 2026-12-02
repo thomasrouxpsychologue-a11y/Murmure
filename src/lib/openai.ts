@@ -171,6 +171,67 @@ export async function chatSummary(transcript: string): Promise<string> {
   return (data.choices?.[0]?.message?.content ?? "").trim();
 }
 
+/**
+ * Infer speakers from a French transcript and return Markdown diarization.
+ * Labels: Locuteur 1, Locuteur 2… (or first names if clearly stated).
+ */
+export async function chatDiarizeMarkdown(
+  transcript: string,
+  title?: string,
+): Promise<string> {
+  const key = sanitizeApiKey(process.env.OPENAI_API_KEY);
+  if (!key) {
+    throw new Error("OPENAI_API_KEY missing");
+  }
+  const res = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${key}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: "gpt-4o-mini",
+      temperature: 0.2,
+      max_tokens: 3500,
+      messages: [
+        {
+          role: "system",
+          content: [
+            "Tu produis une diarisation en Markdown à partir d’une transcription française.",
+            "Règles :",
+            "- Réponds UNIQUEMENT en Markdown, sans préambule.",
+            "- Commence par `# Titre` (utilise le titre fourni s’il est donné).",
+            "- Puis une section `## Diarisation`.",
+            "- Découpe en tours de parole avec `### Locuteur 1`, `### Locuteur 2`, etc.",
+            "- Si un prénom/rôle est clair dans le texte, utilise-le à la place (ex. `### Thomas`).",
+            "- Conserve le contenu fidèlement ; ne résume pas ; pas d’invention.",
+            "- Si un seul locuteur est probable, un seul `### Locuteur 1` suffit.",
+          ].join("\n"),
+        },
+        {
+          role: "user",
+          content: [
+            title?.trim() ? `Titre : ${title.trim()}` : "Titre : Note",
+            "",
+            "Transcription :",
+            transcript.slice(0, 12000),
+          ].join("\n"),
+        },
+      ],
+    }),
+  });
+
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(`Diarize error ${res.status}: ${detail.slice(0, 200)}`);
+  }
+
+  const data = (await res.json()) as {
+    choices?: { message?: { content?: string } }[];
+  };
+  return (data.choices?.[0]?.message?.content ?? "").trim();
+}
+
 /** Simple per-process rate limit for paid routes. */
 const buckets = new Map<string, { count: number; resetAt: number }>();
 

@@ -625,6 +625,22 @@ button {
   border-bottom: 1px solid var(--line);
 }
 
+.md-preview {
+  margin: 0;
+  padding: 0.75rem 0.85rem;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, "Cascadia Code", "Segoe UI Mono", monospace;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--ink);
+  background: color-mix(in srgb, var(--paper) 86%, var(--sand));
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
 .summary-block h2 {
   margin: 0 0 0.35rem;
   font-family: var(--font-display);
