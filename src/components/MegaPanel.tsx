@@ -287,19 +287,25 @@ export function MegaPanel({
         <div className="mega-help" role="alert">
           <p className="mega-help-msg">{conn.message}</p>
           <p className="mega-help-steps">
-            1. Ouvrez{" "}
+            Pour que Murmure se connecte (sans ouvrir le site MEGA ici) :
+            <br />
+            1. Dans l’<strong>app MEGA</strong> sur téléphone, vérifiez que vous
+            vous connectez bien avec le même e-mail
+            {conn.emailHint ? ` (${conn.emailHint})` : ""}.
+            <br />
+            2. Ouvrez{" "}
             <a href={secretsUrl} target="_blank" rel="noreferrer">
               Secrets Cursor
             </a>{" "}
-            (dashboard).
+            → mettez à jour <code>MEGA_EMAIL</code> et <code>MEGA_PASSWORD</code>{" "}
+            (le même mot de passe que l’app MEGA —{" "}
+            <strong>ne le collez pas dans le chat</strong>).
             <br />
-            2. Corrigez <code>MEGA_EMAIL</code> et <code>MEGA_PASSWORD</code>{" "}
-            (mot de passe du compte MEGA — ne le collez pas dans le chat).
+            3. Si MEGA demande un code <strong>2FA</strong>, Murmure ne peut pas
+            le saisir : désactivez la 2FA sur ce compte (Réglages MEGA) ou créez
+            un compte MEGA sans 2FA pour Murmure.
             <br />
-            3. Si le compte a une <strong>2FA</strong>, désactivez-la pour ce
-            compte ou utilisez un compte MEGA sans 2FA.
-            <br />
-            4. Republiez / rouvrez Murmure, puis « Charger mes audios MEGA ».
+            4. Revenez ici → « Charger mes audios MEGA (racine) ».
           </p>
         </div>
       ) : null}
