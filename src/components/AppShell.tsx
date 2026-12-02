@@ -36,13 +36,13 @@ import {
   DEFAULT_REPORT_KIND,
   emptyReportMarkdown,
   ensureReportSections,
+  getReportTemplate,
   type ReportKind,
 } from "../lib/report-templates";
 import type {
   DiaryEntry,
   ReportResponse,
   StatusResponse,
-  SummarizeResponse,
   TranscribeResponse,
 } from "../lib/types";
 import { withScreenWakeLock } from "../lib/wake-lock";
@@ -201,45 +201,19 @@ export function AppShell() {
     audioMimeType?: string;
     jobId?: string;
   }) {
-    let summary: string | undefined;
     let reportMd: string | undefined;
     const kind = reportKindRef.current;
+    const tpl = getReportTemplate(kind);
     const titleFromFile = displayTitleFromFileName(opts.fileName);
     const now = new Date();
     const entryTitle = titleFromFile || defaultTitle(now);
 
-    if (!opts.demoMode && opts.fullText.length >= 40) {
-      setImportPhase({ kind: "summary", fileName: opts.label });
-      try {
-        const sRes = await withBackgroundRetries(
-          async () => {
-            try {
-              return await fetch("/api/summarize", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ transcript: opts.fullText }),
-                cache: "no-store",
-              });
-            } catch (err) {
-              throw err instanceof Error ? err : new TypeError("Failed to fetch");
-            }
-          },
-          { maxAttempts: 3 },
-        );
-        if (sRes.ok) {
-          const sData = (await sRes.json()) as SummarizeResponse;
-          if (sData.summary) summary = sData.summary;
-        }
-      } catch {
-        // summary is optional
-      }
-    }
-
-    // Structured compte-rendu Markdown for the chosen model.
+    // Fil : texte brut → ChatGPT rédige selon le plan → résultat proposé.
     if (opts.fullText.length >= 20) {
       setImportPhase({
-        kind: "summary",
+        kind: "write",
         fileName: opts.label,
+        planLabel: tpl.shortLabel,
       });
       try {
         const rRes = await withBackgroundRetries(
@@ -284,7 +258,6 @@ export function AppShell() {
       updatedAt: now.toISOString(),
       title: entryTitle,
       transcript: opts.fullText,
-      summary,
       reportKind: kind,
       reportMd,
       durationMs: opts.durationMs,
@@ -307,15 +280,14 @@ export function AppShell() {
       demo: opts.demoMode,
       chunked: opts.chunked,
       parts: opts.partCount,
+      reportLabel: tpl.shortLabel,
     });
     setActiveId(entry.id);
     setView("detail");
     setStatusMsg(
       opts.demoMode
-        ? opts.demoMessage || "Note créée en mode démo."
-        : opts.chunked && opts.partCount > 1
-          ? `Note transcrite (${opts.partCount} parties reconstituées).`
-          : "Note transcrite.",
+        ? opts.demoMessage || "Résultat proposé en mode démo."
+        : `Résultat proposé : ${tpl.label}.`,
     );
   }
 
@@ -809,8 +781,8 @@ export function AppShell() {
             <p className="brand">Murmure</p>
             <h1 className="headline">Retranscrire vos audios.</h1>
             <p className="lede">
-              Choisissez le modèle de compte rendu, puis un fichier audio. Aucun
-              micro — Murmure retranscrit et rédige le Markdown.
+              Retranscription → texte brut → ChatGPT rédige selon le plan →
+              Murmure propose le résultat. Aucun micro.
             </p>
 
             <ImportPanel

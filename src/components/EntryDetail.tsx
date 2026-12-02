@@ -32,6 +32,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     isReportKind(entry.reportKind) ? entry.reportKind : DEFAULT_REPORT_KIND,
   );
   const [reportMd, setReportMd] = useState(entry.reportMd ?? "");
+  const [showRaw, setShowRaw] = useState(!entry.reportMd);
   const [dirty, setDirty] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
@@ -55,7 +56,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
   function exportText() {
     const body = transcript.trim();
     if (!body) {
-      window.alert("Aucun texte à exporter.");
+      window.alert("Aucun texte brut à exporter.");
       return;
     }
     const safeBase =
@@ -69,7 +70,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${safeBase}.txt`;
+    a.download = `${safeBase}_texte-brut.txt`;
     a.click();
     URL.revokeObjectURL(url);
   }
@@ -79,13 +80,13 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     setReportMd("");
     markDirty();
     setExportMsg(
-      `Modèle « ${getReportTemplate(kind).shortLabel} » — régénérez le .md pour ce plan.`,
+      `Plan « ${getReportTemplate(kind).shortLabel} » — relancez la rédaction ChatGPT.`,
     );
   }
 
   async function generateReportMarkdown(force: boolean): Promise<string> {
     const body = transcript.trim();
-    if (!body) throw new Error("Aucun texte pour le compte rendu.");
+    if (!body) throw new Error("Aucun texte brut pour la rédaction.");
 
     if (!force && reportMd.trim() && entry.reportKind === reportKind) {
       return reportMd.trim();
@@ -104,7 +105,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     });
     const data = (await res.json()) as ReportResponse & { error?: string };
     if (!res.ok) {
-      throw new Error(data.error || "Compte rendu impossible.");
+      throw new Error(data.error || "Rédaction impossible.");
     }
     const md =
       data.markdown?.trim() ||
@@ -117,20 +118,36 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     setReportMd(md);
     save({ reportKind, reportMd: md });
     if (data.message) setExportMsg(data.message);
+    else setExportMsg("Résultat proposé — vous pouvez le modifier puis l’enregistrer.");
     return md;
   }
 
-  async function exportReportMd(forceRegenerate: boolean) {
+  async function proposeWriting(force: boolean) {
+    setExportBusy(true);
+    setExportMsg(null);
+    try {
+      await generateReportMarkdown(force);
+      setShowRaw(false);
+    } catch (err) {
+      setExportMsg(
+        err instanceof Error ? err.message : "Rédaction impossible.",
+      );
+    } finally {
+      setExportBusy(false);
+    }
+  }
+
+  async function exportReportMd() {
     setExportBusy(true);
     setExportMsg(null);
     const tpl = getReportTemplate(reportKind);
     try {
-      const md = await generateReportMarkdown(forceRegenerate);
+      const md = await generateReportMarkdown(false);
       downloadMarkdownFile(
         `${tpl.shortLabel}_${title.trim() || entry.title || "note"}`,
         md,
       );
-      setExportMsg(`${tpl.label} téléchargé (.md).`);
+      setExportMsg(`${tpl.label} enregistré (.md).`);
     } catch (err) {
       const fallback = emptyReportMarkdown({
         kind: reportKind,
@@ -198,63 +215,74 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
 
       {entry.demoMode ? (
         <p className="demo-banner" role="status">
-          Entrée créée en mode démo — configurez OPENAI_API_KEY pour Whisper.
+          Mode démo — OPENAI_API_KEY manquante pour Whisper / ChatGPT.
         </p>
       ) : null}
 
-      {entry.summary ? (
-        <div className="summary-block">
-          <h2>Résumé</h2>
-          <p>{entry.summary}</p>
-        </div>
-      ) : null}
+      <p className="flow-hint">
+        Fil : retranscription → texte brut → ChatGPT (plan) → résultat proposé.
+      </p>
 
       <ReportKindPicker
         value={reportKind}
         onChange={onKindChange}
         disabled={exportBusy}
-        legend="Après transcription — modèle Markdown"
+        legend="Plan de rédaction ChatGPT"
       />
 
-      <label className="field">
-        <span>Transcription</span>
-        <textarea
-          rows={14}
-          value={transcript}
-          onChange={(e) => {
-            setTranscript(e.target.value);
-            markDirty();
-            if (reportMd) setReportMd("");
-          }}
-        />
-      </label>
-
-      {reportMd ? (
-        <div className="summary-block diarization-preview">
-          <h2>{tpl.label}</h2>
-          <pre className="md-preview">{reportMd}</pre>
-        </div>
-      ) : null}
+      <div className="summary-block result-propose">
+        <h2>Résultat proposé — {tpl.label}</h2>
+        {reportMd ? (
+          <label className="field">
+            <span className="sr-only">Compte rendu Markdown</span>
+            <textarea
+              className="report-editor"
+              rows={16}
+              value={reportMd}
+              onChange={(e) => {
+                setReportMd(e.target.value);
+                markDirty();
+              }}
+            />
+          </label>
+        ) : (
+          <p className="result-empty">
+            Pas encore de rédaction. Lancez ChatGPT pour proposer le compte
+            rendu selon le plan.
+          </p>
+        )}
+      </div>
 
       <div className="detail-actions">
         <button
           type="button"
           className="solid-btn"
-          onClick={() => void exportReportMd(false)}
+          onClick={() => void proposeWriting(true)}
           disabled={exportBusy || !transcript.trim()}
         >
-          {exportBusy ? "Rédaction…" : `Enregistrer « ${tpl.shortLabel} » (.md)`}
+          {exportBusy
+            ? "ChatGPT rédige…"
+            : reportMd.trim()
+              ? "Relancer la rédaction"
+              : "Proposer la rédaction"}
+        </button>
+        <button
+          type="button"
+          className="solid-btn"
+          onClick={() => void exportReportMd()}
+          disabled={exportBusy || !transcript.trim()}
+        >
+          Enregistrer le résultat (.md)
         </button>
         <button
           type="button"
           className="ghost-btn"
-          onClick={() => void exportReportMd(true)}
-          disabled={exportBusy || !transcript.trim()}
+          onClick={() => setShowRaw((v) => !v)}
         >
-          Régénérer le compte rendu
+          {showRaw ? "Masquer le texte brut" : "Voir le texte brut"}
         </button>
         <button type="button" className="ghost-btn" onClick={exportText}>
-          Exporter le texte (.txt)
+          Exporter le texte brut (.txt)
         </button>
         <button
           type="button"
@@ -266,6 +294,22 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
           Supprimer
         </button>
       </div>
+
+      {showRaw ? (
+        <label className="field">
+          <span>Texte brut (retranscription)</span>
+          <textarea
+            rows={10}
+            value={transcript}
+            onChange={(e) => {
+              setTranscript(e.target.value);
+              markDirty();
+              if (reportMd) setReportMd("");
+            }}
+          />
+        </label>
+      ) : null}
+
       {exportMsg ? (
         <p className="status-line" role="status">
           {exportMsg}
