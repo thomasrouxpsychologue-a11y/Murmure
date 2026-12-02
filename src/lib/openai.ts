@@ -1,6 +1,6 @@
 import { materializeAudioFile, safeAudioFileName, mimeForAudio } from "./audio-file";
 import { prepareWhisperParts } from "./audio-chunk";
-import { UPLOAD_MAX_BYTES } from "./audio-limits";
+import { REQUEST_MAX_BYTES } from "./audio-limits";
 
 const WHISPER_TIMEOUT_MS = 75_000;
 
@@ -15,7 +15,8 @@ export function hasOpenAiKey(): boolean {
 }
 
 export function maxAudioBytes(): number {
-  return UPLOAD_MAX_BYTES;
+  /** Per POST — large originals must be client/server-split first. */
+  return REQUEST_MAX_BYTES;
 }
 
 /**

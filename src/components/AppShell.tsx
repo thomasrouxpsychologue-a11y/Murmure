@@ -8,6 +8,7 @@ import { EntryDetail } from "./EntryDetail";
 import { materializeAudioFile, displayTitleFromFileName } from "../lib/audio-file";
 import {
   prepareClientWhisperParts,
+  REQUEST_MAX_BYTES,
   shouldClientSplit,
   UPLOAD_MAX_BYTES,
 } from "../lib/client-audio-chunk";
@@ -73,6 +74,11 @@ export function AppShell() {
         detail?: string;
       };
     } catch {
+      if (res.status === 413) {
+        throw new Error(
+          "Fichier trop lourd pour un seul envoi (413). Nouvel essai avec découpage…",
+        );
+      }
       const gateway = res.status === 502 || res.status === 504 || res.status === 524;
       throw new Error(
         res.ok
@@ -83,6 +89,12 @@ export function AppShell() {
       );
     }
     if (!res.ok) {
+      if (res.status === 413) {
+        throw new Error(
+          data.error ||
+            "Fichier trop lourd pour un seul envoi (413). Nouvel essai avec découpage…",
+        );
+      }
       const reason = [data.error, data.detail].filter(Boolean).join(" — ");
       throw new Error(reason || `Transcription impossible (${res.status})`);
     }
@@ -112,23 +124,41 @@ export function AppShell() {
         kind: "verify",
         fileName: label,
         note: split
-          ? "Fichier long ou volumineux : découpage automatique…"
+          ? "Fichier volumineux : découpage automatique avant envoi…"
           : undefined,
       });
 
       let parts: File[] = [];
       let clientChunked = false;
-      if (split) {
+      if (split || blob.size > REQUEST_MAX_BYTES) {
         try {
-          const prepared = await prepareClientWhisperParts(blob, meta.fileName);
+          const prepared = await prepareClientWhisperParts(blob, meta.fileName, {
+            force: blob.size > REQUEST_MAX_BYTES,
+          });
           parts = prepared.parts;
           clientChunked = prepared.chunked;
-        } catch {
-          // Fallback: send whole file — server may ffmpeg-split.
+        } catch (err) {
+          // Never upload an oversized whole file (host 413).
+          if (blob.size > REQUEST_MAX_BYTES) {
+            throw new Error(
+              err instanceof Error
+                ? err.message
+                : "Impossible de découper ce fichier avant envoi.",
+            );
+          }
           parts = [await materializeAudioFile(blob, meta.fileName)];
         }
       } else {
         parts = [await materializeAudioFile(blob, meta.fileName)];
+      }
+
+      // Safety: refuse any part still over the per-request budget.
+      for (const p of parts) {
+        if (p.size > REQUEST_MAX_BYTES) {
+          throw new Error(
+            "Une partie reste trop lourde. Réessayez, ou exportez un WAV mono 16 kHz.",
+          );
+        }
       }
 
       async function transcribeParts(list: File[], chunkingHint: boolean) {
@@ -164,8 +194,12 @@ export function AppShell() {
         result = await transcribeParts(parts, split);
       } catch (err) {
         const msg = err instanceof Error ? err.message : "";
-        // Opaque host 502: force short Web Audio slices and retry once.
-        if (/Serveur indisponible \(50[24]\)|Nouvel essai avec découpage/i.test(msg)) {
+        // Opaque host 502/413: force shorter slices and retry once.
+        if (
+          /Serveur indisponible \(50[24]\)|Nouvel essai avec découpage|trop lourd.*413|413/i.test(
+            msg,
+          )
+        ) {
           setImportPhase({
             kind: "verify",
             fileName: label,
