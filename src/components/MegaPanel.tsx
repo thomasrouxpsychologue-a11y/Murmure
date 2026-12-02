@@ -170,18 +170,16 @@ export function MegaPanel({
         Depuis MEGA
       </h2>
       <p className="mega-lede">
-        Liste les fichiers audio de votre cloud{" "}
-        <a href="https://mega.nz" target="_blank" rel="noreferrer">
-          mega.nz
-        </a>{" "}
-        (app MEGA) pour les retranscrire ici — sans micro.
+        Murmure liste vos audios via l’API MEGA (compte lié dans Secrets Cursor).
+        Pas besoin d’ouvrir mega.nz ici — l’app MEGA sur téléphone suffit pour
+        y déposer les fichiers.
       </p>
 
       <p className="mega-status" role="status">
         {megaReady
           ? folder
             ? `Statut MEGA : connecté · dossier scanné « ${folder} »`
-            : "Statut MEGA : connecté"
+            : "Statut MEGA : connecté — appuyez sur « Charger mes audios MEGA »"
           : "Statut MEGA : non connecté (secrets MEGA_EMAIL / MEGA_PASSWORD manquants côté app)"}
       </p>
 
