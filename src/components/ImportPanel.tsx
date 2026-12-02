@@ -2,33 +2,18 @@
 
 import { useId, useState } from "react";
 import { blobLooksLikeWav, isAcceptableAudioPick } from "../lib/audio-file";
-import {
-  DEFAULT_REPORT_KIND,
-  type ReportKind,
-} from "../lib/report-templates";
-import { ReportKindPicker } from "./ReportKindPicker";
 
 type Props = {
   busy: boolean;
-  reportKind: ReportKind;
-  onReportKindChange: (kind: ReportKind) => void;
   onAudio: (blob: Blob, meta: { source: "upload"; fileName?: string }) => void;
-  /** Optional: abandon a stuck resume so the user can pick a new file. */
   onCancelBusy?: () => void;
 };
 
 /**
- * Safari iOS: never use the `hidden` attribute + programmatic .click() —
- * the picker often never opens. Overlay a real opacity-0 <input type="file">
- * on the control so the tap hits the input directly.
+ * Step 1 only — choose the audio file.
+ * Safari iOS: opacity-0 overlay input (no hidden + programmatic click).
  */
-export function ImportPanel({
-  busy,
-  reportKind,
-  onReportKindChange,
-  onAudio,
-  onCancelBusy,
-}: Props) {
+export function ImportPanel({ busy, onAudio, onCancelBusy }: Props) {
   const inputId = useId();
   const [error, setError] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
@@ -36,7 +21,6 @@ export function ImportPanel({
   async function onFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const input = e.target;
     const file = input.files?.[0];
-    // Reset after reading so the same file can be re-picked on iOS.
     try {
       if (!file) return;
 
@@ -51,7 +35,7 @@ export function ImportPanel({
       }
 
       if (!wav && !isAcceptableAudioPick(file)) {
-        setError("Choisissez un fichier audio (wav, mp3, m4a, ogg, webm…).");
+        setError("Choisissez un fichier audio (wav, mp3, m4a…).");
         return;
       }
 
@@ -74,23 +58,9 @@ export function ImportPanel({
   }
 
   return (
-    <section className="importer" aria-label="Import fichier audio">
-      <ReportKindPicker
-        value={reportKind || DEFAULT_REPORT_KIND}
-        onChange={onReportKindChange}
-        disabled={busy}
-        legend="Plan pour ChatGPT (après le texte brut)"
-      />
-
-      <div
-        className={
-          busy ? "import-file-wrap is-disabled" : "import-file-wrap"
-        }
-      >
-        {/*
-          Keep accept short — Safari iOS can ignore / break on huge lists.
-          WAV + common phone formats; audio/* as catch-all.
-        */}
+    <section className="importer" aria-label="1. Choix du fichier audio">
+      <p className="pipeline-step-label">1 — Choix du fichier</p>
+      <div className={busy ? "import-file-wrap is-disabled" : "import-file-wrap"}>
         <input
           id={inputId}
           className="import-file-input"
@@ -128,7 +98,7 @@ export function ImportPanel({
           <span className="import-file-copy">
             <span className="import-hero-label">Choisir un fichier audio</span>
             <span className="import-hero-hint">
-              WAV, mp3, m4a (Plaud / iPhone). Touchez ici pour ajouter.
+              WAV, mp3, m4a (Plaud / iPhone). Étape 1 du fil Murmure.
             </span>
           </span>
         </label>
@@ -136,13 +106,13 @@ export function ImportPanel({
 
       {busy && onCancelBusy ? (
         <button type="button" className="ghost-btn" onClick={onCancelBusy}>
-          Annuler et choisir un autre fichier
+          Annuler
         </button>
       ) : null}
 
       {fileName && !busy ? (
         <p className="import-file" aria-live="polite">
-          Fichier choisi : {fileName}
+          Fichier : {fileName}
         </p>
       ) : null}
       {error ? <p className="form-error">{error}</p> : null}

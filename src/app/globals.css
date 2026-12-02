@@ -754,6 +754,97 @@ button {
   width: 100%;
 }
 
+.pipeline-step-label {
+  margin: 0.85rem 0 0.45rem;
+  font-size: 0.78rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--sand);
+}
+
+.pipeline-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  margin-top: 0.35rem;
+}
+
+.raw-preview {
+  margin: 0;
+  max-height: 160px;
+  overflow: auto;
+  padding: 0.75rem 0.85rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.84rem;
+  line-height: 1.45;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(14, 26, 20, 0.35);
+  color: var(--muted);
+}
+
+.doc-preview {
+  margin: 0.25rem 0 0.5rem;
+}
+
+.doc-preview-badge {
+  margin: 0 0 0.45rem;
+  font-size: 0.72rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--lichen);
+}
+
+.doc-preview-page {
+  padding: 1.1rem 1rem 1.25rem;
+  border-radius: 4px;
+  background: #f7f3ea;
+  color: #1a1a1a;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
+  max-height: 420px;
+  overflow: auto;
+}
+
+.doc-preview-h1 {
+  margin: 0 0 0.75rem;
+  font-family: var(--font-display);
+  font-size: 1.35rem;
+  font-weight: 600;
+  color: #142018;
+}
+
+.doc-preview-h2 {
+  margin: 1rem 0 0.4rem;
+  font-size: 1.05rem;
+  font-weight: 650;
+  color: #1c2a22;
+}
+
+.doc-preview-h3 {
+  margin: 0.75rem 0 0.3rem;
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: #24352c;
+}
+
+.doc-preview-p {
+  margin: 0 0 0.55rem;
+  font-size: 0.92rem;
+  line-height: 1.5;
+}
+
+.doc-preview-ul {
+  margin: 0 0 0.65rem;
+  padding-left: 1.2rem;
+  font-size: 0.92rem;
+  line-height: 1.45;
+}
+
+.doc-preview-ul li {
+  margin-bottom: 0.25rem;
+}
+
 .result-propose h2 {
   margin: 0 0 0.55rem;
   font-family: var(--font-display);
