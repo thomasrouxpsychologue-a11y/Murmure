@@ -2,9 +2,10 @@
 
 import { useCallback, useEffect, useMemo, useState, useTransition } from "react";
 import { ImportPanel } from "./ImportPanel";
+import { ImportFlowStatus, type ImportPhase } from "./ImportFlowStatus";
 import { JournalList } from "./JournalList";
 import { EntryDetail } from "./EntryDetail";
-import { buildUploadAudioFile, displayTitleFromFileName } from "../lib/audio-file";
+import { materializeAudioFile, displayTitleFromFileName } from "../lib/audio-file";
 import {
   defaultTitle,
   deleteEntry,
@@ -30,6 +31,7 @@ export function AppShell() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [importPhase, setImportPhase] = useState<ImportPhase>({ kind: "idle" });
   const [apiStatus, setApiStatus] = useState<StatusResponse | null>(null);
   const [, startTransition] = useTransition();
 
@@ -58,14 +60,18 @@ export function AppShell() {
     blob: Blob,
     meta: { source: "upload"; durationMs?: number; fileName?: string },
   ) {
+    const label = meta.fileName?.trim() || "audio";
     setBusy(true);
-    setStatusMsg("Transcription en cours…");
+    setStatusMsg(null);
+    setImportPhase({ kind: "file_ok", fileName: label });
     try {
+      setImportPhase({ kind: "verify", fileName: label });
       // Copy bytes + fixed name `audio.<ext>` — Safari-safe FormData.
-      const safeFile = await buildUploadAudioFile(blob, meta.fileName);
+      const safeFile = await materializeAudioFile(blob, meta.fileName);
       const form = new FormData();
       form.append("audio", safeFile);
 
+      setImportPhase({ kind: "transcribe", fileName: label });
       const res = await fetch("/api/transcribe", { method: "POST", body: form });
       const rawBody = await res.text();
       let data: TranscribeResponse & { error?: string; detail?: string };
@@ -78,11 +84,12 @@ export function AppShell() {
         throw new Error(
           res.ok
             ? "Réponse serveur illisible."
-            : `Transcription impossible (${res.status}). Réessayez ; si ça continue, le serveur a planté avant la réponse.`,
+            : `Serveur indisponible (${res.status}). Réessayez ; si ça continue, le plantage a lieu avant la réponse JSON.`,
         );
       }
       if (!res.ok) {
-        throw new Error(data.error || `Transcription impossible (${res.status})`);
+        const reason = [data.error, data.detail].filter(Boolean).join(" — ");
+        throw new Error(reason || `Transcription impossible (${res.status})`);
       }
       if (!data.text?.trim()) {
         throw new Error("Aucun texte renvoyé par la transcription.");
@@ -90,7 +97,7 @@ export function AppShell() {
 
       let summary: string | undefined;
       if (!data.demoMode && data.text.length >= 40) {
-        setStatusMsg("Résumé en cours…");
+        setImportPhase({ kind: "summary", fileName: label });
         try {
           const sRes = await fetch("/api/summarize", {
             method: "POST",
@@ -123,6 +130,7 @@ export function AppShell() {
       };
       await saveEntry(entry);
       await refresh();
+      setImportPhase({ kind: "done", fileName: label, demo: data.demoMode });
       setActiveId(entry.id);
       setView("detail");
       setStatusMsg(
@@ -132,11 +140,11 @@ export function AppShell() {
       );
     } catch (err) {
       const raw = err instanceof Error ? err.message : "Erreur inattendue.";
-      setStatusMsg(
-        /did not match the expected pattern/i.test(raw)
-          ? "Envoi du fichier impossible (Safari). Réessayez, ou convertissez en mp3 / m4a."
-          : raw,
-      );
+      const reason = /did not match the expected pattern/i.test(raw)
+        ? "Envoi du fichier impossible (Safari). Réessayez, ou convertissez en mp3 / m4a."
+        : raw;
+      setImportPhase({ kind: "error", fileName: label, reason });
+      setStatusMsg(reason);
     } finally {
       setBusy(false);
     }
@@ -229,6 +237,8 @@ export function AppShell() {
 
             <ImportPanel busy={busy} onAudio={handleAudio} />
 
+            <ImportFlowStatus phase={importPhase} />
+
             <p className="mode-hint" role="status">
               {apiStatus == null
                 ? "Vérification du mode transcription…"
@@ -236,7 +246,6 @@ export function AppShell() {
                   ? "Whisper prêt — transcription réelle activée."
                   : "Mode démo — OPENAI_API_KEY manquante côté app."}
             </p>
-            {statusMsg ? <p className="status-line">{statusMsg}</p> : null}
             {busy ? <div className="busy-bar" aria-hidden /> : null}
             {apiStatus?.buildId ? (
               <p className="build-chip">build {apiStatus.buildId}</p>
