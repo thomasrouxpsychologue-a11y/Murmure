@@ -102,14 +102,14 @@ async function chunkWithFfmpeg(file: File): Promise<File[]> {
   }
 }
 
-/** Split above the piece budget so any original size can be transcribed. */
+/** Split only when the original file exceeds 25 Mo. */
 function shouldSplit(file: File): boolean {
   return file.size > SPLIT_THRESHOLD_BYTES;
 }
 
 /**
  * Returns one or more files for Whisper.
- * Oversized inputs are cut into ~8 Mo parts (ffmpeg or WAV).
+ * ≤ 25 Mo → one shot ; above → ~8 Mo parts (never explode small files).
  */
 export async function prepareWhisperParts(file: File): Promise<{
   parts: File[];
