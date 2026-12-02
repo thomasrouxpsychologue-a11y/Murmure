@@ -32,6 +32,7 @@ import {
   isTransientNetworkError,
   withBackgroundRetries,
 } from "../lib/transient-network";
+import { downloadMarkdownAsDocx } from "../lib/md-to-docx";
 import {
   DEFAULT_REPORT_KIND,
   emptyReportMarkdown,
@@ -64,9 +65,19 @@ export function AppShell() {
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [importPhase, setImportPhase] = useState<ImportPhase>({ kind: "idle" });
+  const [completedNotice, setCompletedNotice] = useState<string | null>(null);
+  const [lastReportDocx, setLastReportDocx] = useState<{
+    title: string;
+    markdown: string;
+  } | null>(null);
   const [apiStatus, setApiStatus] = useState<StatusResponse | null>(null);
   const [reportKind, setReportKind] = useState<ReportKind>(DEFAULT_REPORT_KIND);
   const reportKindRef = useRef<ReportKind>(DEFAULT_REPORT_KIND);
+
+  function announceStepDone(message: string) {
+    setCompletedNotice(message);
+    setStatusMsg(message);
+  }
   const [, startTransition] = useTransition();
   const resumeStarted = useRef(false);
   const busyRef = useRef(false);
@@ -208,6 +219,8 @@ export function AppShell() {
     const now = new Date();
     const entryTitle = titleFromFile || defaultTitle(now);
 
+    announceStepDone("Étape terminée : texte brut prêt.");
+
     // Fil : texte brut → ChatGPT rédige selon le plan → résultat proposé.
     if (opts.fullText.length >= 20) {
       setImportPhase({
@@ -250,6 +263,7 @@ export function AppShell() {
           transcriptHint: opts.fullText,
         });
       }
+      announceStepDone(`Étape terminée : rédaction « ${tpl.shortLabel} » prête.`);
     }
 
     const entry: DiaryEntry = {
@@ -274,6 +288,14 @@ export function AppShell() {
       }
     }
     await refresh();
+    if (reportMd?.trim()) {
+      setLastReportDocx({
+        title: `${tpl.shortLabel}_${entryTitle}`,
+        markdown: reportMd,
+      });
+    } else {
+      setLastReportDocx(null);
+    }
     setImportPhase({
       kind: "done",
       fileName: opts.label,
@@ -282,13 +304,13 @@ export function AppShell() {
       parts: opts.partCount,
       reportLabel: tpl.shortLabel,
     });
+    announceStepDone(
+      opts.demoMode
+        ? "Étape terminée : résultat proposé (démo). Lisez-le en .docx."
+        : `Étape terminée : résultat proposé (« ${tpl.shortLabel} »). Lisez le document final en .docx.`,
+    );
     setActiveId(entry.id);
     setView("detail");
-    setStatusMsg(
-      opts.demoMode
-        ? opts.demoMessage || "Résultat proposé en mode démo."
-        : `Résultat proposé : ${tpl.label}.`,
-    );
   }
 
   async function runTranscriptionJob(opts: {
@@ -382,7 +404,9 @@ export function AppShell() {
     setBusy(true);
     busyRef.current = true;
     setStatusMsg(null);
+    setLastReportDocx(null);
     setImportPhase({ kind: "file_ok", fileName: label });
+    announceStepDone("Étape terminée : fichier accepté.");
 
     await withScreenWakeLock(async () => {
       try {
@@ -400,6 +424,11 @@ export function AppShell() {
             ? "Fichier > 25 Mo : découpage en morceaux d’environ 8 Mo…"
             : "Préparation (fichier entier, pas de découpage)…",
         });
+        announceStepDone(
+          split
+            ? "Étape terminée : vérification OK — découpage en cours."
+            : "Étape terminée : vérification OK — envoi du fichier.",
+        );
 
         let parts: File[] = [];
         let clientChunked = false;
@@ -795,7 +824,21 @@ export function AppShell() {
               onAudio={handleAudio}
             />
 
-            <ImportFlowStatus phase={importPhase} />
+            <ImportFlowStatus
+              phase={importPhase}
+              completedNotice={completedNotice}
+              onReadDocx={
+                lastReportDocx
+                  ? () => {
+                      downloadMarkdownAsDocx(
+                        lastReportDocx.title,
+                        lastReportDocx.markdown,
+                      );
+                      setStatusMsg("Document Word (.docx) téléchargé — ouvrez-le pour le lire.");
+                    }
+                  : undefined
+              }
+            />
 
             <p className="mode-hint" role="status">
               {apiStatus == null
@@ -824,16 +867,23 @@ export function AppShell() {
         ) : null}
 
         {view === "detail" && active ? (
-          <EntryDetail
-            key={active.id}
-            entry={active}
-            onSave={patchActive}
-            onDelete={removeActive}
-            onBack={() => {
-              setActiveId(null);
-              setView("journal");
-            }}
-          />
+          <>
+            {completedNotice || statusMsg ? (
+              <p className="step-complete-toast" role="status" aria-live="assertive">
+                {completedNotice || statusMsg}
+              </p>
+            ) : null}
+            <EntryDetail
+              key={active.id}
+              entry={active}
+              onSave={patchActive}
+              onDelete={removeActive}
+              onBack={() => {
+                setActiveId(null);
+                setView("journal");
+              }}
+            />
+          </>
         ) : null}
 
         {view === "compte" ? (

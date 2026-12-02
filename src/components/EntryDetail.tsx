@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { downloadMarkdownFile } from "../lib/diarize-md";
+import { downloadMarkdownAsDocx } from "../lib/md-to-docx";
 import {
   DEFAULT_REPORT_KIND,
   emptyReportMarkdown,
@@ -175,6 +176,30 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     }
   }
 
+  async function readFinalDocx() {
+    setExportBusy(true);
+    setExportMsg(null);
+    const tpl = getReportTemplate(reportKind);
+    try {
+      const md = reportMd.trim()
+        ? reportMd.trim()
+        : await generateReportMarkdown(true);
+      downloadMarkdownAsDocx(
+        `${tpl.shortLabel}_${title.trim() || entry.title || "note"}`,
+        md,
+      );
+      setExportMsg(
+        "Document final (.docx) prêt — ouvrez-le pour le lire (Word, Pages, etc.).",
+      );
+    } catch (err) {
+      window.alert(
+        err instanceof Error ? err.message : "Export Word impossible.",
+      );
+    } finally {
+      setExportBusy(false);
+    }
+  }
+
   const dateLabel = new Intl.DateTimeFormat("fr-FR", {
     weekday: "long",
     day: "numeric",
@@ -257,6 +282,14 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         <button
           type="button"
           className="solid-btn"
+          onClick={() => void readFinalDocx()}
+          disabled={exportBusy || (!reportMd.trim() && !transcript.trim())}
+        >
+          {exportBusy ? "Préparation Word…" : "Lire le document final (.docx)"}
+        </button>
+        <button
+          type="button"
+          className="solid-btn"
           onClick={() => void proposeWriting(true)}
           disabled={exportBusy || !transcript.trim()}
         >
@@ -268,11 +301,11 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         </button>
         <button
           type="button"
-          className="solid-btn"
+          className="ghost-btn"
           onClick={() => void exportReportMd()}
           disabled={exportBusy || !transcript.trim()}
         >
-          Enregistrer le résultat (.md)
+          Enregistrer aussi en Markdown (.md)
         </button>
         <button
           type="button"
