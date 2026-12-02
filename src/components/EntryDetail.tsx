@@ -1,17 +1,25 @@
 "use client";
 
 import { useState } from "react";
+import { downloadMarkdownFile } from "../lib/diarize-md";
 import {
-  downloadMarkdownFile,
-  plainTranscriptToMarkdown,
-} from "../lib/diarize-md";
-import type { DiaryEntry, DiarizeResponse } from "../lib/types";
+  DEFAULT_REPORT_KIND,
+  emptyReportMarkdown,
+  getReportTemplate,
+  isReportKind,
+  type ReportKind,
+} from "../lib/report-templates";
+import type { DiaryEntry, ReportResponse } from "../lib/types";
 import { formatClock, formatEntryTime } from "../lib/format";
+import { ReportKindPicker } from "./ReportKindPicker";
 
 type Props = {
   entry: DiaryEntry;
   onSave: (
-    patch: Pick<DiaryEntry, "title" | "transcript" | "summary" | "diarizationMd">,
+    patch: Pick<
+      DiaryEntry,
+      "title" | "transcript" | "summary" | "diarizationMd" | "reportKind" | "reportMd"
+    >,
   ) => void;
   onDelete: () => void;
   onBack: () => void;
@@ -20,7 +28,10 @@ type Props = {
 export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
   const [title, setTitle] = useState(entry.title);
   const [transcript, setTranscript] = useState(entry.transcript);
-  const [diarizationMd, setDiarizationMd] = useState(entry.diarizationMd ?? "");
+  const [reportKind, setReportKind] = useState<ReportKind>(
+    isReportKind(entry.reportKind) ? entry.reportKind : DEFAULT_REPORT_KIND,
+  );
+  const [reportMd, setReportMd] = useState(entry.reportMd ?? "");
   const [dirty, setDirty] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
@@ -29,12 +40,14 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     setDirty(true);
   }
 
-  function save() {
+  function save(extra?: Partial<Pick<DiaryEntry, "reportKind" | "reportMd">>) {
     onSave({
       title: title.trim() || entry.title,
       transcript,
       summary: entry.summary,
-      diarizationMd: diarizationMd || undefined,
+      diarizationMd: entry.diarizationMd,
+      reportKind: extra?.reportKind ?? reportKind,
+      reportMd: extra?.reportMd ?? (reportMd || undefined),
     });
     setDirty(false);
   }
@@ -45,12 +58,13 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
       window.alert("Aucun texte à exporter.");
       return;
     }
-    const safeBase = (title.trim() || entry.title || "note")
-      .normalize("NFKD")
-      .replace(/[^\w.-]+/g, "_")
-      .replace(/_+/g, "_")
-      .replace(/^_|_$/g, "")
-      .slice(0, 60) || "note";
+    const safeBase =
+      (title.trim() || entry.title || "note")
+        .normalize("NFKD")
+        .replace(/[^\w.-]+/g, "_")
+        .replace(/_+/g, "_")
+        .replace(/^_|_$/g, "")
+        .slice(0, 60) || "note";
     const blob = new Blob([body], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -60,65 +74,79 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     URL.revokeObjectURL(url);
   }
 
-  async function ensureDiarizationMarkdown(): Promise<string> {
+  function onKindChange(kind: ReportKind) {
+    setReportKind(kind);
+    setReportMd("");
+    markDirty();
+    setExportMsg(
+      `Modèle « ${getReportTemplate(kind).shortLabel} » — régénérez le .md pour ce plan.`,
+    );
+  }
+
+  async function generateReportMarkdown(force: boolean): Promise<string> {
     const body = transcript.trim();
-    if (!body) throw new Error("Aucun texte à diariser.");
+    if (!body) throw new Error("Aucun texte pour le compte rendu.");
 
-    if (diarizationMd.trim()) return diarizationMd.trim();
+    if (!force && reportMd.trim() && entry.reportKind === reportKind) {
+      return reportMd.trim();
+    }
 
-    const res = await fetch("/api/diarize", {
+    const res = await fetch("/api/report", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         transcript: body,
         title: title.trim() || entry.title,
         createdAt: entry.createdAt,
+        kind: reportKind,
       }),
       cache: "no-store",
     });
-    const data = (await res.json()) as DiarizeResponse & { error?: string };
+    const data = (await res.json()) as ReportResponse & { error?: string };
     if (!res.ok) {
-      throw new Error(data.error || "Diarisation impossible.");
+      throw new Error(data.error || "Compte rendu impossible.");
     }
     const md =
       data.markdown?.trim() ||
-      plainTranscriptToMarkdown({
+      emptyReportMarkdown({
+        kind: reportKind,
         title: title.trim() || entry.title,
         createdAt: entry.createdAt,
-        transcript: body,
+        transcriptHint: body,
       });
-    setDiarizationMd(md);
-    onSave({
-      title: title.trim() || entry.title,
-      transcript,
-      summary: entry.summary,
-      diarizationMd: md,
-    });
-    setDirty(false);
+    setReportMd(md);
+    save({ reportKind, reportMd: md });
     if (data.message) setExportMsg(data.message);
     return md;
   }
 
-  async function exportDiarizationMd() {
+  async function exportReportMd(forceRegenerate: boolean) {
     setExportBusy(true);
     setExportMsg(null);
+    const tpl = getReportTemplate(reportKind);
     try {
-      const md = await ensureDiarizationMarkdown();
-      downloadMarkdownFile(title.trim() || entry.title || "note", md);
-      setExportMsg("Fichier Markdown téléchargé.");
+      const md = await generateReportMarkdown(forceRegenerate);
+      downloadMarkdownFile(
+        `${tpl.shortLabel}_${title.trim() || entry.title || "note"}`,
+        md,
+      );
+      setExportMsg(`${tpl.label} téléchargé (.md).`);
     } catch (err) {
-      // Last resort: still export plain MD so the user always gets a file.
-      const fallback = plainTranscriptToMarkdown({
+      const fallback = emptyReportMarkdown({
+        kind: reportKind,
         title: title.trim() || entry.title,
         createdAt: entry.createdAt,
-        transcript: transcript.trim(),
+        transcriptHint: transcript.trim(),
       });
       if (transcript.trim()) {
-        downloadMarkdownFile(title.trim() || entry.title || "note", fallback);
+        downloadMarkdownFile(
+          `${tpl.shortLabel}_${title.trim() || entry.title || "note"}`,
+          fallback,
+        );
         setExportMsg(
           err instanceof Error
-            ? `${err.message} — export simple téléchargé.`
-            : "Export simple téléchargé.",
+            ? `${err.message} — squelette téléchargé.`
+            : "Squelette Markdown téléchargé.",
         );
       } else {
         window.alert(
@@ -137,6 +165,8 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     year: "numeric",
   }).format(new Date(entry.createdAt));
 
+  const tpl = getReportTemplate(reportKind);
+
   return (
     <section className="detail" aria-label="Détail de la note">
       <header className="detail-top">
@@ -144,7 +174,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
           ← Journal
         </button>
         {dirty ? (
-          <button type="button" className="solid-btn" onClick={save}>
+          <button type="button" className="solid-btn" onClick={() => save()}>
             Sauver
           </button>
         ) : null}
@@ -179,6 +209,13 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         </div>
       ) : null}
 
+      <ReportKindPicker
+        value={reportKind}
+        onChange={onKindChange}
+        disabled={exportBusy}
+        legend="Après transcription — modèle Markdown"
+      />
+
       <label className="field">
         <span>Transcription</span>
         <textarea
@@ -187,18 +224,15 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
           onChange={(e) => {
             setTranscript(e.target.value);
             markDirty();
-            // Transcript edit invalidates cached diarization.
-            if (diarizationMd) {
-              setDiarizationMd("");
-            }
+            if (reportMd) setReportMd("");
           }}
         />
       </label>
 
-      {diarizationMd ? (
+      {reportMd ? (
         <div className="summary-block diarization-preview">
-          <h2>Diarisation (Markdown)</h2>
-          <pre className="md-preview">{diarizationMd}</pre>
+          <h2>{tpl.label}</h2>
+          <pre className="md-preview">{reportMd}</pre>
         </div>
       ) : null}
 
@@ -206,12 +240,18 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         <button
           type="button"
           className="solid-btn"
-          onClick={() => void exportDiarizationMd()}
+          onClick={() => void exportReportMd(false)}
           disabled={exportBusy || !transcript.trim()}
         >
-          {exportBusy
-            ? "Diarisation…"
-            : "Enregistrer la diarisation (.md)"}
+          {exportBusy ? "Rédaction…" : `Enregistrer « ${tpl.shortLabel} » (.md)`}
+        </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={() => void exportReportMd(true)}
+          disabled={exportBusy || !transcript.trim()}
+        >
+          Régénérer le compte rendu
         </button>
         <button type="button" className="ghost-btn" onClick={exportText}>
           Exporter le texte (.txt)

@@ -2,13 +2,25 @@
 
 import { useRef, useState } from "react";
 import { blobLooksLikeWav, isAcceptableAudioPick } from "../lib/audio-file";
+import {
+  DEFAULT_REPORT_KIND,
+  type ReportKind,
+} from "../lib/report-templates";
+import { ReportKindPicker } from "./ReportKindPicker";
 
 type Props = {
   busy: boolean;
+  reportKind: ReportKind;
+  onReportKindChange: (kind: ReportKind) => void;
   onAudio: (blob: Blob, meta: { source: "upload"; fileName?: string }) => void;
 };
 
-export function ImportPanel({ busy, onAudio }: Props) {
+export function ImportPanel({
+  busy,
+  reportKind,
+  onReportKindChange,
+  onAudio,
+}: Props) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
@@ -42,6 +54,13 @@ export function ImportPanel({ busy, onAudio }: Props) {
 
   return (
     <section className="importer" aria-label="Import fichier audio">
+      <ReportKindPicker
+        value={reportKind || DEFAULT_REPORT_KIND}
+        onChange={onReportKindChange}
+        disabled={busy}
+        legend="Avant import — type de compte rendu"
+      />
+
       <button
         type="button"
         className="import-file-btn"

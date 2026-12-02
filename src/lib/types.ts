@@ -1,3 +1,7 @@
+import type { ReportKind } from "./report-templates";
+
+export type { ReportKind };
+
 export type DiaryEntry = {
   id: string;
   createdAt: string; // ISO
@@ -7,6 +11,10 @@ export type DiaryEntry = {
   summary?: string;
   /** Speaker-diarized Markdown ready for .md export. */
   diarizationMd?: string;
+  /** Chosen Markdown report model. */
+  reportKind?: ReportKind;
+  /** Structured compte-rendu Markdown for the chosen model. */
+  reportMd?: string;
   durationMs?: number;
   /** Historical "mega" kept for existing IndexedDB rows. */
   source: "upload" | "mega";
@@ -16,6 +24,14 @@ export type DiaryEntry = {
 
 export type DiarizeResponse = {
   markdown: string;
+  demoMode: boolean;
+  fallback?: boolean;
+  message?: string;
+};
+
+export type ReportResponse = {
+  markdown: string;
+  kind: ReportKind;
   demoMode: boolean;
   fallback?: boolean;
   message?: string;

@@ -635,10 +635,79 @@ button {
   font-family: ui-monospace, "Cascadia Code", "Segoe UI Mono", monospace;
   font-size: 0.82rem;
   line-height: 1.45;
-  color: var(--ink);
-  background: color-mix(in srgb, var(--paper) 86%, var(--sand));
+  color: var(--text);
+  background: rgba(14, 26, 20, 0.35);
   border: 1px solid var(--line);
   border-radius: 10px;
+}
+
+.report-picker {
+  margin: 0 0 1rem;
+  padding: 0;
+  border: 0;
+  min-inline-size: 0;
+}
+
+.report-picker-legend {
+  padding: 0;
+  margin: 0 0 0.55rem;
+  font-size: 0.78rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--sand);
+}
+
+.report-picker-options {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.45rem;
+}
+
+.report-picker-option {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  grid-template-rows: auto auto;
+  column-gap: 0.65rem;
+  row-gap: 0.15rem;
+  align-items: start;
+  padding: 0.7rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: rgba(14, 26, 20, 0.28);
+}
+
+.report-picker-option.is-selected {
+  border-color: color-mix(in srgb, var(--lichen) 55%, var(--line));
+  background: rgba(63, 107, 82, 0.22);
+}
+
+.report-picker-option input {
+  grid-row: 1 / span 2;
+  margin-top: 0.2rem;
+  accent-color: var(--lichen);
+}
+
+.report-picker-title {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.report-picker-desc {
+  grid-column: 2;
+  font-size: 0.82rem;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.report-picker-plan {
+  margin: 0.55rem 0 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.report-picker:disabled {
+  opacity: 0.65;
 }
 
 .summary-block h2 {
