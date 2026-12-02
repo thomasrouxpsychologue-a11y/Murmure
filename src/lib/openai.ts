@@ -172,6 +172,70 @@ export async function chatSummary(transcript: string): Promise<string> {
 }
 
 /**
+ * Fill a structured compte-rendu Markdown from a French transcript.
+ */
+export async function chatReportMarkdown(opts: {
+  transcript: string;
+  title?: string;
+  kind: "seance" | "reunion" | "dipole";
+  sections: string[];
+  label: string;
+}): Promise<string> {
+  const key = sanitizeApiKey(process.env.OPENAI_API_KEY);
+  if (!key) {
+    throw new Error("OPENAI_API_KEY missing");
+  }
+  const sectionList = opts.sections.map((s, i) => `${i + 1}. ${s}`).join("\n");
+  const res = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${key}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: "gpt-4o-mini",
+      temperature: 0.2,
+      max_tokens: 4000,
+      messages: [
+        {
+          role: "system",
+          content: [
+            `Tu rédiges un « ${opts.label} » en Markdown français, à partir d’une transcription.`,
+            "Règles :",
+            "- Réponds UNIQUEMENT en Markdown, sans préambule ni fences.",
+            `- Commence par « # ${opts.label} ».`,
+            "- Puis exactement ces sections H2, dans cet ordre, chacune remplie :",
+            sectionList,
+            "- Utilise des listes à puces quand c’est clair ; phrases courtes, ton professionnel.",
+            "- Si une info manque dans la transcription, écris « Non précisé dans l’audio » (ne pas inventer).",
+            "- N’ajoute pas d’autres sections H2.",
+          ].join("\n"),
+        },
+        {
+          role: "user",
+          content: [
+            opts.title?.trim() ? `Titre : ${opts.title.trim()}` : "Titre : Note",
+            "",
+            "Transcription :",
+            opts.transcript.slice(0, 14000),
+          ].join("\n"),
+        },
+      ],
+    }),
+  });
+
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(`Report error ${res.status}: ${detail.slice(0, 200)}`);
+  }
+
+  const data = (await res.json()) as {
+    choices?: { message?: { content?: string } }[];
+  };
+  return (data.choices?.[0]?.message?.content ?? "").trim();
+}
+
+/**
  * Infer speakers from a French transcript and return Markdown diarization.
  * Labels: Locuteur 1, Locuteur 2… (or first names if clearly stated).
  */

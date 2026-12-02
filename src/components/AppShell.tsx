@@ -33,12 +33,14 @@ import {
   withBackgroundRetries,
 } from "../lib/transient-network";
 import {
-  normalizeDiarizationMarkdown,
-  plainTranscriptToMarkdown,
-} from "../lib/diarize-md";
+  DEFAULT_REPORT_KIND,
+  emptyReportMarkdown,
+  ensureReportSections,
+  type ReportKind,
+} from "../lib/report-templates";
 import type {
   DiaryEntry,
-  DiarizeResponse,
+  ReportResponse,
   StatusResponse,
   SummarizeResponse,
   TranscribeResponse,
@@ -63,6 +65,8 @@ export function AppShell() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [importPhase, setImportPhase] = useState<ImportPhase>({ kind: "idle" });
   const [apiStatus, setApiStatus] = useState<StatusResponse | null>(null);
+  const [reportKind, setReportKind] = useState<ReportKind>(DEFAULT_REPORT_KIND);
+  const reportKindRef = useRef<ReportKind>(DEFAULT_REPORT_KIND);
   const [, startTransition] = useTransition();
   const resumeStarted = useRef(false);
   const busyRef = useRef(false);
@@ -198,7 +202,8 @@ export function AppShell() {
     jobId?: string;
   }) {
     let summary: string | undefined;
-    let diarizationMd: string | undefined;
+    let reportMd: string | undefined;
+    const kind = reportKindRef.current;
     const titleFromFile = displayTitleFromFileName(opts.fileName);
     const now = new Date();
     const entryTitle = titleFromFile || defaultTitle(now);
@@ -230,19 +235,24 @@ export function AppShell() {
       }
     }
 
-    // Best-effort speaker diarization → Markdown (also available later via export).
+    // Structured compte-rendu Markdown for the chosen model.
     if (opts.fullText.length >= 20) {
+      setImportPhase({
+        kind: "summary",
+        fileName: opts.label,
+      });
       try {
-        const dRes = await withBackgroundRetries(
+        const rRes = await withBackgroundRetries(
           async () => {
             try {
-              return await fetch("/api/diarize", {
+              return await fetch("/api/report", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                   transcript: opts.fullText,
                   title: entryTitle,
                   createdAt: now.toISOString(),
+                  kind,
                 }),
                 cache: "no-store",
               });
@@ -252,21 +262,18 @@ export function AppShell() {
           },
           { maxAttempts: 2 },
         );
-        if (dRes.ok) {
-          const dData = (await dRes.json()) as DiarizeResponse;
-          if (dData.markdown?.trim()) {
-            diarizationMd = normalizeDiarizationMarkdown(
-              dData.markdown,
-              entryTitle,
-              now.toISOString(),
-            );
+        if (rRes.ok) {
+          const rData = (await rRes.json()) as ReportResponse;
+          if (rData.markdown?.trim()) {
+            reportMd = ensureReportSections(rData.markdown, kind);
           }
         }
       } catch {
-        diarizationMd = plainTranscriptToMarkdown({
+        reportMd = emptyReportMarkdown({
+          kind,
           title: entryTitle,
           createdAt: now.toISOString(),
-          transcript: opts.fullText,
+          transcriptHint: opts.fullText,
         });
       }
     }
@@ -278,7 +285,8 @@ export function AppShell() {
       title: entryTitle,
       transcript: opts.fullText,
       summary,
-      diarizationMd,
+      reportKind: kind,
+      reportMd,
       durationMs: opts.durationMs,
       source: "upload",
       demoMode: Boolean(opts.demoMode),
@@ -718,7 +726,10 @@ export function AppShell() {
   }, []);
 
   async function patchActive(
-    patch: Pick<DiaryEntry, "title" | "transcript" | "summary" | "diarizationMd">,
+    patch: Pick<
+      DiaryEntry,
+      "title" | "transcript" | "summary" | "diarizationMd" | "reportKind" | "reportMd"
+    >,
   ) {
     if (!active) return;
     const next: DiaryEntry = {
@@ -798,11 +809,19 @@ export function AppShell() {
             <p className="brand">Murmure</p>
             <h1 className="headline">Retranscrire vos audios.</h1>
             <p className="lede">
-              Choisissez un fichier audio (Plaud, téléphone, etc.). Aucun micro —
-              Murmure ne fait que retranscrire.
+              Choisissez le modèle de compte rendu, puis un fichier audio. Aucun
+              micro — Murmure retranscrit et rédige le Markdown.
             </p>
 
-            <ImportPanel busy={busy} onAudio={handleAudio} />
+            <ImportPanel
+              busy={busy}
+              reportKind={reportKind}
+              onReportKindChange={(kind) => {
+                setReportKind(kind);
+                reportKindRef.current = kind;
+              }}
+              onAudio={handleAudio}
+            />
 
             <ImportFlowStatus phase={importPhase} />
 

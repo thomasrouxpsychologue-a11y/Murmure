@@ -1,0 +1,108 @@
+import { NextResponse } from "next/server";
+import { requireIdentity } from "../../../../cursor/identity";
+import {
+  emptyReportMarkdown,
+  ensureReportSections,
+  getReportTemplate,
+  isReportKind,
+  type ReportKind,
+} from "../../../lib/report-templates";
+import {
+  chatReportMarkdown,
+  hasOpenAiKey,
+  rateLimit,
+} from "../../../lib/openai";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 120;
+
+export async function POST(request: Request) {
+  const identity = await requireIdentity(request);
+  if (identity instanceof Response) return identity;
+
+  if (!rateLimit(`report:${identity.sub}`, 20)) {
+    return NextResponse.json(
+      { error: "Trop de requêtes. Réessayez dans une minute." },
+      { status: 429 },
+    );
+  }
+
+  let body: {
+    transcript?: string;
+    title?: string;
+    createdAt?: string;
+    kind?: string;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return NextResponse.json({ error: "JSON invalide." }, { status: 400 });
+  }
+
+  const transcript = (body.transcript ?? "").trim();
+  const title = (body.title ?? "Note").trim() || "Note";
+  const createdAt = body.createdAt;
+  const kind: ReportKind = isReportKind(body.kind) ? body.kind : "seance";
+  const tpl = getReportTemplate(kind);
+
+  if (transcript.length < 20) {
+    return NextResponse.json(
+      { error: "Texte trop court pour un compte rendu." },
+      { status: 400 },
+    );
+  }
+
+  if (!hasOpenAiKey()) {
+    const markdown = emptyReportMarkdown({
+      kind,
+      title,
+      createdAt,
+      transcriptHint: transcript,
+    });
+    return NextResponse.json(
+      {
+        markdown,
+        kind,
+        demoMode: true,
+        message:
+          "Mode démo : squelette Markdown sans IA. Ajoutez OPENAI_API_KEY pour remplir les parties.",
+      },
+      { headers: { "cache-control": "private, no-store" } },
+    );
+  }
+
+  try {
+    const raw = await chatReportMarkdown({
+      transcript,
+      title,
+      kind,
+      sections: tpl.sections,
+      label: tpl.label,
+    });
+    const markdown = ensureReportSections(raw, kind);
+    return NextResponse.json(
+      { markdown, kind, demoMode: false },
+      { headers: { "cache-control": "private, no-store" } },
+    );
+  } catch (err) {
+    console.error("report failed", err instanceof Error ? err.message : "unknown");
+    const markdown = emptyReportMarkdown({
+      kind,
+      title,
+      createdAt,
+      transcriptHint: transcript,
+    });
+    return NextResponse.json(
+      {
+        markdown,
+        kind,
+        demoMode: false,
+        fallback: true,
+        message:
+          "Génération IA indisponible — squelette Markdown exportable téléchargé.",
+      },
+      { headers: { "cache-control": "private, no-store" } },
+    );
+  }
+}
