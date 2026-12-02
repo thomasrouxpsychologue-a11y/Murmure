@@ -28,6 +28,14 @@ export const metadata: Metadata = {
   description:
     "Enregistrez vos pensées à voix haute et retrouvez-les en texte, jour après jour.",
   applicationName: "Murmure",
+  icons: {
+    icon: [
+      { url: "/icon.png", type: "image/png" },
+      { url: "/favicon.ico", sizes: "any" },
+    ],
+    apple: [{ url: "/apple-icon.png", sizes: "180x180", type: "image/png" }],
+  },
+  manifest: "/manifest.webmanifest",
 };
 
 export const viewport: Viewport = {

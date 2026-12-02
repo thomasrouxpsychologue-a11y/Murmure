@@ -1,0 +1,72 @@
+import { NextResponse } from "next/server";
+import { requireIdentity } from "../../../../../cursor/identity";
+import {
+  buildBackup,
+  closeMega,
+  hasMegaCredentials,
+  openMegaStorage,
+  uploadBackup,
+} from "../../../../lib/mega";
+import { rateLimit } from "../../../../lib/openai";
+import type { DiaryEntry } from "../../../../lib/types";
+
+export const runtime = "nodejs";
+
+export async function POST(request: Request) {
+  const identity = await requireIdentity(request);
+  if (identity instanceof Response) return identity;
+
+  if (!rateLimit(`mega-backup:${identity.sub}`, 10)) {
+    return NextResponse.json(
+      { error: "Trop de sauvegardes. Réessayez dans une minute." },
+      { status: 429 },
+    );
+  }
+
+  if (!hasMegaCredentials()) {
+    return NextResponse.json(
+      {
+        error:
+          "MEGA non configuré. Ajoutez MEGA_EMAIL et MEGA_PASSWORD dans les Secrets Cursor.",
+      },
+      { status: 503 },
+    );
+  }
+
+  let body: { entries?: DiaryEntry[] };
+  try {
+    body = (await request.json()) as { entries?: DiaryEntry[] };
+  } catch {
+    return NextResponse.json({ error: "JSON invalide." }, { status: 400 });
+  }
+
+  if (!Array.isArray(body.entries)) {
+    return NextResponse.json({ error: "Liste d’entrées manquante." }, { status: 400 });
+  }
+
+  const backup = buildBackup(body.entries);
+  let storage;
+  try {
+    storage = await openMegaStorage();
+    const result = await uploadBackup(storage, backup);
+    return NextResponse.json(
+      {
+        ok: true,
+        folder: "Murmure",
+        name: result.name,
+        bytes: result.bytes,
+        count: backup.entries.length,
+        message: `Sauvegarde envoyée sur MEGA (dossier Murmure / ${result.name}).`,
+      },
+      { headers: { "cache-control": "private, no-store" } },
+    );
+  } catch (err) {
+    console.error("mega backup failed", err instanceof Error ? err.message : "unknown");
+    return NextResponse.json(
+      { error: "Échec de la sauvegarde MEGA. Vérifiez l’e-mail et le mot de passe." },
+      { status: 502 },
+    );
+  } finally {
+    if (storage) await closeMega(storage);
+  }
+}

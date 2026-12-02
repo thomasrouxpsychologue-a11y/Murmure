@@ -538,6 +538,84 @@ button {
   line-height: 1.45;
 }
 
+.compte {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  padding-top: 0.5rem;
+  animation: rise 480ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.mega-panel {
+  margin-top: 0.4rem;
+  padding: 1rem 0 0;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.mega-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.35rem;
+  color: var(--sand-bright);
+}
+
+.mega-lede {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.45;
+  font-size: 0.95rem;
+}
+
+.mega-lede a {
+  color: var(--lichen);
+}
+
+.mega-status {
+  margin: 0;
+  font-size: 0.88rem;
+  color: var(--sand);
+}
+
+.mega-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.btn-primary,
+.btn-ghost {
+  border-radius: 999px;
+  padding: 0.78rem 1.1rem;
+  border: 1px solid transparent;
+  transition: transform 160ms ease, background 160ms ease, border-color 160ms ease;
+}
+
+.btn-primary {
+  background: linear-gradient(135deg, var(--moss), #2f5641);
+  color: var(--sand-bright);
+  border-color: rgba(143, 191, 154, 0.35);
+}
+
+.btn-primary:disabled,
+.btn-ghost:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-ghost {
+  background: transparent;
+  border-color: var(--line);
+  color: var(--text);
+}
+
+.btn-primary:not(:disabled):active,
+.btn-ghost:not(:disabled):active {
+  transform: scale(0.98);
+}
+
 @media (min-width: 720px) {
   .shell {
     max-width: 520px;
