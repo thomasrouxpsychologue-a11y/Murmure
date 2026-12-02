@@ -69,8 +69,19 @@ export type MegaLoginProbe = {
   emailHint?: string;
 };
 
+/** Strip accidental quotes / whitespace from Secrets paste (never log the value). */
+function sanitizeSecret(raw: string | undefined): string {
+  return (raw ?? "")
+    .trim()
+    .replace(/^\uFEFF/, "")
+    .replace(/^["']|["']$/g, "")
+    .trim();
+}
+
 export function hasMegaCredentials(): boolean {
-  return Boolean(process.env.MEGA_EMAIL?.trim() && process.env.MEGA_PASSWORD?.trim());
+  return Boolean(
+    sanitizeSecret(process.env.MEGA_EMAIL) && sanitizeSecret(process.env.MEGA_PASSWORD),
+  );
 }
 
 export function maskMegaEmail(email: string): string {
@@ -155,8 +166,8 @@ function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => Error)
 }
 
 export async function openMegaStorage(): Promise<Storage> {
-  const email = process.env.MEGA_EMAIL?.trim();
-  const password = process.env.MEGA_PASSWORD?.trim();
+  const email = sanitizeSecret(process.env.MEGA_EMAIL).toLowerCase();
+  const password = sanitizeSecret(process.env.MEGA_PASSWORD);
   if (!email || !password) {
     throw new MegaAuthError(
       "missing",
@@ -193,8 +204,8 @@ export async function openMegaStorage(): Promise<Storage> {
 
 /** Real login probe — used for honest UI status (secrets ≠ session). */
 export async function probeMegaLogin(): Promise<MegaLoginProbe> {
-  const email = process.env.MEGA_EMAIL?.trim();
-  const password = process.env.MEGA_PASSWORD?.trim();
+  const email = sanitizeSecret(process.env.MEGA_EMAIL).toLowerCase();
+  const password = sanitizeSecret(process.env.MEGA_PASSWORD);
   if (!email || !password) {
     return {
       configured: false,
