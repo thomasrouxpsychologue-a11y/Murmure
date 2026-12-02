@@ -53,7 +53,9 @@ export async function GET(request: Request) {
     console.error("mega audio list failed", err instanceof Error ? err.message : "unknown");
     const msg = err instanceof Error ? err.message : "";
     const readable =
-      /Login MEGA|2FA|Réseau MEGA|Secrets Cursor|bloqué|manquants|Dossier/i.test(msg)
+      /Login MEGA|2FA|Réseau MEGA|Secrets Cursor|bloqué|manquants|Dossier|trop long|délai/i.test(
+        msg,
+      )
         ? msg
         : "Impossible de lister les audios MEGA (login ou réseau). Vérifiez MEGA_EMAIL / MEGA_PASSWORD dans Secrets Cursor.";
     return NextResponse.json({ error: readable }, { status: 502 });
