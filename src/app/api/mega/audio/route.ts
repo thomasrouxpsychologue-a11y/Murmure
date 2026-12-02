@@ -1,11 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../../cursor/identity";
-import {
-  closeMega,
-  hasMegaCredentials,
-  listMegaAudio,
-  openMegaStorage,
-} from "../../../../lib/mega";
+import { closeMega, listMegaAudio, openMegaStorage } from "../../../../lib/mega";
+import { credsForMegaRequest } from "../../../../lib/mega-request";
 import { rateLimit } from "../../../../lib/openai";
 
 export const runtime = "nodejs";
@@ -21,23 +17,23 @@ export async function GET(request: Request) {
     );
   }
 
-  if (!hasMegaCredentials()) {
+  const creds = credsForMegaRequest(request);
+  if (!creds) {
     return NextResponse.json(
       {
         error:
-          "MEGA non configuré. Ajoutez MEGA_EMAIL et MEGA_PASSWORD dans les Secrets Cursor.",
+          "MEGA non configuré. Enregistrez e-mail et mot de passe dans Paramètres (Compte).",
       },
       { status: 503 },
     );
   }
 
   const from = new URL(request.url).searchParams.get("from")?.trim().toLowerCase();
-  // Default root: list/import without navigating MEGA folders or requiring MEGA_AUDIO_FOLDER.
   const scope = from === "folder" ? "folder" : "root";
 
   let storage;
   try {
-    storage = await openMegaStorage();
+    storage = await openMegaStorage(creds);
     const { folder, files, warning } = await listMegaAudio(storage, 250, { scope });
     return NextResponse.json(
       {
@@ -53,11 +49,11 @@ export async function GET(request: Request) {
     console.error("mega audio list failed", err instanceof Error ? err.message : "unknown");
     const msg = err instanceof Error ? err.message : "";
     const readable =
-      /Login MEGA|2FA|Réseau MEGA|Secrets Cursor|bloqué|manquants|Dossier|trop long|délai/i.test(
+      /Login MEGA|2FA|Réseau MEGA|Secrets Cursor|Paramètres|bloqué|manquants|Dossier|trop long|délai|Identifiants/i.test(
         msg,
       )
         ? msg
-        : "Impossible de lister les audios MEGA (login ou réseau). Vérifiez MEGA_EMAIL / MEGA_PASSWORD dans Secrets Cursor.";
+        : "Impossible de lister les audios MEGA (login ou réseau). Vérifiez e-mail et mot de passe MEGA.";
     return NextResponse.json({ error: readable }, { status: 502 });
   } finally {
     if (storage) await closeMega(storage);

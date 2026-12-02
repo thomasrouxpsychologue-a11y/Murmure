@@ -3,9 +3,9 @@ import { requireIdentity } from "../../../../../cursor/identity";
 import {
   closeMega,
   downloadLatestBackup,
-  hasMegaCredentials,
   openMegaStorage,
 } from "../../../../lib/mega";
+import { credsForMegaRequest } from "../../../../lib/mega-request";
 import { rateLimit } from "../../../../lib/openai";
 
 export const runtime = "nodejs";
@@ -21,11 +21,12 @@ export async function POST(request: Request) {
     );
   }
 
-  if (!hasMegaCredentials()) {
+  const creds = credsForMegaRequest(request);
+  if (!creds) {
     return NextResponse.json(
       {
         error:
-          "MEGA non configuré. Ajoutez MEGA_EMAIL et MEGA_PASSWORD dans les Secrets Cursor.",
+          "MEGA non configuré. Enregistrez e-mail et mot de passe dans Paramètres (Compte).",
       },
       { status: 503 },
     );
@@ -33,7 +34,7 @@ export async function POST(request: Request) {
 
   let storage;
   try {
-    storage = await openMegaStorage();
+    storage = await openMegaStorage(creds);
     const { name, backup } = await downloadLatestBackup(storage, identity.sub);
     return NextResponse.json(
       {

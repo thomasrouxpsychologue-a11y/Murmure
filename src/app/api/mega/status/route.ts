@@ -3,6 +3,7 @@ import { requireIdentity } from "../../../../../cursor/identity";
 import {
   CURSOR_SECRETS_URL,
   hasMegaCredentials,
+  megaCredsFromRequest,
   probeMegaLogin,
 } from "../../../../lib/mega";
 import { rateLimit } from "../../../../lib/openai";
@@ -28,12 +29,12 @@ export async function GET(request: Request) {
     );
   }
 
-  const probe = await probeMegaLogin();
+  const override = megaCredsFromRequest(request);
+  const probe = await probeMegaLogin(override);
   return NextResponse.json(
     {
       configured: probe.configured,
       megaConfigured: probe.configured,
-      /** Honest: true only after a successful MEGA login, not merely env present. */
       megaReady: probe.ready,
       ready: probe.ready,
       code: probe.code,
