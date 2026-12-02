@@ -11,6 +11,7 @@ import {
   shouldClientSplit,
   UPLOAD_MAX_BYTES,
   CHUNK_PART_BYTES,
+  CHUNK_RETRY_BYTES,
   WHISPER_MAX_BYTES,
 } from "../lib/client-audio-chunk";
 import {
@@ -124,14 +125,14 @@ export function AppShell() {
           );
         }
 
-        // Never split under 25 Mo.
+        // Split above ~8 Mo so any file size can be transcribed.
         const split = await shouldClientSplit(blob);
         setImportPhase({
           kind: "verify",
           fileName: label,
           note: split
-            ? "Fichier > 25 Mo : découpage en morceaux d’environ 8 Mo…"
-            : "Préparation (pas de découpage sous 25 Mo)…",
+            ? "Découpage automatique en morceaux (~8 Mo) pour transcription…"
+            : "Préparation du fichier…",
         });
 
         let parts: File[] = [];
@@ -159,7 +160,6 @@ export function AppShell() {
             );
           }
         }
-        // After an intentional split, parts should stay near the ~8 Mo budget.
         if (clientChunked) {
           for (const p of parts) {
             if (p.size > CHUNK_PART_BYTES + 256 * 1024) {
@@ -218,37 +218,51 @@ export function AppShell() {
           return { texts, demoMode, demoMessage, serverChunked, serverParts };
         }
 
+        async function forceSplitAndTranscribe(partBytes: number, note: string) {
+          setImportPhase({ kind: "verify", fileName: label, note });
+          const prepared = await prepareClientWhisperParts(blob, meta.fileName, {
+            force: true,
+            partBytes,
+          });
+          parts = prepared.parts;
+          clientChunked = prepared.chunked || parts.length > 1;
+          return transcribeParts(parts, true);
+        }
+
         let result: Awaited<ReturnType<typeof transcribeParts>>;
         try {
           result = await transcribeParts(parts, split);
         } catch (err) {
           const msg = err instanceof Error ? err.message : "";
-          // Only force-split on hard gateway errors (not for normal ≤25 Mo files).
-          if (
-            /Serveur indisponible \(50[24]\)|Nouvel essai avec découpage|trop lourd.*413|413/i.test(
+          const retriable =
+            /Serveur indisponible \(50[24]\)|Nouvel essai avec découpage|trop lourd.*413|413|timeout|trop longue/i.test(
               msg,
-            )
-          ) {
-            setImportPhase({
-              kind: "verify",
-              fileName: label,
-              note: "Nouvel essai : découpage sur l’appareil…",
-            });
-            let prepared;
+            );
+          if (!retriable) throw err;
+          try {
+            result = await forceSplitAndTranscribe(
+              CHUNK_PART_BYTES,
+              "Nouvel essai : découpage ~8 Mo…",
+            );
+          } catch (err2) {
+            const msg2 = err2 instanceof Error ? err2.message : "";
+            if (
+              !/Serveur indisponible \(50[24]\)|413|timeout|trop longue|trop lourd/i.test(
+                msg2,
+              )
+            ) {
+              throw err2;
+            }
             try {
-              prepared = await prepareClientWhisperParts(blob, meta.fileName, {
-                force: true,
-              });
+              result = await forceSplitAndTranscribe(
+                CHUNK_RETRY_BYTES,
+                "Dernier essai : découpage plus fin (~4 Mo)…",
+              );
             } catch {
               throw new Error(
-                "Impossible de découper cet audio sur l’appareil. Réessayez avec un fichier wav / mp3.",
+                "Impossible de transcrire ce fichier malgré le découpage. Réessayez en wav / mp3, ou un export plus court.",
               );
             }
-            parts = prepared.parts;
-            clientChunked = prepared.chunked || parts.length > 1;
-            result = await transcribeParts(parts, true);
-          } else {
-            throw err;
           }
         }
 
