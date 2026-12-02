@@ -40,15 +40,18 @@ export function MegaPanel({ entries, megaReady, onRestored, onImportAudio }: Pro
         error?: string;
         folder?: string;
         files?: MegaAudioItem[];
+        warning?: string | null;
       };
       if (!res.ok) throw new Error(data.error || "Liste MEGA impossible");
       setFolder(data.folder ?? null);
       setAudios(data.files ?? []);
-      setMsg(
-        (data.files?.length ?? 0) === 0
-          ? "Aucun fichier audio trouvé sur MEGA dans le dossier configuré."
-          : null,
-      );
+      if (data.warning) {
+        setMsg(data.warning);
+      } else if ((data.files?.length ?? 0) === 0) {
+        setMsg("Aucun fichier audio trouvé sur MEGA dans le dossier configuré.");
+      } else {
+        setMsg(`${data.files!.length} audio(s) trouvé(s).`);
+      }
     } catch (err) {
       setMsg(err instanceof Error ? err.message : "Erreur MEGA.");
       setAudios([]);

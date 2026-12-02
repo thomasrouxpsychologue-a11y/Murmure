@@ -63,7 +63,16 @@ export async function openMegaStorage(): Promise<Storage> {
     password,
     keepalive: false,
   });
-  await storage.ready;
+  try {
+    await storage.ready;
+  } catch {
+    throw new Error("Connexion MEGA refusée. Vérifiez e-mail et mot de passe.");
+  }
+  try {
+    await storage.reload(true);
+  } catch {
+    // tree from ready is still usable
+  }
   return storage;
 }
 
@@ -230,39 +239,117 @@ function walkAudio(
   }
 }
 
-/** Optional MEGA_AUDIO_FOLDER = path like "Audio" or "Murmure/Enregistrements". Empty = whole cloud. */
-function resolveAudioRoot(storage: Storage): MutableFile {
+function normalizeFolderHint(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^["']|["']$/g, "")
+    .replace(/^\/+|\/+$/g, "")
+    .replace(/\\/g, "/");
+}
+
+function findChildDir(parent: MutableFile, part: string): MutableFile | undefined {
+  const lower = part.toLowerCase();
+  return parent.children?.find(
+    (c) => c.directory && (c.name ?? "").toLowerCase() === lower,
+  );
+}
+
+function findDirByNameDeep(node: MutableFile, name: string): MutableFile | null {
+  const lower = name.toLowerCase();
+  for (const child of node.children ?? []) {
+    if (!child.directory) continue;
+    if ((child.name ?? "").toLowerCase() === lower) return child;
+    const nested = findDirByNameDeep(child, name);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+/**
+ * Optional MEGA_AUDIO_FOLDER = path like "Audio" or "Murmure/Enregistrements".
+ * Empty = whole cloud. Unknown path falls back to whole cloud with a warning.
+ */
+function resolveAudioRoot(storage: Storage): {
+  root: MutableFile;
+  folderLabel: string;
+  warning?: string;
+} {
   const raw = process.env.MEGA_AUDIO_FOLDER?.trim();
-  if (!raw) return storage.root;
-  const parts = raw.split("/").map((p) => p.trim()).filter(Boolean);
+  if (!raw) {
+    return { root: storage.root, folderLabel: "/ (tout le cloud)" };
+  }
+  const cleaned = normalizeFolderHint(raw);
+  if (!cleaned) {
+    return { root: storage.root, folderLabel: "/ (tout le cloud)" };
+  }
+  const parts = cleaned.split("/").map((p) => p.trim()).filter(Boolean);
   let cur: MutableFile = storage.root;
+  let ok = true;
   for (const part of parts) {
-    const next = cur.children?.find((c) => c.directory && c.name === part);
+    const next = findChildDir(cur, part);
     if (!next) {
-      throw new Error(`Dossier MEGA introuvable : ${raw}`);
+      ok = false;
+      break;
     }
     cur = next;
   }
-  return cur;
+  if (ok) {
+    return { root: cur, folderLabel: parts.join("/") };
+  }
+  // Fallback: find last path segment by name anywhere in the tree
+  const leaf = parts[parts.length - 1];
+  const deep = findDirByNameDeep(storage.root, leaf);
+  if (deep) {
+    return {
+      root: deep,
+      folderLabel: deep.name ?? leaf,
+      warning: `Chemin « ${cleaned} » introuvable ; dossier « ${deep.name} » utilisé à la place.`,
+    };
+  }
+  return {
+    root: storage.root,
+    folderLabel: "/ (tout le cloud)",
+    warning: `Dossier « ${cleaned} » introuvable — scan de tout le cloud.`,
+  };
 }
 
 export async function listMegaAudio(
   storage: Storage,
-  limit = 150,
-): Promise<{ folder: string; files: MegaAudioItem[] }> {
-  const root = resolveAudioRoot(storage);
-  const folderLabel = process.env.MEGA_AUDIO_FOLDER?.trim() || "/ (tout le cloud)";
+  limit = 250,
+): Promise<{ folder: string; files: MegaAudioItem[]; warning?: string }> {
+  const { root, folderLabel, warning } = resolveAudioRoot(storage);
   const files: MegaAudioItem[] = [];
   walkAudio(root, [], files, limit);
+  // If scoped folder empty, also try whole cloud once
+  if (files.length === 0 && process.env.MEGA_AUDIO_FOLDER?.trim()) {
+    walkAudio(storage.root, [], files, limit);
+    files.sort((a, b) => b.name.localeCompare(a.name, "fr"));
+    return {
+      folder: "/ (tout le cloud)",
+      files,
+      warning:
+        warning ||
+        `Aucun audio dans « ${normalizeFolderHint(process.env.MEGA_AUDIO_FOLDER)} » — scan élargi.`,
+    };
+  }
   files.sort((a, b) => b.name.localeCompare(a.name, "fr"));
-  return { folder: folderLabel, files };
+  return { folder: folderLabel, files, warning };
 }
 
 export async function downloadMegaAudio(
   storage: Storage,
   nodeId: string,
 ): Promise<{ name: string; mimeType: string; buffer: Buffer }> {
-  const file = storage.files[nodeId];
+  let file = storage.files[nodeId];
+  if (!file) {
+    // rare: force reload then retry
+    try {
+      await storage.reload(true);
+    } catch {
+      // ignore
+    }
+    file = storage.files[nodeId];
+  }
   if (!file || file.directory) {
     throw new Error("Fichier audio introuvable sur MEGA.");
   }
