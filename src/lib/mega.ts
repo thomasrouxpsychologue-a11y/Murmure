@@ -461,22 +461,42 @@ function fuzzyFindDir(
   return null;
 }
 
+function isRootFolderHint(raw: string | undefined | null): boolean {
+  if (!raw?.trim()) return true;
+  const cleaned = normalizeFolderHint(raw);
+  if (!cleaned) return true;
+  const lower = cleaned.toLowerCase();
+  return (
+    lower === "." ||
+    lower === "root" ||
+    lower === "racine" ||
+    lower === "/" ||
+    lower === "(tout le cloud)" ||
+    lower === "tout le cloud" ||
+    lower === "cloud"
+  );
+}
+
 /**
  * Optional MEGA_AUDIO_FOLDER = path like "Audio" or "Murmure/Enregistrements".
- * Empty = whole cloud. Unknown path falls back to whole cloud with a warning.
+ * Empty / absent / root aliases = whole cloud from storage root.
+ * Unknown path falls back to whole cloud with a warning.
  */
-function resolveAudioRoot(storage: Storage): {
+function resolveAudioRoot(
+  storage: Storage,
+  opts?: { forceRoot?: boolean },
+): {
   root: MutableFile;
   folderLabel: string;
   warning?: string;
 } {
-  const raw = process.env.MEGA_AUDIO_FOLDER?.trim();
-  if (!raw) {
-    return { root: storage.root, folderLabel: "/ (tout le cloud)" };
+  if (opts?.forceRoot || isRootFolderHint(process.env.MEGA_AUDIO_FOLDER)) {
+    return { root: storage.root, folderLabel: "/ (racine)" };
   }
+  const raw = process.env.MEGA_AUDIO_FOLDER!.trim();
   const cleaned = normalizeFolderHint(raw);
   if (!cleaned) {
-    return { root: storage.root, folderLabel: "/ (tout le cloud)" };
+    return { root: storage.root, folderLabel: "/ (racine)" };
   }
   const parts = cleaned.split("/").map((p) => p.trim()).filter(Boolean);
   let cur: MutableFile = storage.root;
@@ -518,28 +538,33 @@ function resolveAudioRoot(storage: Storage): {
       : " Cloud MEGA vide ou sans dossiers.";
   return {
     root: storage.root,
-    folderLabel: "/ (tout le cloud)",
-    warning: `Dossier « ${cleaned} » introuvable — scan de tout le cloud.${tip}`,
+    folderLabel: "/ (racine)",
+    warning: `Dossier « ${cleaned} » introuvable — scan depuis la racine.${tip}`,
   };
 }
+
+export type MegaListScope = "root" | "folder";
 
 export async function listMegaAudio(
   storage: Storage,
   limit = 250,
+  opts?: { scope?: MegaListScope },
 ): Promise<{ folder: string; files: MegaAudioItem[]; warning?: string }> {
-  const { root, folderLabel, warning } = resolveAudioRoot(storage);
+  // Default: racine / tout le cloud — MEGA_AUDIO_FOLDER not required.
+  const forceRoot = (opts?.scope ?? "root") !== "folder";
+  const { root, folderLabel, warning } = resolveAudioRoot(storage, { forceRoot });
   const files: MegaAudioItem[] = [];
   walkAudio(root, [], files, limit);
-  // If scoped folder empty, also try whole cloud once
-  if (files.length === 0 && process.env.MEGA_AUDIO_FOLDER?.trim()) {
+  // If a folder hint was forced and empty, widen to root once
+  if (files.length === 0 && !forceRoot && process.env.MEGA_AUDIO_FOLDER?.trim()) {
     walkAudio(storage.root, [], files, limit);
     files.sort((a, b) => b.name.localeCompare(a.name, "fr"));
     return {
-      folder: "/ (tout le cloud)",
+      folder: "/ (racine)",
       files,
       warning:
         warning ||
-        `Aucun audio dans « ${normalizeFolderHint(process.env.MEGA_AUDIO_FOLDER)} » — scan élargi.`,
+        `Aucun audio dans « ${normalizeFolderHint(process.env.MEGA_AUDIO_FOLDER)} » — scan depuis la racine.`,
     };
   }
   files.sort((a, b) => b.name.localeCompare(a.name, "fr"));
@@ -550,13 +575,11 @@ export async function downloadMegaAudio(
   storage: Storage,
   nodeId: string,
 ): Promise<{ name: string; mimeType: string; buffer: Buffer }> {
-  // Only allow files that appear in the same scoped audio listing.
-  const { files: allowed } = await listMegaAudio(storage);
+  // Allow any audio reachable from the default root scan (no folder navigation).
+  const { files: allowed } = await listMegaAudio(storage, 250, { scope: "root" });
   const allowedIds = new Set(allowed.map((f) => f.nodeId));
   if (!allowedIds.has(nodeId)) {
-    throw new Error(
-      "Ce fichier n’est pas dans le dossier audio autorisé (MEGA_AUDIO_FOLDER).",
-    );
+    throw new Error("Ce fichier n’est pas un audio listé depuis la racine MEGA.");
   }
 
   let file = storage.files[nodeId];

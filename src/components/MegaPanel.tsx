@@ -115,7 +115,8 @@ export function MegaPanel({
         setFolder(null);
         return;
       }
-      const res = await fetch("/api/mega/audio", { cache: "no-store" });
+      // from=root : liste depuis la racine — pas de navigation dossier, MEGA_AUDIO_FOLDER non requis.
+      const res = await fetch("/api/mega/audio?from=root", { cache: "no-store" });
       const data = (await res.json()) as {
         error?: string;
         folder?: string;
@@ -125,16 +126,18 @@ export function MegaPanel({
       if (!res.ok) {
         throw new Error(data.error || "Liste MEGA impossible");
       }
-      setFolder(data.folder ?? null);
+      setFolder(data.folder ?? "/ (racine)");
       setAudios(data.files ?? []);
       if (data.warning) {
         setMsg(data.warning);
       } else if ((data.files?.length ?? 0) === 0) {
         setMsg(
-          "Session MEGA OK, mais aucun audio trouvé. Vérifiez MEGA_AUDIO_FOLDER ou laissez-le vide pour tout scanner.",
+          "Session MEGA OK, mais aucun fichier audio trouvé depuis la racine. Déposez un audio dans l’app MEGA (téléphone), puis rechargez.",
         );
       } else {
-        setMsg(`${data.files!.length} audio(s) trouvé(s) — tapez Importer à côté d’un fichier.`);
+        setMsg(
+          `${data.files!.length} audio(s) depuis la racine — tapez Importer à côté d’un fichier.`,
+        );
       }
     } catch (err) {
       const text = err instanceof Error ? err.message : "Erreur MEGA.";
@@ -270,9 +273,10 @@ export function MegaPanel({
         Depuis MEGA
       </h2>
       <p className="mega-lede">
-        Les audios apparaissent ici via l’API serveur (Secrets Cursor) — sans
-        ouvrir le site MEGA dans le navigateur. Déposez vos fichiers dans l’app
-        MEGA sur téléphone, puis appuyez sur « Charger mes audios MEGA ».
+        Liste les audios depuis la <strong>racine</strong> de votre cloud MEGA
+        (API serveur) — sans ouvrir le site MEGA, sans naviguer dans un dossier.
+        Déposez un fichier dans l’app MEGA sur téléphone, puis « Charger mes
+        audios MEGA ».
       </p>
 
       <p className="mega-status" role="status">
@@ -308,8 +312,8 @@ export function MegaPanel({
           onClick={() => void loadAudios()}
         >
           {busy === "list" || conn.state === "checking"
-            ? "Chargement MEGA…"
-            : "Charger mes audios MEGA"}
+            ? "Scan racine MEGA…"
+            : "Charger mes audios MEGA (racine)"}
         </button>
       </div>
 
