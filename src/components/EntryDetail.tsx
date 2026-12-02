@@ -25,6 +25,27 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     setDirty(false);
   }
 
+  function exportText() {
+    const body = transcript.trim();
+    if (!body) {
+      window.alert("Aucun texte à exporter.");
+      return;
+    }
+    const safeBase = (title.trim() || entry.title || "note")
+      .normalize("NFKD")
+      .replace(/[^\w.-]+/g, "_")
+      .replace(/_+/g, "_")
+      .replace(/^_|_$/g, "")
+      .slice(0, 60) || "note";
+    const blob = new Blob([body], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${safeBase}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
   const dateLabel = new Intl.DateTimeFormat("fr-FR", {
     weekday: "long",
     day: "numeric",
@@ -86,15 +107,20 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         />
       </label>
 
-      <button
-        type="button"
-        className="danger-btn"
-        onClick={() => {
-          if (window.confirm("Supprimer cette note ?")) onDelete();
-        }}
-      >
-        Supprimer
-      </button>
+      <div className="detail-actions">
+        <button type="button" className="solid-btn" onClick={exportText}>
+          Exporter le texte
+        </button>
+        <button
+          type="button"
+          className="danger-btn"
+          onClick={() => {
+            if (window.confirm("Supprimer cette note ?")) onDelete();
+          }}
+        >
+          Supprimer
+        </button>
+      </div>
     </section>
   );
 }
