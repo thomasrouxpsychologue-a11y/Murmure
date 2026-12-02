@@ -4,12 +4,6 @@ const DB_NAME = "murmure-diary";
 const DB_VERSION = 2;
 const STORE = "entries";
 const SETTINGS_STORE = "settings";
-const MEGA_SETTINGS_KEY = "mega-creds";
-
-export type MegaLocalCreds = {
-  email: string;
-  password: string;
-};
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -20,6 +14,7 @@ function openDb(): Promise<IDBDatabase> {
         const store = db.createObjectStore(STORE, { keyPath: "id" });
         store.createIndex("createdAt", "createdAt", { unique: false });
       }
+      // Keep settings store for DB version compatibility (legacy MEGA rows ignored).
       if (!db.objectStoreNames.contains(SETTINGS_STORE)) {
         db.createObjectStore(SETTINGS_STORE, { keyPath: "id" });
       }
@@ -76,7 +71,6 @@ export async function deleteEntry(id: string): Promise<void> {
   await txDone(tx);
 }
 
-/** Replace all journal entries (used after MEGA restore). */
 export async function replaceAllEntries(entries: DiaryEntry[]): Promise<void> {
   const db = await openDb();
   const tx = db.transaction(STORE, "readwrite");
@@ -127,40 +121,4 @@ export function defaultTitle(date = new Date()): string {
     minute: "2-digit",
   }).format(date);
   return `Note du ${time}`;
-}
-
-/** MEGA e-mail/mdp enregistrés sur cet appareil uniquement (pas dans le chat). */
-export async function getMegaLocalCreds(): Promise<MegaLocalCreds | null> {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(SETTINGS_STORE, "readonly");
-    const req = tx.objectStore(SETTINGS_STORE).get(MEGA_SETTINGS_KEY);
-    req.onsuccess = () => {
-      const row = req.result as { id: string; email?: string; password?: string } | undefined;
-      if (!row?.email?.trim() || !row?.password?.trim()) {
-        resolve(null);
-        return;
-      }
-      resolve({ email: row.email.trim(), password: row.password });
-    };
-    req.onerror = () => reject(req.error ?? new Error("getMegaLocalCreds failed"));
-  });
-}
-
-export async function saveMegaLocalCreds(creds: MegaLocalCreds): Promise<void> {
-  const db = await openDb();
-  const tx = db.transaction(SETTINGS_STORE, "readwrite");
-  tx.objectStore(SETTINGS_STORE).put({
-    id: MEGA_SETTINGS_KEY,
-    email: creds.email.trim(),
-    password: creds.password,
-  });
-  await txDone(tx);
-}
-
-export async function clearMegaLocalCreds(): Promise<void> {
-  const db = await openDb();
-  const tx = db.transaction(SETTINGS_STORE, "readwrite");
-  tx.objectStore(SETTINGS_STORE).delete(MEGA_SETTINGS_KEY);
-  await txDone(tx);
 }

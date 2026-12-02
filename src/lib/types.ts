@@ -6,6 +6,7 @@ export type DiaryEntry = {
   transcript: string;
   summary?: string;
   durationMs?: number;
+  /** Historical "mega" kept for existing IndexedDB rows. */
   source: "upload" | "mega";
   demoMode: boolean;
   audioMimeType?: string;
@@ -26,11 +27,6 @@ export type SummarizeResponse = {
 export type StatusResponse = {
   whisperReady: boolean;
   llmReady: boolean;
-  /** Secrets MEGA_* present in the host env (not a live login). */
-  megaConfigured?: boolean;
-  /** Live MEGA session — only true after /api/mega/status probe succeeds. */
-  megaReady?: boolean;
-  megaFolderConfigured?: boolean;
   buildId?: string;
   product?: string;
 };
