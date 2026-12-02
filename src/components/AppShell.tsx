@@ -32,7 +32,17 @@ import {
   isTransientNetworkError,
   withBackgroundRetries,
 } from "../lib/transient-network";
-import type { DiaryEntry, StatusResponse, SummarizeResponse, TranscribeResponse } from "../lib/types";
+import {
+  normalizeDiarizationMarkdown,
+  plainTranscriptToMarkdown,
+} from "../lib/diarize-md";
+import type {
+  DiaryEntry,
+  DiarizeResponse,
+  StatusResponse,
+  SummarizeResponse,
+  TranscribeResponse,
+} from "../lib/types";
 import { withScreenWakeLock } from "../lib/wake-lock";
 
 type View = "home" | "journal" | "detail" | "compte";
@@ -188,6 +198,11 @@ export function AppShell() {
     jobId?: string;
   }) {
     let summary: string | undefined;
+    let diarizationMd: string | undefined;
+    const titleFromFile = displayTitleFromFileName(opts.fileName);
+    const now = new Date();
+    const entryTitle = titleFromFile || defaultTitle(now);
+
     if (!opts.demoMode && opts.fullText.length >= 40) {
       setImportPhase({ kind: "summary", fileName: opts.label });
       try {
@@ -215,15 +230,55 @@ export function AppShell() {
       }
     }
 
-    const now = new Date();
-    const titleFromFile = displayTitleFromFileName(opts.fileName);
+    // Best-effort speaker diarization → Markdown (also available later via export).
+    if (opts.fullText.length >= 20) {
+      try {
+        const dRes = await withBackgroundRetries(
+          async () => {
+            try {
+              return await fetch("/api/diarize", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  transcript: opts.fullText,
+                  title: entryTitle,
+                  createdAt: now.toISOString(),
+                }),
+                cache: "no-store",
+              });
+            } catch (err) {
+              throw err instanceof Error ? err : new TypeError("Failed to fetch");
+            }
+          },
+          { maxAttempts: 2 },
+        );
+        if (dRes.ok) {
+          const dData = (await dRes.json()) as DiarizeResponse;
+          if (dData.markdown?.trim()) {
+            diarizationMd = normalizeDiarizationMarkdown(
+              dData.markdown,
+              entryTitle,
+              now.toISOString(),
+            );
+          }
+        }
+      } catch {
+        diarizationMd = plainTranscriptToMarkdown({
+          title: entryTitle,
+          createdAt: now.toISOString(),
+          transcript: opts.fullText,
+        });
+      }
+    }
+
     const entry: DiaryEntry = {
       id: newId(),
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
-      title: titleFromFile || defaultTitle(now),
+      title: entryTitle,
       transcript: opts.fullText,
       summary,
+      diarizationMd,
       durationMs: opts.durationMs,
       source: "upload",
       demoMode: Boolean(opts.demoMode),
@@ -663,7 +718,7 @@ export function AppShell() {
   }, []);
 
   async function patchActive(
-    patch: Pick<DiaryEntry, "title" | "transcript" | "summary">,
+    patch: Pick<DiaryEntry, "title" | "transcript" | "summary" | "diarizationMd">,
   ) {
     if (!active) return;
     const next: DiaryEntry = {

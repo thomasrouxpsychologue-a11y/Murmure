@@ -5,11 +5,20 @@ export type DiaryEntry = {
   title: string;
   transcript: string;
   summary?: string;
+  /** Speaker-diarized Markdown ready for .md export. */
+  diarizationMd?: string;
   durationMs?: number;
   /** Historical "mega" kept for existing IndexedDB rows. */
   source: "upload" | "mega";
   demoMode: boolean;
   audioMimeType?: string;
+};
+
+export type DiarizeResponse = {
+  markdown: string;
+  demoMode: boolean;
+  fallback?: boolean;
+  message?: string;
 };
 
 export type TranscribeResponse = {
