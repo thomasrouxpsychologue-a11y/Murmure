@@ -26,7 +26,7 @@ const sans = localFont({
 export const metadata: Metadata = {
   title: "Murmure — Journal vocal",
   description:
-    "Enregistrez vos pensées à voix haute et retrouvez-les en texte, jour après jour.",
+    "Importez un audio (Plaud, téléphone, MEGA…) et retrouvez-le en texte dans votre journal.",
   applicationName: "Murmure",
   icons: {
     icon: [

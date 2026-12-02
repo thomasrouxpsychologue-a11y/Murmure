@@ -44,19 +44,19 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Liste d’entrées manquante." }, { status: 400 });
   }
 
-  const backup = buildBackup(body.entries);
+  const backup = buildBackup(body.entries, identity.sub);
   let storage;
   try {
     storage = await openMegaStorage();
-    const result = await uploadBackup(storage, backup);
+    const result = await uploadBackup(storage, backup, identity.sub);
     return NextResponse.json(
       {
         ok: true,
-        folder: "Murmure",
+        folder: result.folder,
         name: result.name,
         bytes: result.bytes,
         count: backup.entries.length,
-        message: `Sauvegarde envoyée sur MEGA (dossier Murmure / ${result.name}).`,
+        message: `Sauvegarde envoyée sur MEGA (${result.folder} / ${result.name}).`,
       },
       { headers: { "cache-control": "private, no-store" } },
     );

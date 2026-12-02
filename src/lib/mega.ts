@@ -43,6 +43,8 @@ export type MegaAudioItem = {
 export type MurmureBackup = {
   format: "murmure-backup-v1";
   exportedAt: string;
+  /** Cursor identity.sub of the backup owner — restore only for this viewer. */
+  ownerSub: string;
   entries: DiaryEntry[];
 };
 
@@ -65,6 +67,12 @@ export async function openMegaStorage(): Promise<Storage> {
   return storage;
 }
 
+/** Sanitize viewer id for a MEGA folder name (per-user isolation). */
+export function megaViewerFolderName(viewerSub: string): string {
+  const safe = viewerSub.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 120);
+  return safe || "anonymous";
+}
+
 async function ensureMurmureFolder(storage: Storage): Promise<MutableFile> {
   const existing = storage.root.children?.find(
     (c) => c.directory && c.name === MEGA_FOLDER,
@@ -73,15 +81,29 @@ async function ensureMurmureFolder(storage: Storage): Promise<MutableFile> {
   return storage.mkdir(MEGA_FOLDER);
 }
 
+async function ensureViewerBackupFolder(
+  storage: Storage,
+  viewerSub: string,
+): Promise<MutableFile> {
+  const murmure = await ensureMurmureFolder(storage);
+  const folderName = megaViewerFolderName(viewerSub);
+  const existing = murmure.children?.find(
+    (c) => c.directory && c.name === folderName,
+  );
+  if (existing) return existing;
+  return murmure.mkdir(folderName);
+}
+
 function backupFileName(date = new Date()): string {
   const stamp = date.toISOString().replace(/[:.]/g, "-");
   return `${BACKUP_PREFIX}${stamp}.json`;
 }
 
-export function buildBackup(entries: DiaryEntry[]): MurmureBackup {
+export function buildBackup(entries: DiaryEntry[], ownerSub: string): MurmureBackup {
   return {
     format: "murmure-backup-v1",
     exportedAt: new Date().toISOString(),
+    ownerSub,
     entries,
   };
 }
@@ -94,9 +116,13 @@ export function parseBackup(raw: unknown): MurmureBackup {
   if (data.format !== "murmure-backup-v1" || !Array.isArray(data.entries)) {
     throw new Error("Format de sauvegarde Murmure non reconnu.");
   }
+  if (typeof data.ownerSub !== "string" || !data.ownerSub.trim()) {
+    throw new Error("Sauvegarde sans propriétaire — ignorez les anciens fichiers partagés.");
+  }
   return {
     format: "murmure-backup-v1",
     exportedAt: typeof data.exportedAt === "string" ? data.exportedAt : new Date().toISOString(),
+    ownerSub: data.ownerSub.trim(),
     entries: data.entries as DiaryEntry[],
   };
 }
@@ -104,8 +130,12 @@ export function parseBackup(raw: unknown): MurmureBackup {
 export async function uploadBackup(
   storage: Storage,
   backup: MurmureBackup,
-): Promise<{ name: string; bytes: number }> {
-  const folder = await ensureMurmureFolder(storage);
+  viewerSub: string,
+): Promise<{ name: string; bytes: number; folder: string }> {
+  if (backup.ownerSub !== viewerSub) {
+    throw new Error("Propriétaire de sauvegarde incohérent.");
+  }
+  const folder = await ensureViewerBackupFolder(storage, viewerSub);
   const name = backupFileName();
   const buffer = Buffer.from(JSON.stringify(backup, null, 2), "utf8");
   await new Promise<void>((resolve, reject) => {
@@ -113,28 +143,40 @@ export async function uploadBackup(
     stream.on("complete", () => resolve());
     stream.on("error", (err: Error) => reject(err));
   });
-  return { name, bytes: buffer.length };
+  return {
+    name,
+    bytes: buffer.length,
+    folder: `${MEGA_FOLDER}/${megaViewerFolderName(viewerSub)}`,
+  };
 }
 
 export async function downloadLatestBackup(
   storage: Storage,
+  viewerSub: string,
 ): Promise<{ name: string; backup: MurmureBackup }> {
-  const folder = storage.root.children?.find(
+  const murmure = storage.root.children?.find(
     (c) => c.directory && c.name === MEGA_FOLDER,
   );
+  const folderName = megaViewerFolderName(viewerSub);
+  const folder = murmure?.children?.find(
+    (c) => c.directory && c.name === folderName,
+  );
   if (!folder?.children?.length) {
-    throw new Error("Aucun dossier Murmure / aucune sauvegarde sur MEGA.");
+    throw new Error("Aucune sauvegarde Murmure pour votre compte sur MEGA.");
   }
   const files = folder.children
     .filter((c) => !c.directory && c.name?.startsWith(BACKUP_PREFIX) && c.name.endsWith(".json"))
     .sort((a, b) => (b.name ?? "").localeCompare(a.name ?? ""));
   const latest = files[0];
   if (!latest) {
-    throw new Error("Aucune sauvegarde Murmure trouvée sur MEGA.");
+    throw new Error("Aucune sauvegarde Murmure trouvée pour votre compte.");
   }
   const buf = await latest.downloadBuffer({});
   const text = buf.toString("utf8");
   const backup = parseBackup(JSON.parse(text));
+  if (backup.ownerSub !== viewerSub) {
+    throw new Error("Cette sauvegarde appartient à un autre compte.");
+  }
   return { name: latest.name ?? "backup.json", backup };
 }
 

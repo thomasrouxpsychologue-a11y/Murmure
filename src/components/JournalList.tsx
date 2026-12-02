@@ -31,7 +31,7 @@ export function JournalList({ entries, query, onQuery, onOpen }: Props) {
         <p className="empty">
           {query
             ? "Aucune note ne correspond à cette recherche."
-            : "Votre journal est vide. Enregistrez une première note."}
+            : "Votre journal est vide. Importez un premier audio."}
         </p>
       ) : (
         groups.map((g) => (
