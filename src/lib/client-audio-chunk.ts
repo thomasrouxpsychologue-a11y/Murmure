@@ -142,35 +142,36 @@ async function splitViaWebAudio(
 }
 
 /**
- * Découpe pour que Whisper reçoive toujours des parts gérables.
- * WAV → split RIFF ; autres → Web Audio → WAV.
- * `partBytes` permet un retry plus fin (ex. 4 Mo).
+ * Découpe uniquement les fichiers > 25 Mo (parts ~8 Mo).
+ * Ne jamais éclater un petit fichier (ex. 1,5 Mo) en dizaines de parts WAV.
+ * `force` n’autorise le découpage que si la taille dépasse encore le seuil.
  */
 export async function prepareClientWhisperParts(
   blob: Blob,
   fileName?: string,
   opts?: { force?: boolean; partBytes?: number },
 ): Promise<ClientChunkResult> {
-  const force = Boolean(opts?.force);
   const partBytes = Math.max(
     1024 * 1024,
     Math.min(opts?.partBytes ?? CHUNK_PART_BYTES, WHISPER_MAX_BYTES),
   );
   const name = fileName || (blob instanceof File ? blob.name : "audio");
+  const asFile = (): File =>
+    blob instanceof File
+      ? blob
+      : new File([blob], name || "audio.wav", {
+          type: blob.type || "application/octet-stream",
+        });
+
+  // Small files: always one shot — even on "force" retry (évite 1,5 Mo → 15 parts).
+  if (blob.size <= SPLIT_THRESHOLD_BYTES) {
+    return { parts: [asFile()], chunked: false, method: "none" };
+  }
+
   const looksWav =
     /\.wa(?:v|ve)$/i.test(name) ||
     /wav|wave/i.test(blob.type || "") ||
     (await blobLooksLikeWav(blob));
-
-  if (!force && blob.size <= SPLIT_THRESHOLD_BYTES) {
-    const file =
-      blob instanceof File
-        ? blob
-        : new File([blob], name || "audio.wav", {
-            type: blob.type || "application/octet-stream",
-          });
-    return { parts: [file], chunked: false, method: "none" };
-  }
 
   if (looksWav) {
     const parts = await splitWavBlobToFiles(blob, partBytes);

@@ -125,14 +125,14 @@ export function AppShell() {
           );
         }
 
-        // Split above ~8 Mo so any file size can be transcribed.
+        // Split only when the original file itself is > 25 Mo (parts ~8 Mo).
         const split = await shouldClientSplit(blob);
         setImportPhase({
           kind: "verify",
           fileName: label,
           note: split
-            ? "Découpage automatique en morceaux (~8 Mo) pour transcription…"
-            : "Préparation du fichier…",
+            ? "Fichier > 25 Mo : découpage en morceaux d’environ 8 Mo…"
+            : "Préparation (fichier entier, pas de découpage)…",
         });
 
         let parts: File[] = [];
@@ -239,29 +239,42 @@ export function AppShell() {
               msg,
             );
           if (!retriable) throw err;
-          try {
-            result = await forceSplitAndTranscribe(
-              CHUNK_PART_BYTES,
-              "Nouvel essai : découpage ~8 Mo…",
-            );
-          } catch (err2) {
-            const msg2 = err2 instanceof Error ? err2.message : "";
-            if (
-              !/Serveur indisponible \(50[24]\)|413|timeout|trop longue|trop lourd/i.test(
-                msg2,
-              )
-            ) {
-              throw err2;
-            }
+
+          // Small files: one simple retry — never explode into many Web Audio parts.
+          if (blob.size <= WHISPER_MAX_BYTES) {
+            setImportPhase({
+              kind: "verify",
+              fileName: label,
+              note: "Nouvel essai sans découpage…",
+            });
+            parts = [await materializeAudioFile(blob, meta.fileName)];
+            clientChunked = false;
+            result = await transcribeParts(parts, false);
+          } else {
             try {
               result = await forceSplitAndTranscribe(
-                CHUNK_RETRY_BYTES,
-                "Dernier essai : découpage plus fin (~4 Mo)…",
+                CHUNK_PART_BYTES,
+                "Nouvel essai : découpage ~8 Mo…",
               );
-            } catch {
-              throw new Error(
-                "Impossible de transcrire ce fichier malgré le découpage. Réessayez en wav / mp3, ou un export plus court.",
-              );
+            } catch (err2) {
+              const msg2 = err2 instanceof Error ? err2.message : "";
+              if (
+                !/Serveur indisponible \(50[24]\)|413|timeout|trop longue|trop lourd/i.test(
+                  msg2,
+                )
+              ) {
+                throw err2;
+              }
+              try {
+                result = await forceSplitAndTranscribe(
+                  CHUNK_RETRY_BYTES,
+                  "Dernier essai : découpage plus fin (~4 Mo)…",
+                );
+              } catch {
+                throw new Error(
+                  "Impossible de transcrire ce fichier malgré le découpage. Réessayez en wav / mp3.",
+                );
+              }
             }
           }
         }
