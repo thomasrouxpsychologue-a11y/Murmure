@@ -1,10 +1,17 @@
 import {
+  CLIENT_CHUNK_BYTES,
+  LONG_AUDIO_SECONDS,
   SEGMENT_SECONDS,
   UPLOAD_MAX_BYTES,
   WHISPER_CHUNK_BYTES,
 } from "./audio-limits";
 
-export { UPLOAD_MAX_BYTES, WHISPER_CHUNK_BYTES };
+export {
+  CLIENT_CHUNK_BYTES,
+  LONG_AUDIO_SECONDS,
+  UPLOAD_MAX_BYTES,
+  WHISPER_CHUNK_BYTES,
+};
 
 function writeString(view: DataView, offset: number, str: string) {
   for (let i = 0; i < str.length; i++) {
@@ -61,6 +68,42 @@ export function encodeWavSlice(
   return new Blob([ab], { type: "audio/wav" });
 }
 
+/** Best-effort duration via HTMLAudioElement (Safari-friendly). */
+export async function probeClientDurationSeconds(
+  blob: Blob,
+): Promise<number | null> {
+  if (typeof window === "undefined" || typeof Audio === "undefined") return null;
+  const url = URL.createObjectURL(blob);
+  try {
+    const audio = new Audio();
+    audio.preload = "metadata";
+    const duration = await new Promise<number | null>((resolve) => {
+      const done = (v: number | null) => {
+        audio.removeAttribute("src");
+        audio.load();
+        resolve(v);
+      };
+      audio.onloadedmetadata = () => {
+        const d = audio.duration;
+        done(Number.isFinite(d) && d > 0 ? d : null);
+      };
+      audio.onerror = () => done(null);
+      setTimeout(() => done(null), 8000);
+      audio.src = url;
+    });
+    return duration;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+export async function shouldClientSplit(blob: Blob): Promise<boolean> {
+  if (blob.size > CLIENT_CHUNK_BYTES) return true;
+  const duration = await probeClientDurationSeconds(blob);
+  if (duration != null && duration > LONG_AUDIO_SECONDS) return true;
+  return false;
+}
+
 export type ClientChunkResult = {
   parts: File[];
   chunked: boolean;
@@ -68,22 +111,27 @@ export type ClientChunkResult = {
 };
 
 /**
- * Découpe côté navigateur via Web Audio → WAV.
- * Utile quand le fichier dépasse la limite Whisper et que le serveur n’a pas ffmpeg.
+ * Découpe côté navigateur via Web Audio → WAV courts.
+ * Force le split pour les longs enregistrements même si le mp3 est « petit ».
  */
 export async function prepareClientWhisperParts(
   blob: Blob,
   fileName?: string,
+  opts?: { force?: boolean },
 ): Promise<ClientChunkResult> {
-  if (blob.size <= WHISPER_CHUNK_BYTES) {
-    const name = fileName || (blob instanceof File ? blob.name : "audio");
-    const file =
-      blob instanceof File
-        ? blob
-        : new File([blob], name || "audio.wav", {
-            type: blob.type || "application/octet-stream",
-          });
-    return { parts: [file], chunked: false, method: "none" };
+  const force = Boolean(opts?.force);
+  if (!force && blob.size <= CLIENT_CHUNK_BYTES) {
+    const duration = await probeClientDurationSeconds(blob);
+    if (duration == null || duration <= LONG_AUDIO_SECONDS) {
+      const name = fileName || (blob instanceof File ? blob.name : "audio");
+      const file =
+        blob instanceof File
+          ? blob
+          : new File([blob], name || "audio.wav", {
+              type: blob.type || "application/octet-stream",
+            });
+      return { parts: [file], chunked: false, method: "none" };
+    }
   }
 
   const AudioCtx =
@@ -102,11 +150,11 @@ export async function prepareClientWhisperParts(
     const audio = await ctx.decodeAudioData(raw.slice(0));
     const total = audio.length;
     const rate = audio.sampleRate;
-    // ~16-bit mono ≈ 2 bytes/sample — keep under WHISPER_CHUNK_BYTES
-    const maxSamplesByBytes = Math.floor((WHISPER_CHUNK_BYTES - 44) / 2);
+    // Keep each WAV under ~CLIENT_CHUNK_BYTES and ~SEGMENT_SECONDS.
+    const maxSamplesByBytes = Math.floor((CLIENT_CHUNK_BYTES - 44) / 2);
     const maxSamplesByTime = Math.floor(SEGMENT_SECONDS * rate);
     const windowSamples = Math.max(
-      rate, // at least 1s
+      rate,
       Math.min(maxSamplesByBytes, maxSamplesByTime),
     );
 

@@ -140,6 +140,11 @@ export async function POST(request: Request) {
         detail,
       );
     }
-    return jsonError("Échec de la transcription. Réessayez plus tard.", 502, detail);
+    // Always JSON — never let an unexpected throw become an opaque HTML 502.
+    return jsonError(
+      "Échec de la transcription. Réessayez ; un découpage plus court sera tenté automatiquement.",
+      502,
+      detail,
+    );
   }
 }

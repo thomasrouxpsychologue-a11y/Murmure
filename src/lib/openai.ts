@@ -2,7 +2,7 @@ import { materializeAudioFile, safeAudioFileName, mimeForAudio } from "./audio-f
 import { prepareWhisperParts } from "./audio-chunk";
 import { UPLOAD_MAX_BYTES } from "./audio-limits";
 
-const WHISPER_TIMEOUT_MS = 90_000;
+const WHISPER_TIMEOUT_MS = 75_000;
 
 /** Strip quotes/whitespace that break Authorization headers. */
 export function sanitizeApiKey(value: string | undefined | null): string {
@@ -16,6 +16,46 @@ export function hasOpenAiKey(): boolean {
 
 export function maxAudioBytes(): number {
   return UPLOAD_MAX_BYTES;
+}
+
+/**
+ * Build a raw multipart body. Avoids undici/File FormData streaming crashes
+ * that surface as opaque host 502s with an HTML (non-JSON) body.
+ */
+function buildWhisperMultipart(
+  bytes: Uint8Array,
+  filename: string,
+  mime: string,
+): { body: Buffer; contentType: string } {
+  const boundary = `----MurmureForm${Date.now().toString(16)}${Math.random().toString(16).slice(2, 8)}`;
+  const enc = new TextEncoder();
+  const parts: Uint8Array[] = [];
+
+  const field = (name: string, value: string) => {
+    parts.push(
+      enc.encode(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`,
+      ),
+    );
+  };
+
+  const safeName = filename.replace(/[^\w.\-]+/g, "_") || "audio.mp3";
+  parts.push(
+    enc.encode(
+      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${safeName}"\r\nContent-Type: ${mime}\r\n\r\n`,
+    ),
+  );
+  parts.push(bytes);
+  parts.push(enc.encode("\r\n"));
+  field("model", "whisper-1");
+  field("language", "fr");
+  field("response_format", "json");
+  parts.push(enc.encode(`--${boundary}--\r\n`));
+
+  return {
+    body: Buffer.concat(parts),
+    contentType: `multipart/form-data; boundary=${boundary}`,
+  };
 }
 
 export async function whisperTranscribe(file: File): Promise<string> {
@@ -33,13 +73,7 @@ export async function whisperTranscribe(file: File): Promise<string> {
   const name = safeAudioFileName(safe.name, safe.type) || "audio.wav";
   const type = mimeForAudio(name, safe.type);
   const bytes = new Uint8Array(await safe.arrayBuffer());
-  const outbound = new File([bytes], name, { type });
-
-  const form = new FormData();
-  form.append("file", outbound);
-  form.append("model", "whisper-1");
-  form.append("language", "fr");
-  form.append("response_format", "json");
+  const { body, contentType } = buildWhisperMultipart(bytes, name, type);
 
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), WHISPER_TIMEOUT_MS);
@@ -47,8 +81,11 @@ export async function whisperTranscribe(file: File): Promise<string> {
   try {
     res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
       method: "POST",
-      headers: { Authorization: `Bearer ${key}` },
-      body: form,
+      headers: {
+        Authorization: `Bearer ${key}`,
+        "Content-Type": contentType,
+      },
+      body,
       signal: ac.signal,
     });
   } catch (err) {
