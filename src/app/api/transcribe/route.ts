@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
+import { toWhisperFile } from "../../../lib/audio-file";
 import {
   hasOpenAiKey,
   maxAudioBytes,
@@ -30,16 +31,32 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Formulaire audio invalide." }, { status: 400 });
   }
 
-  const file = form.get("audio");
-  if (!(file instanceof File) || file.size === 0) {
+  const raw = form.get("audio");
+  if (!(raw instanceof Blob) || raw.size === 0) {
     return NextResponse.json({ error: "Fichier audio manquant." }, { status: 400 });
   }
-  if (file.size > maxAudioBytes()) {
+  if (raw.size > maxAudioBytes()) {
     return NextResponse.json(
       { error: "Fichier trop volumineux (max ~24 Mo)." },
       { status: 413 },
     );
   }
+
+  // Never validate / reject on original filename — normalize for Whisper.
+  let headerName: string | null = null;
+  const encoded = request.headers.get("x-murmure-filename");
+  if (encoded) {
+    try {
+      headerName = decodeURIComponent(encoded);
+    } catch {
+      headerName = encoded;
+    }
+  }
+  const originalName =
+    headerName ||
+    (raw instanceof File && raw.name ? raw.name : null) ||
+    "audio";
+  const file = toWhisperFile(raw, originalName);
 
   if (!hasOpenAiKey()) {
     return NextResponse.json(

@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
+import { isAcceptableAudioPick } from "../lib/audio-file";
 
 type Props = {
   busy: boolean;
@@ -16,16 +17,15 @@ export function ImportPanel({ busy, onAudio }: Props) {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
-    if (
-      !file.type.startsWith("audio/") &&
-      !/\.(webm|mp3|m4a|wav|ogg|opus|flac|aac)$/i.test(file.name)
-    ) {
+    // Accept any filename (spaces, accents, apostrophes, no extension…).
+    // Only refuse clearly non-audio MIME types from the browser.
+    if (!isAcceptableAudioPick(file)) {
       setError("Choisissez un fichier audio (mp3, m4a, wav, ogg, webm…).");
       return;
     }
     setError(null);
-    setFileName(file.name);
-    onAudio(file, { source: "upload", fileName: file.name });
+    setFileName(file.name || "audio");
+    onAudio(file, { source: "upload", fileName: file.name || undefined });
   }
 
   return (
@@ -70,7 +70,7 @@ export function ImportPanel({ busy, onAudio }: Props) {
       <input
         ref={fileRef}
         type="file"
-        accept="audio/*,.webm,.mp3,.m4a,.wav,.ogg,.opus,.flac,.aac"
+        accept="audio/*,.webm,.mp3,.m4a,.wav,.ogg,.opus,.flac,.aac,.caf,.aiff,.aif,.amr"
         hidden
         onChange={onFileChange}
       />
