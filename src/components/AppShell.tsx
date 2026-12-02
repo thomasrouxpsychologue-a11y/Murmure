@@ -32,11 +32,16 @@ export function AppShell() {
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [apiStatus, setApiStatus] = useState<StatusResponse | null>(null);
+  const [megaSessionReady, setMegaSessionReady] = useState(false);
   const [, startTransition] = useTransition();
 
   const refresh = useCallback(async () => {
     const rows = await listEntries();
     startTransition(() => setEntries(rows));
+  }, []);
+
+  const onMegaSession = useCallback((ready: boolean) => {
+    setMegaSessionReady(ready);
   }, []);
 
   useEffect(() => {
@@ -45,7 +50,12 @@ export function AppShell() {
       .then((r) => r.json())
       .then((d: StatusResponse) => setApiStatus(d))
       .catch(() =>
-        setApiStatus({ whisperReady: false, llmReady: false, megaReady: false }),
+        setApiStatus({
+          whisperReady: false,
+          llmReady: false,
+          megaConfigured: false,
+          megaReady: false,
+        }),
       );
   }, [refresh]);
 
@@ -221,7 +231,10 @@ export function AppShell() {
               <MegaPanel
                 mode="audio"
                 entries={entries}
-                megaReady={Boolean(apiStatus?.megaReady)}
+                megaConfigured={Boolean(
+                  apiStatus?.megaConfigured ?? apiStatus?.megaReady,
+                )}
+                onMegaSession={onMegaSession}
                 {...megaHandlers}
               />
             </div>
@@ -233,7 +246,11 @@ export function AppShell() {
                   ? "Whisper prêt — transcription réelle activée."
                   : "Mode démo — OPENAI_API_KEY manquante côté app."}
               {" · "}
-              {apiStatus?.megaReady ? "MEGA prêt." : "MEGA non connecté."}
+              {megaSessionReady
+                ? "MEGA connecté."
+                : apiStatus?.megaConfigured
+                  ? "MEGA : secrets présents, login à vérifier."
+                  : "MEGA non configuré."}
             </p>
             {statusMsg ? <p className="status-line">{statusMsg}</p> : null}
             {busy ? <div className="busy-bar" aria-hidden /> : null}
@@ -278,7 +295,10 @@ export function AppShell() {
             <MegaPanel
               mode="full"
               entries={entries}
-              megaReady={Boolean(apiStatus?.megaReady)}
+              megaConfigured={Boolean(
+                apiStatus?.megaConfigured ?? apiStatus?.megaReady,
+              )}
+              onMegaSession={onMegaSession}
               {...megaHandlers}
             />
           </div>

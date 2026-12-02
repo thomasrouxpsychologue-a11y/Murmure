@@ -48,15 +48,102 @@ export type MurmureBackup = {
   entries: DiaryEntry[];
 };
 
+/** Cursor dashboard — update MEGA_EMAIL / MEGA_PASSWORD there (never paste in chat). */
+export const CURSOR_SECRETS_URL = "https://cursor.com/dashboard";
+
+export type MegaLoginCode =
+  | "ok"
+  | "missing"
+  | "auth"
+  | "mfa"
+  | "network"
+  | "blocked"
+  | "unknown";
+
+export type MegaLoginProbe = {
+  configured: boolean;
+  ready: boolean;
+  code: MegaLoginCode;
+  message: string;
+  /** Masked email so Thomas can verify the secret without exposing it fully. */
+  emailHint?: string;
+};
+
 export function hasMegaCredentials(): boolean {
   return Boolean(process.env.MEGA_EMAIL?.trim() && process.env.MEGA_PASSWORD?.trim());
+}
+
+export function maskMegaEmail(email: string): string {
+  const trimmed = email.trim();
+  const at = trimmed.indexOf("@");
+  if (at <= 0) return "(e-mail invalide)";
+  const user = trimmed.slice(0, at);
+  const domain = trimmed.slice(at + 1);
+  const visible = user.slice(0, Math.min(2, user.length));
+  return `${visible}***@${domain}`;
+}
+
+export function classifyMegaLoginError(err: unknown): {
+  code: Exclude<MegaLoginCode, "ok" | "missing">;
+  message: string;
+} {
+  const detail = err instanceof Error ? err.message : String(err ?? "");
+  if (/EMFAREQUIRED|-26/i.test(detail)) {
+    return {
+      code: "mfa",
+      message:
+        "MEGA demande une double authentification (2FA). Murmure ne peut pas saisir le code 2FA. Désactivez temporairement la 2FA sur le compte MEGA utilisé dans Secrets, ou créez un compte MEGA sans 2FA dédié à Murmure.",
+    };
+  }
+  if (/EBLOCKED|-16/i.test(detail)) {
+    return {
+      code: "blocked",
+      message: "Compte MEGA bloqué côté MEGA. Vérifiez le compte dans l’app MEGA.",
+    };
+  }
+  if (/ENOENT|-9|Wrong password|invalid credentials/i.test(detail)) {
+    return {
+      code: "auth",
+      message:
+        "Login MEGA refusé (e-mail ou mot de passe incorrect). Mettez à jour MEGA_EMAIL et MEGA_PASSWORD dans Secrets Cursor — ne les collez pas dans le chat.",
+    };
+  }
+  if (/ECONN|ENOTFOUND|ETIMEDOUT|network|fetch|EAGAIN|-3|ETEMPUNAVAIL|-18/i.test(detail)) {
+    return {
+      code: "network",
+      message: "Réseau MEGA inaccessible ou saturé. Réessayez dans un moment.",
+    };
+  }
+  if (/ERATELIMIT|-4/i.test(detail)) {
+    return {
+      code: "network",
+      message: "MEGA limite temporairement les connexions. Réessayez dans quelques secondes.",
+    };
+  }
+  return {
+    code: "unknown",
+    message:
+      "Connexion MEGA impossible. Vérifiez MEGA_EMAIL / MEGA_PASSWORD dans Secrets Cursor (sans les coller ici).",
+  };
+}
+
+export class MegaAuthError extends Error {
+  code: Exclude<MegaLoginCode, "ok">;
+  constructor(code: Exclude<MegaLoginCode, "ok">, message: string) {
+    super(message);
+    this.name = "MegaAuthError";
+    this.code = code;
+  }
 }
 
 export async function openMegaStorage(): Promise<Storage> {
   const email = process.env.MEGA_EMAIL?.trim();
   const password = process.env.MEGA_PASSWORD?.trim();
   if (!email || !password) {
-    throw new Error("MEGA credentials missing");
+    throw new MegaAuthError(
+      "missing",
+      "Secrets MEGA manquants. Ajoutez MEGA_EMAIL et MEGA_PASSWORD dans Secrets Cursor (pas dans le chat).",
+    );
   }
   const storage = new Storage({
     email,
@@ -66,14 +153,8 @@ export async function openMegaStorage(): Promise<Storage> {
   try {
     await storage.ready;
   } catch (err) {
-    const detail = err instanceof Error ? err.message : "";
-    // Never echo password; keep login vs network distinguishable.
-    if (/ECONN|ENOTFOUND|ETIMEDOUT|network|fetch/i.test(detail)) {
-      throw new Error("Réseau MEGA inaccessible. Réessayez dans un moment.");
-    }
-    throw new Error(
-      "Connexion MEGA refusée (login). Vérifiez MEGA_EMAIL et MEGA_PASSWORD dans Secrets Cursor — ne les collez pas dans le chat.",
-    );
+    const { code, message } = classifyMegaLoginError(err);
+    throw new MegaAuthError(code, message);
   }
   try {
     await storage.reload(true);
@@ -81,6 +162,53 @@ export async function openMegaStorage(): Promise<Storage> {
     // tree from ready is still usable
   }
   return storage;
+}
+
+/** Real login probe — used for honest UI status (secrets ≠ session). */
+export async function probeMegaLogin(): Promise<MegaLoginProbe> {
+  const email = process.env.MEGA_EMAIL?.trim();
+  const password = process.env.MEGA_PASSWORD?.trim();
+  if (!email || !password) {
+    return {
+      configured: false,
+      ready: false,
+      code: "missing",
+      message:
+        "Secrets MEGA manquants. Ajoutez MEGA_EMAIL et MEGA_PASSWORD dans Secrets Cursor (pas dans le chat).",
+    };
+  }
+  const emailHint = maskMegaEmail(email);
+  let storage: Storage | undefined;
+  try {
+    storage = await openMegaStorage();
+    return {
+      configured: true,
+      ready: true,
+      code: "ok",
+      message: "Session MEGA ouverte.",
+      emailHint,
+    };
+  } catch (err) {
+    if (err instanceof MegaAuthError) {
+      return {
+        configured: err.code !== "missing",
+        ready: false,
+        code: err.code,
+        message: err.message,
+        emailHint,
+      };
+    }
+    const classified = classifyMegaLoginError(err);
+    return {
+      configured: true,
+      ready: false,
+      code: classified.code,
+      message: classified.message,
+      emailHint,
+    };
+  } finally {
+    if (storage) await closeMega(storage);
+  }
 }
 
 /** Sanitize viewer id for a MEGA folder name (per-user isolation). */
