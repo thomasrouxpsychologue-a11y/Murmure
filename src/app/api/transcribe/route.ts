@@ -1,0 +1,72 @@
+import { NextResponse } from "next/server";
+import { requireIdentity } from "../../../../cursor/identity";
+import {
+  hasOpenAiKey,
+  maxAudioBytes,
+  rateLimit,
+  whisperTranscribe,
+} from "../../../lib/openai";
+
+export const runtime = "nodejs";
+
+const DEMO_TEXT =
+  "[Mode démo] Ajoutez la clé secrète OPENAI_API_KEY dans les Secrets Cursor de l’application pour activer la vraie transcription Whisper. Cette entrée de journal a été enregistrée comme placeholder.";
+
+export async function POST(request: Request) {
+  const identity = await requireIdentity(request);
+  if (identity instanceof Response) return identity;
+
+  if (!rateLimit(`transcribe:${identity.sub}`)) {
+    return NextResponse.json(
+      { error: "Trop de requêtes. Réessayez dans une minute." },
+      { status: 429 },
+    );
+  }
+
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    return NextResponse.json({ error: "Formulaire audio invalide." }, { status: 400 });
+  }
+
+  const file = form.get("audio");
+  if (!(file instanceof File) || file.size === 0) {
+    return NextResponse.json({ error: "Fichier audio manquant." }, { status: 400 });
+  }
+  if (file.size > maxAudioBytes()) {
+    return NextResponse.json(
+      { error: "Fichier trop volumineux (max ~24 Mo)." },
+      { status: 413 },
+    );
+  }
+
+  if (!hasOpenAiKey()) {
+    return NextResponse.json(
+      {
+        text: DEMO_TEXT,
+        demoMode: true,
+        message:
+          "Transcription en mode démo : OPENAI_API_KEY n’est pas configurée. L’entrée est tout de même sauvegardée.",
+      },
+      { headers: { "cache-control": "private, no-store" } },
+    );
+  }
+
+  try {
+    const text = await whisperTranscribe(file);
+    return NextResponse.json(
+      {
+        text: text || "(aucun texte détecté)",
+        demoMode: false,
+      },
+      { headers: { "cache-control": "private, no-store" } },
+    );
+  } catch (err) {
+    console.error("transcribe failed", err instanceof Error ? err.message : "unknown");
+    return NextResponse.json(
+      { error: "Échec de la transcription. Réessayez plus tard." },
+      { status: 502 },
+    );
+  }
+}
