@@ -209,46 +209,67 @@ button {
 }
 
 .importer {
-  margin-top: 1.5rem;
+  margin-top: 1.35rem;
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 0.85rem;
+  gap: 0.75rem;
 }
 
-.import-hero-btn {
+.import-file-btn {
   width: 100%;
-  border-radius: 22px;
-  border: 1px solid rgba(216, 195, 165, 0.35);
-  padding: 1.35rem 1.2rem;
+  border-radius: 16px;
+  border: 1px dashed rgba(216, 195, 165, 0.45);
+  padding: 1.1rem 1rem;
   text-align: left;
-  background:
-    radial-gradient(120% 90% at 10% 0%, rgba(143, 191, 154, 0.22), transparent 55%),
-    linear-gradient(160deg, #2a4a38, #163024 75%);
-  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.28);
+  background: rgba(16, 32, 24, 0.55);
   display: flex;
-  flex-direction: column;
-  gap: 0.35rem;
-  transition: transform 180ms ease, border-color 180ms ease;
+  align-items: flex-start;
+  gap: 0.85rem;
+  transition: transform 160ms ease, border-color 160ms ease, background 160ms ease;
 }
 
-.import-hero-btn:not(:disabled):active {
-  transform: scale(0.985);
+.import-file-btn:not(:disabled):hover {
+  border-color: rgba(143, 191, 154, 0.55);
+  background: rgba(22, 48, 36, 0.7);
 }
 
-.import-hero-btn:disabled {
+.import-file-btn:not(:disabled):active {
+  transform: scale(0.99);
+}
+
+.import-file-btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
 
+.import-file-icon {
+  flex-shrink: 0;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  color: var(--sand-bright);
+  background: rgba(63, 107, 82, 0.45);
+  border: 1px solid rgba(143, 191, 154, 0.35);
+}
+
+.import-file-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
 .import-hero-label {
   font-family: var(--font-display);
-  font-size: 1.35rem;
+  font-size: 1.2rem;
   color: var(--sand-bright);
 }
 
 .import-hero-hint {
-  font-size: 0.92rem;
+  font-size: 0.9rem;
   color: var(--muted);
   line-height: 1.4;
 }
@@ -257,6 +278,17 @@ button {
   margin: 0;
   font-size: 0.88rem;
   color: var(--lichen);
+}
+
+.home-mega {
+  margin-top: 0.35rem;
+}
+
+.build-chip {
+  margin: 0.35rem 0 0;
+  font-size: 0.72rem;
+  letter-spacing: 0.04em;
+  color: rgba(243, 235, 224, 0.4);
 }
 
 .ghost-btn,
