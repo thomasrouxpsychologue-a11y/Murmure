@@ -1,6 +1,7 @@
 import { toWhisperFile } from "./audio-file";
 
 const MAX_AUDIO_BYTES = 24 * 1024 * 1024; // under Whisper 25 MB limit
+const WHISPER_TIMEOUT_MS = 90_000;
 
 export function hasOpenAiKey(): boolean {
   return Boolean(process.env.OPENAI_API_KEY?.trim());
@@ -16,24 +17,45 @@ export async function whisperTranscribe(file: File): Promise<string> {
     throw new Error("OPENAI_API_KEY missing");
   }
   const safe = toWhisperFile(file, file.name);
-  const bytes = await safe.arrayBuffer();
-  const blob = new Blob([bytes], { type: safe.type || "audio/wav" });
+  if (!safe.size) {
+    throw new Error("Fichier audio vide après normalisation.");
+  }
+
   const form = new FormData();
-  // Node FormData: Blob + explicit ASCII filename (required by Whisper).
-  form.append("file", blob, safe.name || "audio.wav");
+  // Prefer File (filename in multipart). Fallback Blob+name for older runtimes.
+  try {
+    form.append("file", safe);
+  } catch {
+    form.append("file", new Blob([await safe.arrayBuffer()], { type: safe.type || "audio/wav" }), safe.name);
+  }
   form.append("model", "whisper-1");
   form.append("language", "fr");
   form.append("response_format", "json");
 
-  const res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${key}` },
-    body: form,
-  });
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), WHISPER_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key}` },
+      body: form,
+      signal: ac.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new Error("Whisper timeout: fichier trop long ou réseau lent.");
+    }
+    throw new Error(
+      `Whisper réseau: ${err instanceof Error ? err.message : "échec de connexion"}`,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
 
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
-    throw new Error(`Whisper error ${res.status}: ${detail.slice(0, 200)}`);
+    throw new Error(`Whisper error ${res.status}: ${detail.slice(0, 280)}`);
   }
 
   const data = (await res.json()) as { text?: string };
