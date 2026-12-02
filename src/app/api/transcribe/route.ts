@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
 import { materializeAudioFile } from "../../../lib/audio-file";
-import { UPLOAD_MAX_BYTES } from "../../../lib/audio-limits";
+import { REQUEST_MAX_BYTES } from "../../../lib/audio-limits";
 import {
   hasOpenAiKey,
   maxAudioBytes,
@@ -46,7 +46,7 @@ export async function POST(request: Request) {
     }
     if (raw.size > maxAudioBytes()) {
       return jsonError(
-        `Fichier trop volumineux (max ~${Math.round(UPLOAD_MAX_BYTES / (1024 * 1024))} Mo). Découpez-le ou exportez un format plus léger.`,
+        `Partie trop volumineuse (max ~${Math.round(REQUEST_MAX_BYTES / (1024 * 1024))} Mo par envoi). Murmure doit découper le fichier côté appareil.`,
         413,
       );
     }

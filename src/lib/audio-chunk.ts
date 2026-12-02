@@ -7,13 +7,16 @@ import { extensionFromName, mimeForAudio, safeAudioFileName } from "./audio-file
 import {
   CLIENT_CHUNK_BYTES,
   LONG_AUDIO_SECONDS,
+  REQUEST_MAX_BYTES,
   SEGMENT_SECONDS,
   WHISPER_CHUNK_BYTES,
 } from "./audio-limits";
+import { chunkWavBytes } from "./wav-split";
 
 export {
   CLIENT_CHUNK_BYTES,
   LONG_AUDIO_SECONDS,
+  REQUEST_MAX_BYTES,
   SEGMENT_SECONDS,
   UPLOAD_MAX_BYTES,
   WHISPER_CHUNK_BYTES,
@@ -60,35 +63,9 @@ async function probeDurationSeconds(inputPath: string): Promise<number | null> {
   }
 }
 
-/** Split a PCM WAV by byte budget; rewrite headers for each part. */
+/** @deprecated use chunkWavBytes — kept for Node Buffer callers. */
 export function chunkWavBuffer(buf: Buffer, maxBytes: number): Buffer[] {
-  if (buf.length <= maxBytes) return [buf];
-  if (buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF") {
-    throw new Error("WAV invalide : impossible de découper sans en-tête RIFF.");
-  }
-  const dataIdx = buf.indexOf(Buffer.from("data"));
-  if (dataIdx < 0 || dataIdx + 8 > buf.length) {
-    throw new Error("WAV invalide : chunk data introuvable.");
-  }
-  const dataSize = buf.readUInt32LE(dataIdx + 4);
-  const dataStart = dataIdx + 8;
-  const header = Buffer.from(buf.subarray(0, dataStart));
-  const pcm = buf.subarray(dataStart, dataStart + dataSize);
-  const blockAlign = header.length >= 36 ? Math.max(1, header.readUInt16LE(32)) : 2;
-  const payloadBudget = Math.max(blockAlign * 1024, maxBytes - header.length - 8);
-  const alignedBudget = payloadBudget - (payloadBudget % blockAlign);
-
-  const parts: Buffer[] = [];
-  for (let off = 0; off < pcm.length; off += alignedBudget) {
-    const slice = pcm.subarray(off, Math.min(pcm.length, off + alignedBudget));
-    const out = Buffer.alloc(header.length + slice.length);
-    header.copy(out, 0);
-    out.writeUInt32LE(36 + slice.length, 4);
-    out.writeUInt32LE(slice.length, dataIdx + 4);
-    slice.copy(out, header.length);
-    parts.push(out);
-  }
-  return parts.length ? parts : [buf];
+  return chunkWavBytes(new Uint8Array(buf), maxBytes).map((u) => Buffer.from(u));
 }
 
 async function chunkWithFfmpeg(file: File): Promise<File[]> {
@@ -145,8 +122,8 @@ async function chunkWithFfmpeg(file: File): Promise<File[]> {
 }
 
 async function shouldSplit(file: File): Promise<boolean> {
-  if (file.size > CLIENT_CHUNK_BYTES) return true;
-  if (!(await hasFfmpeg())) return file.size > WHISPER_CHUNK_BYTES;
+  if (file.size > REQUEST_MAX_BYTES) return true;
+  if (!(await hasFfmpeg())) return file.size > REQUEST_MAX_BYTES;
 
   const dir = await fs.mkdtemp(join(tmpdir(), "murmure-probe-"));
   const ext = extensionFromName(file.name) || "bin";
@@ -156,7 +133,7 @@ async function shouldSplit(file: File): Promise<boolean> {
     await fs.writeFile(inputPath, bytes);
     const duration = await probeDurationSeconds(inputPath);
     if (duration != null && duration > LONG_AUDIO_SECONDS) return true;
-    return file.size > WHISPER_CHUNK_BYTES;
+    return file.size > REQUEST_MAX_BYTES;
   } finally {
     await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -183,19 +160,19 @@ export async function prepareWhisperParts(file: File): Promise<{
   const name = safeAudioFileName(file.name, file.type);
   const type = mimeForAudio(name, file.type);
   if (isWavLike(name, type)) {
-    const buf = Buffer.from(await file.arrayBuffer());
-    const chunks = chunkWavBuffer(buf, Math.min(WHISPER_CHUNK_BYTES, CLIENT_CHUNK_BYTES));
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const chunks = chunkWavBytes(buf, REQUEST_MAX_BYTES);
     const parts = chunks.map(
       (c, i) =>
-        new File([new Uint8Array(c)], `part-${String(i + 1).padStart(3, "0")}.wav`, {
+        new File([c], `part-${String(i + 1).padStart(3, "0")}.wav`, {
           type: "audio/wav",
         }),
     );
     return { parts, chunked: parts.length > 1, method: "wav" };
   }
 
-  // No ffmpeg + compressed audio: still try single shot if under hard Whisper size.
-  if (file.size <= WHISPER_CHUNK_BYTES) {
+  // No ffmpeg + compressed audio: only if already under per-request max.
+  if (file.size <= REQUEST_MAX_BYTES) {
     return { parts: [file], chunked: false, method: "none" };
   }
 
