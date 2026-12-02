@@ -4,12 +4,10 @@ import { useCallback, useEffect, useMemo, useState, useTransition } from "react"
 import { ImportPanel } from "./ImportPanel";
 import { JournalList } from "./JournalList";
 import { EntryDetail } from "./EntryDetail";
-import { MegaPanel } from "./MegaPanel";
 import {
   defaultTitle,
   deleteEntry,
   listEntries,
-  replaceAllEntries,
   saveEntry,
   searchEntries,
 } from "../lib/storage";
@@ -32,16 +30,11 @@ export function AppShell() {
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [apiStatus, setApiStatus] = useState<StatusResponse | null>(null);
-  const [megaSessionReady, setMegaSessionReady] = useState(false);
   const [, startTransition] = useTransition();
 
   const refresh = useCallback(async () => {
     const rows = await listEntries();
     startTransition(() => setEntries(rows));
-  }, []);
-
-  const onMegaSession = useCallback((ready: boolean) => {
-    setMegaSessionReady(ready);
   }, []);
 
   useEffect(() => {
@@ -53,8 +46,6 @@ export function AppShell() {
         setApiStatus({
           whisperReady: false,
           llmReady: false,
-          megaConfigured: false,
-          megaReady: false,
         }),
       );
   }, [refresh]);
@@ -64,7 +55,7 @@ export function AppShell() {
 
   async function handleAudio(
     blob: Blob,
-    meta: { source: "upload" | "mega"; durationMs?: number; fileName?: string },
+    meta: { source: "upload"; durationMs?: number; fileName?: string },
   ) {
     setBusy(true);
     setStatusMsg("Transcription en cours…");
@@ -122,7 +113,7 @@ export function AppShell() {
         transcript: data.text,
         summary,
         durationMs: meta.durationMs,
-        source: meta.source,
+        source: "upload",
         demoMode: data.demoMode,
         audioMimeType: blob.type,
       };
@@ -163,21 +154,23 @@ export function AppShell() {
     setView("journal");
   }
 
-  const megaHandlers = {
-    onRestored: async (rows: DiaryEntry[]) => {
-      await replaceAllEntries(rows);
-      await refresh();
-    },
-    onImportAudio: async (
-      blob: Blob,
-      meta: { source: "mega"; fileName: string },
-    ) => {
-      await handleAudio(blob, {
-        source: meta.source,
-        fileName: meta.fileName,
-      });
-    },
-  };
+  function downloadLocalBackup() {
+    const payload = {
+      format: "murmure-backup-v1",
+      exportedAt: new Date().toISOString(),
+      entries,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `murmure-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setStatusMsg("Fichier JSON téléchargé.");
+  }
 
   return (
     <div className="shell">
@@ -221,23 +214,11 @@ export function AppShell() {
             <p className="brand">Murmure</p>
             <h1 className="headline">Retranscrire vos audios.</h1>
             <p className="lede">
-              Choisissez un fichier (Plaud, téléphone, etc.) ou importez depuis MEGA.
-              Aucun micro — Murmure ne fait que retranscrire.
+              Choisissez un fichier (Plaud, téléphone, Mémos vocaux…). Aucun micro —
+              Murmure ne fait que retranscrire.
             </p>
 
             <ImportPanel busy={busy} onAudio={handleAudio} />
-
-            <div className="home-mega">
-              <MegaPanel
-                mode="audio"
-                entries={entries}
-                megaConfigured={Boolean(
-                  apiStatus?.megaConfigured ?? apiStatus?.megaReady,
-                )}
-                onMegaSession={onMegaSession}
-                {...megaHandlers}
-              />
-            </div>
 
             <p className="mode-hint" role="status">
               {apiStatus == null
@@ -245,12 +226,6 @@ export function AppShell() {
                 : apiStatus.whisperReady
                   ? "Whisper prêt — transcription réelle activée."
                   : "Mode démo — OPENAI_API_KEY manquante côté app."}
-              {" · "}
-              {megaSessionReady
-                ? "MEGA connecté."
-                : apiStatus?.megaConfigured
-                  ? "MEGA : secrets présents, login à vérifier."
-                  : "MEGA non configuré."}
             </p>
             {statusMsg ? <p className="status-line">{statusMsg}</p> : null}
             {busy ? <div className="busy-bar" aria-hidden /> : null}
@@ -288,19 +263,21 @@ export function AppShell() {
         {view === "compte" ? (
           <div className="compte">
             <p className="brand">Murmure</p>
-            <h1 className="headline">Compte &amp; sauvegarde</h1>
+            <h1 className="headline">Compte</h1>
             <p className="lede">
-              Audios MEGA aussi sur l’écran Importer. Ici : sauvegarde JSON du journal.
+              Export local de votre journal (JSON). MEGA n’est plus utilisé dans Murmure.
             </p>
-            <MegaPanel
-              mode="full"
-              entries={entries}
-              megaConfigured={Boolean(
-                apiStatus?.megaConfigured ?? apiStatus?.megaReady,
-              )}
-              onMegaSession={onMegaSession}
-              {...megaHandlers}
-            />
+            <div className="mega-actions">
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={entries.length === 0}
+                onClick={downloadLocalBackup}
+              >
+                Télécharger un JSON
+              </button>
+            </div>
+            {statusMsg ? <p className="status-line">{statusMsg}</p> : null}
           </div>
         ) : null}
       </main>

@@ -66,7 +66,7 @@ export async function deleteEntry(id: string): Promise<void> {
   await txDone(tx);
 }
 
-/** Replace all journal entries (used after MEGA restore). */
+/** Replace all journal entries (e.g. restore from local JSON). */
 export async function replaceAllEntries(entries: DiaryEntry[]): Promise<void> {
   const db = await openDb();
   const tx = db.transaction(STORE, "readwrite");
