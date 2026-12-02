@@ -3,10 +3,22 @@
 export type ImportPhase =
   | { kind: "idle" }
   | { kind: "file_ok"; fileName: string }
-  | { kind: "verify"; fileName: string }
-  | { kind: "transcribe"; fileName: string }
+  | { kind: "verify"; fileName: string; note?: string }
+  | {
+      kind: "transcribe";
+      fileName: string;
+      part?: number;
+      parts?: number;
+      chunking?: boolean;
+    }
   | { kind: "summary"; fileName: string }
-  | { kind: "done"; fileName: string; demo?: boolean }
+  | {
+      kind: "done";
+      fileName: string;
+      demo?: boolean;
+      chunked?: boolean;
+      parts?: number;
+    }
   | { kind: "error"; fileName?: string; reason: string };
 
 type Props = {
@@ -30,7 +42,9 @@ function stepState(
     return id === "transcribe" ? "error" : "todo";
   }
   const order = ["file_ok", "verify", "transcribe", "summary", "done"] as const;
-  const idx = order.indexOf(phase.kind === "summary" || phase.kind === "done" ? "transcribe" : phase.kind);
+  const idx = order.indexOf(
+    phase.kind === "summary" || phase.kind === "done" ? "transcribe" : phase.kind,
+  );
   const stepIdx = order.indexOf(id);
   if (phase.kind === "done" || phase.kind === "summary") {
     return "done";
@@ -60,12 +74,24 @@ export function ImportFlowStatus({ phase }: Props) {
       detail = phase.fileName;
       break;
     case "verify":
-      headline = "Vérification du fichier…";
-      detail = phase.fileName;
+      headline = phase.note
+        ? "Préparation du fichier…"
+        : "Vérification du fichier…";
+      detail = phase.note || phase.fileName;
       break;
     case "transcribe":
-      headline = "Transcription en cours…";
-      detail = "Envoi à Whisper — cela peut prendre une minute.";
+      if (phase.parts && phase.parts > 1 && phase.part) {
+        headline = `Transcription — partie ${phase.part} / ${phase.parts}`;
+        detail =
+          "Fichier volumineux : chaque partie est transcrite, puis le texte est reconstitué.";
+      } else if (phase.chunking) {
+        headline = "Transcription en cours…";
+        detail =
+          "Fichier volumineux : découpage automatique, puis reconstitution du texte.";
+      } else {
+        headline = "Transcription en cours…";
+        detail = "Envoi à Whisper — cela peut prendre une minute.";
+      }
       break;
     case "summary":
       headline = "Résumé en cours…";
@@ -73,7 +99,10 @@ export function ImportFlowStatus({ phase }: Props) {
       break;
     case "done":
       headline = phase.demo ? "Note créée (mode démo)" : "Transcription terminée";
-      detail = phase.fileName;
+      detail =
+        phase.chunked && phase.parts && phase.parts > 1
+          ? `${phase.fileName} — texte reconstitué depuis ${phase.parts} parties.`
+          : phase.fileName;
       break;
     case "error":
       headline = "Échec de l’import";

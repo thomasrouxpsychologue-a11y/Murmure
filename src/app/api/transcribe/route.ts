@@ -1,17 +1,18 @@
 import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
 import { materializeAudioFile } from "../../../lib/audio-file";
+import { UPLOAD_MAX_BYTES } from "../../../lib/audio-limits";
 import {
   hasOpenAiKey,
   maxAudioBytes,
   rateLimit,
-  whisperTranscribe,
+  whisperTranscribeSmart,
 } from "../../../lib/openai";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-/** Allow Whisper on longer Plaud / phone recordings. */
-export const maxDuration = 120;
+/** Allow Whisper + optional multi-part chunking on longer recordings. */
+export const maxDuration = 300;
 
 const DEMO_TEXT =
   "[Mode démo] Ajoutez la clé secrète OPENAI_API_KEY dans les Secrets Cursor de l’application pour activer la vraie transcription Whisper. Cette entrée de journal a été enregistrée comme placeholder.";
@@ -44,7 +45,10 @@ export async function POST(request: Request) {
       return jsonError("Fichier audio manquant.", 400);
     }
     if (raw.size > maxAudioBytes()) {
-      return jsonError("Fichier trop volumineux (max ~24 Mo).", 413);
+      return jsonError(
+        `Fichier trop volumineux (max ~${Math.round(UPLOAD_MAX_BYTES / (1024 * 1024))} Mo). Découpez-le ou exportez un format plus léger.`,
+        413,
+      );
     }
 
     const originalName =
@@ -71,6 +75,8 @@ export async function POST(request: Request) {
         {
           text: DEMO_TEXT,
           demoMode: true,
+          chunked: false,
+          parts: 1,
           message:
             "Transcription en mode démo : OPENAI_API_KEY n’est pas configurée. L’entrée est tout de même sauvegardée.",
         },
@@ -78,11 +84,14 @@ export async function POST(request: Request) {
       );
     }
 
-    const text = await whisperTranscribe(file);
+    const result = await whisperTranscribeSmart(file);
     return NextResponse.json(
       {
-        text: text || "(aucun texte détecté)",
+        text: result.text || "(aucun texte détecté)",
         demoMode: false,
+        chunked: result.chunked,
+        parts: result.parts,
+        method: result.method,
       },
       { headers: { "cache-control": "private, no-store" } },
     );
@@ -92,10 +101,13 @@ export async function POST(request: Request) {
 
     if (/timeout/i.test(detail)) {
       return jsonError(
-        "Transcription trop longue. Essayez un fichier plus court, ou réessayez.",
+        "Transcription trop longue. Le fichier sera découpé automatiquement si possible — réessayez.",
         504,
         detail,
       );
+    }
+    if (/découpage|ffmpeg absent|trop volumineux/i.test(detail)) {
+      return jsonError(detail, 413, detail);
     }
     if (/Whisper error 401|invalid.?api.?key|Incorrect API key/i.test(detail)) {
       return jsonError(
@@ -108,9 +120,13 @@ export async function POST(request: Request) {
       return jsonError("OpenAI est saturé. Réessayez dans une minute.", 429, detail);
     }
     if (/Whisper error 413|too large/i.test(detail)) {
-      return jsonError("Fichier trop volumineux pour Whisper.", 413, detail);
+      return jsonError(
+        "Fichier trop volumineux pour Whisper. Murmure tente un découpage automatique — réessayez, ou exportez en WAV.",
+        413,
+        detail,
+      );
     }
-    if (/format|unsupported|invalid|codec|corrupt|audio/i.test(detail)) {
+    if (/format|unsupported|invalid|codec|corrupt/i.test(detail)) {
       return jsonError(
         "Format audio non pris en charge ou fichier corrompu. Réessayez en mp3 / m4a / wav.",
         502,
