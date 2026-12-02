@@ -54,18 +54,27 @@ export function AppShell() {
 
   async function handleAudio(
     blob: Blob,
-    meta: { source: "record" | "upload"; durationMs?: number },
+    meta: { source: "record" | "upload" | "mega"; durationMs?: number; fileName?: string },
   ) {
     setBusy(true);
     setStatusMsg("Transcription en cours…");
     try {
       const form = new FormData();
-      const ext = blob.type.includes("mp4")
-        ? "m4a"
-        : blob.type.includes("ogg")
-          ? "ogg"
-          : "webm";
-      form.append("audio", blob, `note.${ext}`);
+      const fromName = meta.fileName?.includes(".")
+        ? meta.fileName.slice(meta.fileName.lastIndexOf(".") + 1).toLowerCase()
+        : "";
+      const ext =
+        fromName ||
+        (blob.type.includes("mpeg") || blob.type.includes("mp3")
+          ? "mp3"
+          : blob.type.includes("mp4") || blob.type.includes("m4a")
+            ? "m4a"
+            : blob.type.includes("ogg")
+              ? "ogg"
+              : blob.type.includes("wav")
+                ? "wav"
+                : "webm");
+      form.append("audio", blob, meta.fileName || `note.${ext}`);
 
       const res = await fetch("/api/transcribe", { method: "POST", body: form });
       const data = (await res.json()) as TranscribeResponse & { error?: string };
@@ -92,11 +101,14 @@ export function AppShell() {
       }
 
       const now = new Date();
+      const titleFromFile = meta.fileName
+        ? meta.fileName.replace(/\.[^.]+$/, "").trim()
+        : "";
       const entry: DiaryEntry = {
         id: newId(),
         createdAt: now.toISOString(),
         updatedAt: now.toISOString(),
-        title: defaultTitle(now),
+        title: titleFromFile || defaultTitle(now),
         transcript: data.text,
         summary,
         durationMs: meta.durationMs,
@@ -230,7 +242,7 @@ export function AppShell() {
             <p className="brand">Murmure</p>
             <h1 className="headline">Compte &amp; sauvegarde</h1>
             <p className="lede">
-              Whisper via OpenAI, journal local IndexedDB, copie chiffrée optionnelle sur MEGA.
+              Vos audios MEGA → transcription Whisper → notes locales. Sauvegarde JSON optionnelle.
             </p>
             <MegaPanel
               entries={entries}
@@ -238,6 +250,13 @@ export function AppShell() {
               onRestored={async (rows) => {
                 await replaceAllEntries(rows);
                 await refresh();
+              }}
+              onImportAudio={async (blob, meta) => {
+                setView("home");
+                await handleAudio(blob, {
+                  source: meta.source,
+                  fileName: meta.fileName,
+                });
               }}
             />
           </div>
