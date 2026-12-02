@@ -42,20 +42,9 @@ export async function POST(request: Request) {
     );
   }
 
-  // Never validate / reject on original filename — normalize for Whisper.
-  let headerName: string | null = null;
-  const encoded = request.headers.get("x-murmure-filename");
-  if (encoded) {
-    try {
-      headerName = decodeURIComponent(encoded);
-    } catch {
-      headerName = encoded;
-    }
-  }
+  // Never validate / reject on original filename — normalize to audio.<ext>.
   const originalName =
-    headerName ||
-    (raw instanceof File && raw.name ? raw.name : null) ||
-    "audio";
+    (raw instanceof File && raw.name ? raw.name : null) || "audio";
   const file = toWhisperFile(raw, originalName);
 
   if (!hasOpenAiKey()) {

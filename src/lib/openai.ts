@@ -16,9 +16,11 @@ export async function whisperTranscribe(file: File): Promise<string> {
     throw new Error("OPENAI_API_KEY missing");
   }
   const safe = toWhisperFile(file, file.name);
+  const bytes = await safe.arrayBuffer();
+  const blob = new Blob([bytes], { type: safe.type || "audio/wav" });
   const form = new FormData();
-  // Pass File alone — third-arg filename can throw on some runtimes.
-  form.append("file", safe);
+  // Node FormData: Blob + explicit ASCII filename (required by Whisper).
+  form.append("file", blob, safe.name || "audio.wav");
   form.append("model", "whisper-1");
   form.append("language", "fr");
   form.append("response_format", "json");
