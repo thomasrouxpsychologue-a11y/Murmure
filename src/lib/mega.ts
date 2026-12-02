@@ -4,6 +4,42 @@ import type { DiaryEntry } from "./types";
 export const MEGA_FOLDER = "Murmure";
 export const BACKUP_PREFIX = "murmure-backup-";
 
+const AUDIO_EXT = new Set([
+  "mp3",
+  "m4a",
+  "aac",
+  "wav",
+  "ogg",
+  "oga",
+  "opus",
+  "webm",
+  "flac",
+  "mp4",
+  "3gp",
+]);
+
+const MIME_BY_EXT: Record<string, string> = {
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  aac: "audio/aac",
+  wav: "audio/wav",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  opus: "audio/opus",
+  webm: "audio/webm",
+  flac: "audio/flac",
+  mp4: "audio/mp4",
+  "3gp": "audio/3gpp",
+};
+
+export type MegaAudioItem = {
+  nodeId: string;
+  name: string;
+  path: string;
+  size: number;
+  mimeType: string;
+};
+
 export type MurmureBackup = {
   format: "murmure-backup-v1";
   exportedAt: string;
@@ -108,4 +144,94 @@ export async function closeMega(storage: Storage): Promise<void> {
   } catch {
     // ignore close errors
   }
+}
+
+function extensionOf(name: string): string {
+  const i = name.lastIndexOf(".");
+  if (i < 0) return "";
+  return name.slice(i + 1).toLowerCase();
+}
+
+export function isAudioFileName(name: string | null | undefined): boolean {
+  if (!name) return false;
+  return AUDIO_EXT.has(extensionOf(name));
+}
+
+export function mimeForAudioName(name: string): string {
+  return MIME_BY_EXT[extensionOf(name)] ?? "application/octet-stream";
+}
+
+function walkAudio(
+  node: MutableFile,
+  pathParts: string[],
+  out: MegaAudioItem[],
+  limit: number,
+) {
+  if (out.length >= limit) return;
+  const kids = node.children ?? [];
+  for (const child of kids) {
+    if (out.length >= limit) break;
+    const name = child.name ?? "sans-nom";
+    const nextPath = [...pathParts, name];
+    if (child.directory) {
+      walkAudio(child, nextPath, out, limit);
+      continue;
+    }
+    if (!isAudioFileName(name) || !child.nodeId) continue;
+    out.push({
+      nodeId: child.nodeId,
+      name,
+      path: nextPath.join("/"),
+      size: child.size ?? 0,
+      mimeType: mimeForAudioName(name),
+    });
+  }
+}
+
+/** Optional MEGA_AUDIO_FOLDER = path like "Audio" or "Murmure/Enregistrements". Empty = whole cloud. */
+function resolveAudioRoot(storage: Storage): MutableFile {
+  const raw = process.env.MEGA_AUDIO_FOLDER?.trim();
+  if (!raw) return storage.root;
+  const parts = raw.split("/").map((p) => p.trim()).filter(Boolean);
+  let cur: MutableFile = storage.root;
+  for (const part of parts) {
+    const next = cur.children?.find((c) => c.directory && c.name === part);
+    if (!next) {
+      throw new Error(`Dossier MEGA introuvable : ${raw}`);
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+export async function listMegaAudio(
+  storage: Storage,
+  limit = 150,
+): Promise<{ folder: string; files: MegaAudioItem[] }> {
+  const root = resolveAudioRoot(storage);
+  const folderLabel = process.env.MEGA_AUDIO_FOLDER?.trim() || "/ (tout le cloud)";
+  const files: MegaAudioItem[] = [];
+  walkAudio(root, [], files, limit);
+  files.sort((a, b) => b.name.localeCompare(a.name, "fr"));
+  return { folder: folderLabel, files };
+}
+
+export async function downloadMegaAudio(
+  storage: Storage,
+  nodeId: string,
+): Promise<{ name: string; mimeType: string; buffer: Buffer }> {
+  const file = storage.files[nodeId];
+  if (!file || file.directory) {
+    throw new Error("Fichier audio introuvable sur MEGA.");
+  }
+  const name = file.name ?? "audio.bin";
+  if (!isAudioFileName(name)) {
+    throw new Error("Ce fichier n’est pas un audio reconnu.");
+  }
+  const size = file.size ?? 0;
+  if (size > 24 * 1024 * 1024) {
+    throw new Error("Fichier trop volumineux (max ~24 Mo pour Whisper).");
+  }
+  const buffer = await file.downloadBuffer({});
+  return { name, mimeType: mimeForAudioName(name), buffer };
 }

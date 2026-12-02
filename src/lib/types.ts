@@ -6,7 +6,7 @@ export type DiaryEntry = {
   transcript: string;
   summary?: string;
   durationMs?: number;
-  source: "record" | "upload";
+  source: "record" | "upload" | "mega";
   demoMode: boolean;
   audioMimeType?: string;
 };
