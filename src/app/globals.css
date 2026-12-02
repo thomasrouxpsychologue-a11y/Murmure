@@ -216,6 +216,30 @@ button {
   gap: 0.75rem;
 }
 
+.import-file-wrap {
+  position: relative;
+  width: 100%;
+}
+
+.import-file-wrap.is-disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+/* Real file input over the label — Safari iOS needs a direct tap on <input type=file>. */
+.import-file-input {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+  font-size: 16px; /* avoid iOS zoom quirks */
+}
+
 .import-file-btn {
   width: 100%;
   border-radius: 16px;
@@ -227,20 +251,16 @@ button {
   align-items: flex-start;
   gap: 0.85rem;
   transition: transform 160ms ease, border-color 160ms ease, background 160ms ease;
+  cursor: pointer;
 }
 
-.import-file-btn:not(:disabled):hover {
+.import-file-wrap:not(.is-disabled):hover .import-file-btn {
   border-color: rgba(143, 191, 154, 0.55);
   background: rgba(22, 48, 36, 0.7);
 }
 
-.import-file-btn:not(:disabled):active {
+.import-file-wrap:not(.is-disabled):active .import-file-btn {
   transform: scale(0.99);
-}
-
-.import-file-btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
 }
 
 .import-file-icon {

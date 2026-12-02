@@ -15,6 +15,7 @@ import {
   WHISPER_MAX_BYTES,
 } from "../lib/client-audio-chunk";
 import {
+  clearAllImportJobs,
   clearImportJob,
   loadActiveImportJob,
   saveImportJob,
@@ -82,6 +83,8 @@ export function AppShell() {
   const resumeStarted = useRef(false);
   const busyRef = useRef(false);
   const resumingRef = useRef(false);
+  const importPhaseRef = useRef<ImportPhase>({ kind: "idle" });
+  importPhaseRef.current = importPhase;
 
   const refresh = useCallback(async () => {
     const rows = await listEntries();
@@ -401,10 +404,18 @@ export function AppShell() {
     meta: { source: "upload"; durationMs?: number; fileName?: string },
   ) {
     const label = meta.fileName?.trim() || "audio";
+    // New pick wins over any stuck resume job.
+    try {
+      await clearAllImportJobs();
+    } catch {
+      // ignore
+    }
+    resumingRef.current = false;
     setBusy(true);
     busyRef.current = true;
     setStatusMsg(null);
     setLastReportDocx(null);
+    setCompletedNotice(null);
     setImportPhase({ kind: "file_ok", fileName: label });
     announceStepDone("Étape terminée : fichier accepté.");
 
@@ -636,9 +647,24 @@ export function AppShell() {
     });
   }
 
-  // Auto-resume an interrupted job after lock / reload / bfcache / unlock.
+  async function cancelBusyImport() {
+    try {
+      await clearAllImportJobs();
+    } catch {
+      // ignore
+    }
+    setBusy(false);
+    busyRef.current = false;
+    resumingRef.current = false;
+    setImportPhase({ kind: "idle" });
+    setCompletedNotice(null);
+    setStatusMsg("Import annulé — vous pouvez choisir un nouveau fichier audio.");
+  }
+
+  // Auto-resume interrupted jobs once on mount / when returning from background pause.
+  // Do NOT re-lock the UI on every visibilitychange — that blocked « ajouter audio ».
   useEffect(() => {
-    const resume = async () => {
+    const resume = async (reason: "mount" | "unpause") => {
       if (busyRef.current || resumingRef.current) return;
       let loaded: Awaited<ReturnType<typeof loadActiveImportJob>> = null;
       try {
@@ -648,8 +674,16 @@ export function AppShell() {
       }
       if (!loaded) return;
       if (busyRef.current || resumingRef.current) return;
-      const { job, parts } = loaded;
 
+      // On visibility: only resume if we were explicitly paused mid-import.
+      if (reason === "unpause") {
+        const phase = importPhaseRef.current;
+        const paused =
+          phase.kind === "transcribe" && phase.background === true;
+        if (!paused) return;
+      }
+
+      const { job, parts } = loaded;
       resumingRef.current = true;
       setBusy(true);
       busyRef.current = true;
@@ -661,7 +695,7 @@ export function AppShell() {
         parts: job.totalParts > 1 ? job.totalParts : undefined,
         note: "Reprise de la transcription interrompue…",
       });
-      setStatusMsg("Reprise automatique de la transcription…");
+      setStatusMsg("Reprise automatique — ou Annuler pour importer un autre fichier.");
 
       await withScreenWakeLock(async () => {
         try {
@@ -683,20 +717,25 @@ export function AppShell() {
               fileName: job.fileName,
               background: true,
               note:
-                "Toujours en pause — rouvrez Murmure pour continuer automatiquement.",
+                "Toujours en pause — rouvrez Murmure, ou Annuler pour un nouvel import.",
             });
             setStatusMsg(
-              "Transcription en pause — elle reprendra à la réouverture.",
+              "Transcription en pause — Annuler pour choisir un autre audio.",
             );
           } else {
-            const reason =
+            try {
+              await clearImportJob(job.id);
+            } catch {
+              // ignore
+            }
+            const reasonMsg =
               err instanceof Error ? err.message : "Erreur inattendue.";
             setImportPhase({
               kind: "error",
               fileName: job.fileName,
-              reason,
+              reason: reasonMsg,
             });
-            setStatusMsg(reason);
+            setStatusMsg(reasonMsg);
           }
         } finally {
           setBusy(false);
@@ -708,22 +747,17 @@ export function AppShell() {
 
     if (!resumeStarted.current) {
       resumeStarted.current = true;
-      void resume();
+      void resume("mount");
     }
 
     const onVisible = () => {
-      if (document.visibilityState === "visible") void resume();
-    };
-    const onPageShow = () => {
-      void resume();
+      if (document.visibilityState === "visible") void resume("unpause");
     };
     document.addEventListener("visibilitychange", onVisible);
-    window.addEventListener("pageshow", onPageShow);
     return () => {
       document.removeEventListener("visibilitychange", onVisible);
-      window.removeEventListener("pageshow", onPageShow);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- resume helpers close over latest runTranscriptionJob via mount + events
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- mount + visibility only
   }, []);
 
   async function patchActive(
@@ -822,6 +856,9 @@ export function AppShell() {
                 reportKindRef.current = kind;
               }}
               onAudio={handleAudio}
+              onCancelBusy={() => {
+                void cancelBusyImport();
+              }}
             />
 
             <ImportFlowStatus
