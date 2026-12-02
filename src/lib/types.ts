@@ -27,4 +27,7 @@ export type StatusResponse = {
   whisperReady: boolean;
   llmReady: boolean;
   megaReady?: boolean;
+  megaFolderConfigured?: boolean;
+  buildId?: string;
+  product?: string;
 };

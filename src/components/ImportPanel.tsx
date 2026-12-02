@@ -16,7 +16,10 @@ export function ImportPanel({ busy, onAudio }: Props) {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
-    if (!file.type.startsWith("audio/") && !/\.(webm|mp3|m4a|wav|ogg|opus|flac|aac)$/i.test(file.name)) {
+    if (
+      !file.type.startsWith("audio/") &&
+      !/\.(webm|mp3|m4a|wav|ogg|opus|flac|aac)$/i.test(file.name)
+    ) {
       setError("Choisissez un fichier audio (mp3, m4a, wav, ogg, webm…).");
       return;
     }
@@ -26,15 +29,42 @@ export function ImportPanel({ busy, onAudio }: Props) {
   }
 
   return (
-    <section className="importer" aria-label="Import audio">
+    <section className="importer" aria-label="Import fichier audio">
       <button
         type="button"
-        className="import-hero-btn"
+        className="import-file-btn"
         disabled={busy}
         onClick={() => fileRef.current?.click()}
       >
-        <span className="import-hero-label">Importer un audio</span>
-        <span className="import-hero-hint">Plaud, téléphone, tout fichier audio</span>
+        <span className="import-file-icon" aria-hidden>
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
+            <path
+              d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M14 3v5h5"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M12 18v-6m0 0 2.5 2.5M12 12l-2.5 2.5"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </span>
+        <span className="import-file-copy">
+          <span className="import-hero-label">Choisir un fichier audio</span>
+          <span className="import-hero-hint">
+            Export Plaud Note Pro, fichier du téléphone, mp3 / m4a / wav…
+          </span>
+        </span>
       </button>
 
       <input
@@ -47,7 +77,7 @@ export function ImportPanel({ busy, onAudio }: Props) {
 
       {fileName && !busy ? (
         <p className="import-file" aria-live="polite">
-          Dernier fichier : {fileName}
+          Fichier choisi : {fileName}
         </p>
       ) : null}
       {error ? <p className="form-error">{error}</p> : null}

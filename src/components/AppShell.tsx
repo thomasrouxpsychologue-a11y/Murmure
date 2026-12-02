@@ -41,7 +41,7 @@ export function AppShell() {
 
   useEffect(() => {
     void refresh();
-    void fetch("/api/status")
+    void fetch("/api/status", { cache: "no-store" })
       .then((r) => r.json())
       .then((d: StatusResponse) => setApiStatus(d))
       .catch(() =>
@@ -122,7 +122,7 @@ export function AppShell() {
       setView("detail");
       setStatusMsg(
         data.demoMode
-          ? data.message || "Note enregistrée en mode démo."
+          ? data.message || "Note créée en mode démo."
           : "Note transcrite.",
       );
     } catch (err) {
@@ -152,6 +152,22 @@ export function AppShell() {
     await refresh();
     setView("journal");
   }
+
+  const megaHandlers = {
+    onRestored: async (rows: DiaryEntry[]) => {
+      await replaceAllEntries(rows);
+      await refresh();
+    },
+    onImportAudio: async (
+      blob: Blob,
+      meta: { source: "mega"; fileName: string },
+    ) => {
+      await handleAudio(blob, {
+        source: meta.source,
+        fileName: meta.fileName,
+      });
+    },
+  };
 
   return (
     <div className="shell">
@@ -195,21 +211,35 @@ export function AppShell() {
             <p className="brand">Murmure</p>
             <h1 className="headline">Retranscrire vos audios.</h1>
             <p className="lede">
-              Importez un export Plaud, un enregistrement téléphone ou tout fichier audio —
-              Murmure le transforme en note datée, cherchable. Pas d’enregistrement micro.
+              Choisissez un fichier (Plaud, téléphone, etc.) ou importez depuis MEGA.
+              Aucun micro — Murmure ne fait que retranscrire.
             </p>
 
             <ImportPanel busy={busy} onAudio={handleAudio} />
+
+            <div className="home-mega">
+              <MegaPanel
+                mode="audio"
+                entries={entries}
+                megaReady={Boolean(apiStatus?.megaReady)}
+                {...megaHandlers}
+              />
+            </div>
 
             <p className="mode-hint" role="status">
               {apiStatus == null
                 ? "Vérification du mode transcription…"
                 : apiStatus.whisperReady
                   ? "Whisper prêt — transcription réelle activée."
-                  : "Mode démo — ajoutez OPENAI_API_KEY dans les Secrets Cursor pour Whisper."}
+                  : "Mode démo — OPENAI_API_KEY manquante côté app."}
+              {" · "}
+              {apiStatus?.megaReady ? "MEGA prêt." : "MEGA non connecté."}
             </p>
             {statusMsg ? <p className="status-line">{statusMsg}</p> : null}
             {busy ? <div className="busy-bar" aria-hidden /> : null}
+            {apiStatus?.buildId ? (
+              <p className="build-chip">build {apiStatus.buildId}</p>
+            ) : null}
           </div>
         ) : null}
 
@@ -241,25 +271,15 @@ export function AppShell() {
         {view === "compte" ? (
           <div className="compte">
             <p className="brand">Murmure</p>
-            <h1 className="headline">Compte &amp; MEGA</h1>
+            <h1 className="headline">Compte &amp; sauvegarde</h1>
             <p className="lede">
-              Importez vos audios depuis MEGA, puis transcrivez-les. Sauvegarde JSON du journal
-              isolée par compte.
+              Audios MEGA aussi sur l’écran Importer. Ici : sauvegarde JSON du journal.
             </p>
             <MegaPanel
+              mode="full"
               entries={entries}
               megaReady={Boolean(apiStatus?.megaReady)}
-              onRestored={async (rows) => {
-                await replaceAllEntries(rows);
-                await refresh();
-              }}
-              onImportAudio={async (blob, meta) => {
-                setView("home");
-                await handleAudio(blob, {
-                  source: meta.source,
-                  fileName: meta.fileName,
-                });
-              }}
+              {...megaHandlers}
             />
           </div>
         ) : null}

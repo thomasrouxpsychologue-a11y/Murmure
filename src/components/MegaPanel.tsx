@@ -14,6 +14,8 @@ type MegaAudioItem = {
 type Props = {
   entries: DiaryEntry[];
   megaReady: boolean;
+  /** audio = liste MEGA only (écran Importer); full = + sauvegarde journal */
+  mode?: "audio" | "full";
   onRestored: (entries: DiaryEntry[]) => Promise<void>;
   onImportAudio: (blob: Blob, meta: { source: "mega"; fileName: string }) => Promise<void>;
 };
@@ -24,14 +26,19 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(1)} Mo`;
 }
 
-export function MegaPanel({ entries, megaReady, onRestored, onImportAudio }: Props) {
+export function MegaPanel({
+  entries,
+  megaReady,
+  mode = "full",
+  onRestored,
+  onImportAudio,
+}: Props) {
   const [busy, setBusy] = useState<"backup" | "restore" | "list" | string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [folder, setFolder] = useState<string | null>(null);
   const [audios, setAudios] = useState<MegaAudioItem[]>([]);
 
   const loadAudios = useCallback(async () => {
-    if (!megaReady) return;
     setBusy("list");
     setMsg(null);
     try {
@@ -42,18 +49,27 @@ export function MegaPanel({ entries, megaReady, onRestored, onImportAudio }: Pro
         files?: MegaAudioItem[];
         warning?: string | null;
       };
-      if (!res.ok) throw new Error(data.error || "Liste MEGA impossible");
+      if (!res.ok) {
+        throw new Error(data.error || "Liste MEGA impossible");
+      }
       setFolder(data.folder ?? null);
       setAudios(data.files ?? []);
       if (data.warning) {
         setMsg(data.warning);
       } else if ((data.files?.length ?? 0) === 0) {
-        setMsg("Aucun fichier audio trouvé sur MEGA dans le dossier configuré.");
+        setMsg(
+          "MEGA connecté, mais aucun audio trouvé. Vérifiez MEGA_AUDIO_FOLDER (ex. le nom exact du dossier sur MEGA) ou laissez-le vide pour tout scanner.",
+        );
       } else {
-        setMsg(`${data.files!.length} audio(s) trouvé(s).`);
+        setMsg(`${data.files!.length} audio(s) trouvé(s) — tapez Importer à côté d’un fichier.`);
       }
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : "Erreur MEGA.");
+      const text = err instanceof Error ? err.message : "Erreur MEGA.";
+      setMsg(
+        !megaReady
+          ? "MEGA non prêt : ajoutez MEGA_EMAIL et MEGA_PASSWORD dans Secrets Cursor (pas dans le chat)."
+          : text,
+      );
       setAudios([]);
     } finally {
       setBusy(null);
@@ -75,7 +91,7 @@ export function MegaPanel({ entries, megaReady, onRestored, onImportAudio }: Pro
       }
       const blob = await res.blob();
       await onImportAudio(blob, { source: "mega", fileName: item.name });
-      setMsg(`Importé : ${item.name}`);
+      setMsg(`Importé puis transcription lancée : ${item.name}`);
     } catch (err) {
       setMsg(err instanceof Error ? err.message : "Erreur d’import.");
     } finally {
@@ -145,39 +161,36 @@ export function MegaPanel({ entries, megaReady, onRestored, onImportAudio }: Pro
     a.download = `murmure-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    setMsg("Fichier JSON téléchargé — vous pouvez le déposer sur MEGA manuellement.");
+    setMsg("Fichier JSON téléchargé.");
   }
 
   return (
     <section className="mega-panel" aria-labelledby="mega-title">
       <h2 id="mega-title" className="mega-title">
-        MEGA — vos audios
+        Depuis MEGA
       </h2>
       <p className="mega-lede">
-        Importez un enregistrement depuis{" "}
-        <a href="https://mega.nz" target="_blank" rel="noreferrer">
-          mega.nz
-        </a>{" "}
-        pour le transcrire dans Murmure. Optionnel : limitez le scan avec le secret{" "}
-        <code>MEGA_AUDIO_FOLDER</code> (ex. <code>Audio</code>).
+        Les audios apparaissent ici via l’API serveur (Secrets Cursor) — sans
+        ouvrir le site MEGA dans le navigateur. Déposez vos fichiers dans l’app
+        MEGA sur téléphone, puis appuyez sur « Charger mes audios MEGA ».
       </p>
 
       <p className="mega-status" role="status">
         {megaReady
           ? folder
-            ? `Dossier scanné : ${folder}`
-            : "Compte MEGA connecté via Secrets Cursor."
-          : "Ajoutez MEGA_EMAIL et MEGA_PASSWORD dans les Secrets Cursor (ne les collez pas ici)."}
+            ? `Statut MEGA : connecté · dossier scanné « ${folder} »`
+            : "Statut MEGA : connecté — appuyez sur « Charger mes audios MEGA »"
+          : "Statut MEGA : non connecté (secrets MEGA_EMAIL / MEGA_PASSWORD manquants côté app)"}
       </p>
 
       <div className="mega-actions">
         <button
           type="button"
           className="btn-primary"
-          disabled={!megaReady || busy !== null}
+          disabled={busy !== null}
           onClick={() => void loadAudios()}
         >
-          {busy === "list" ? "Chargement…" : "Actualiser la liste"}
+          {busy === "list" ? "Chargement MEGA…" : "Charger mes audios MEGA"}
         </button>
       </div>
 
@@ -205,35 +218,43 @@ export function MegaPanel({ entries, megaReady, onRestored, onImportAudio }: Pro
         </ul>
       ) : null}
 
-      <h3 className="mega-subtitle">Sauvegarde du journal</h3>
-      <div className="mega-actions">
-        <button
-          type="button"
-          className="btn-ghost"
-          disabled={!megaReady || busy !== null}
-          onClick={() => void backup()}
-        >
-          {busy === "backup" ? "Envoi…" : "Sauvegarder le journal JSON"}
-        </button>
-        <button
-          type="button"
-          className="btn-ghost"
-          disabled={!megaReady || busy !== null}
-          onClick={() => void restore()}
-        >
-          {busy === "restore" ? "Restauration…" : "Restaurer le journal JSON"}
-        </button>
-        <button
-          type="button"
-          className="btn-ghost"
-          disabled={busy !== null || entries.length === 0}
-          onClick={downloadLocal}
-        >
-          Télécharger un JSON
-        </button>
-      </div>
+      {mode === "full" ? (
+        <>
+          <h3 className="mega-subtitle">Sauvegarde du journal</h3>
+          <div className="mega-actions">
+            <button
+              type="button"
+              className="btn-ghost"
+              disabled={!megaReady || busy !== null}
+              onClick={() => void backup()}
+            >
+              {busy === "backup" ? "Envoi…" : "Sauvegarder le journal JSON"}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              disabled={!megaReady || busy !== null}
+              onClick={() => void restore()}
+            >
+              {busy === "restore" ? "Restauration…" : "Restaurer le journal JSON"}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              disabled={busy !== null || entries.length === 0}
+              onClick={downloadLocal}
+            >
+              Télécharger un JSON
+            </button>
+          </div>
+        </>
+      ) : null}
 
-      {msg ? <p className="status-line">{msg}</p> : null}
+      {msg ? (
+        <p className="status-line" role="status">
+          {msg}
+        </p>
+      ) : null}
     </section>
   );
 }

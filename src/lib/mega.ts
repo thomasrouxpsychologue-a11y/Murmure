@@ -65,8 +65,15 @@ export async function openMegaStorage(): Promise<Storage> {
   });
   try {
     await storage.ready;
-  } catch {
-    throw new Error("Connexion MEGA refusée. Vérifiez e-mail et mot de passe.");
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "";
+    // Never echo password; keep login vs network distinguishable.
+    if (/ECONN|ENOTFOUND|ETIMEDOUT|network|fetch/i.test(detail)) {
+      throw new Error("Réseau MEGA inaccessible. Réessayez dans un moment.");
+    }
+    throw new Error(
+      "Connexion MEGA refusée (login). Vérifiez MEGA_EMAIL et MEGA_PASSWORD dans Secrets Cursor — ne les collez pas dans le chat.",
+    );
   }
   try {
     await storage.reload(true);
@@ -265,6 +272,67 @@ function findDirByNameDeep(node: MutableFile, name: string): MutableFile | null 
   return null;
 }
 
+/** Collect directory names (BFS) for fuzzy match + diagnostics. */
+function collectDirectories(
+  node: MutableFile,
+  pathParts: string[],
+  out: { node: MutableFile; path: string; name: string }[],
+  limit: number,
+) {
+  if (out.length >= limit) return;
+  for (const child of node.children ?? []) {
+    if (out.length >= limit) break;
+    if (!child.directory) continue;
+    const name = child.name ?? "sans-nom";
+    const path = [...pathParts, name].join("/");
+    out.push({ node: child, path, name });
+    collectDirectories(child, [...pathParts, name], out, limit);
+  }
+}
+
+function rootFolderNames(storage: Storage, max = 12): string[] {
+  const names =
+    storage.root.children
+      ?.filter((c) => c.directory && c.name)
+      .map((c) => c.name as string) ?? [];
+  return names.slice(0, max);
+}
+
+function fuzzyFindDir(
+  storage: Storage,
+  hint: string,
+): { node: MutableFile; path: string } | null {
+  const needle = hint.toLowerCase();
+  const dirs: { node: MutableFile; path: string; name: string }[] = [];
+  collectDirectories(storage.root, [], dirs, 400);
+  if (dirs.length === 0) return null;
+
+  const exact = dirs.find((d) => d.name.toLowerCase() === needle);
+  if (exact) return { node: exact.node, path: exact.path };
+
+  const endsWith = dirs.find(
+    (d) =>
+      d.path.toLowerCase() === needle ||
+      d.path.toLowerCase().endsWith("/" + needle),
+  );
+  if (endsWith) return { node: endsWith.node, path: endsWith.path };
+
+  const includes = dirs.filter(
+    (d) =>
+      d.name.toLowerCase().includes(needle) ||
+      d.path.toLowerCase().includes(needle),
+  );
+  if (includes.length === 1) {
+    return { node: includes[0].node, path: includes[0].path };
+  }
+  // Prefer shortest path among includes (closest to root / least nested)
+  if (includes.length > 1) {
+    includes.sort((a, b) => a.path.length - b.path.length);
+    return { node: includes[0].node, path: includes[0].path };
+  }
+  return null;
+}
+
 /**
  * Optional MEGA_AUDIO_FOLDER = path like "Audio" or "Murmure/Enregistrements".
  * Empty = whole cloud. Unknown path falls back to whole cloud with a warning.
@@ -296,7 +364,7 @@ function resolveAudioRoot(storage: Storage): {
   if (ok) {
     return { root: cur, folderLabel: parts.join("/") };
   }
-  // Fallback: find last path segment by name anywhere in the tree
+  // Exact deep name of last segment
   const leaf = parts[parts.length - 1];
   const deep = findDirByNameDeep(storage.root, leaf);
   if (deep) {
@@ -306,10 +374,24 @@ function resolveAudioRoot(storage: Storage): {
       warning: `Chemin « ${cleaned} » introuvable ; dossier « ${deep.name} » utilisé à la place.`,
     };
   }
+  // Fuzzy: substring / path includes (MEGA mobile often renames folders)
+  const fuzzy = fuzzyFindDir(storage, cleaned) ?? fuzzyFindDir(storage, leaf);
+  if (fuzzy) {
+    return {
+      root: fuzzy.node,
+      folderLabel: fuzzy.path,
+      warning: `Chemin « ${cleaned} » introuvable ; dossier proche « ${fuzzy.path} » utilisé.`,
+    };
+  }
+  const tops = rootFolderNames(storage);
+  const tip =
+    tops.length > 0
+      ? ` Dossiers à la racine MEGA : ${tops.join(", ")}.`
+      : " Cloud MEGA vide ou sans dossiers.";
   return {
     root: storage.root,
     folderLabel: "/ (tout le cloud)",
-    warning: `Dossier « ${cleaned} » introuvable — scan de tout le cloud.`,
+    warning: `Dossier « ${cleaned} » introuvable — scan de tout le cloud.${tip}`,
   };
 }
 
@@ -340,9 +422,17 @@ export async function downloadMegaAudio(
   storage: Storage,
   nodeId: string,
 ): Promise<{ name: string; mimeType: string; buffer: Buffer }> {
+  // Only allow files that appear in the same scoped audio listing.
+  const { files: allowed } = await listMegaAudio(storage);
+  const allowedIds = new Set(allowed.map((f) => f.nodeId));
+  if (!allowedIds.has(nodeId)) {
+    throw new Error(
+      "Ce fichier n’est pas dans le dossier audio autorisé (MEGA_AUDIO_FOLDER).",
+    );
+  }
+
   let file = storage.files[nodeId];
   if (!file) {
-    // rare: force reload then retry
     try {
       await storage.reload(true);
     } catch {

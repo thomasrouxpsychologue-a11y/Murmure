@@ -33,6 +33,14 @@ export async function POST(request: Request) {
     );
   }
 
+  const contentLength = Number(request.headers.get("content-length") || "0");
+  if (contentLength > 1_500_000) {
+    return NextResponse.json(
+      { error: "Sauvegarde trop volumineuse (max ~1,5 Mo)." },
+      { status: 413 },
+    );
+  }
+
   let body: { entries?: DiaryEntry[] };
   try {
     body = (await request.json()) as { entries?: DiaryEntry[] };
@@ -42,6 +50,12 @@ export async function POST(request: Request) {
 
   if (!Array.isArray(body.entries)) {
     return NextResponse.json({ error: "Liste d’entrées manquante." }, { status: 400 });
+  }
+  if (body.entries.length > 500) {
+    return NextResponse.json(
+      { error: "Trop d’entrées dans une sauvegarde (max 500)." },
+      { status: 413 },
+    );
   }
 
   const backup = buildBackup(body.entries, identity.sub);

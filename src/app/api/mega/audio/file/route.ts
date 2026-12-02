@@ -52,15 +52,16 @@ export async function GET(request: Request) {
   } catch (err) {
     console.error("mega audio download failed", err instanceof Error ? err.message : "unknown");
     const msg = err instanceof Error ? err.message : "";
-    return NextResponse.json(
-      {
-        error:
-          msg.includes("introuvable") || msg.includes("volumineux") || msg.includes("reconnu")
-            ? msg
-            : "Téléchargement MEGA impossible.",
-      },
-      { status: 502 },
-    );
+    const readable =
+      msg.includes("introuvable") ||
+      msg.includes("volumineux") ||
+      msg.includes("reconnu") ||
+      msg.includes("autorisé") ||
+      msg.includes("Connexion MEGA") ||
+      msg.includes("refus")
+        ? msg
+        : "Téléchargement MEGA impossible (login, fichier ou réseau).";
+    return NextResponse.json({ error: readable }, { status: 502 });
   } finally {
     if (storage) await closeMega(storage);
   }

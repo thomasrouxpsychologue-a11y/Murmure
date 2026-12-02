@@ -40,7 +40,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         </button>
         {dirty ? (
           <button type="button" className="solid-btn" onClick={save}>
-            Enregistrer
+            Sauver
           </button>
         ) : null}
       </header>
