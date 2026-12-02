@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { isAcceptableAudioPick } from "../lib/audio-file";
+import { blobLooksLikeWav, isAcceptableAudioPick } from "../lib/audio-file";
 
 type Props = {
   busy: boolean;
@@ -13,19 +13,31 @@ export function ImportPanel({ busy, onAudio }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
 
-  function onFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+  async function onFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
-    // Accept any filename (spaces, accents, apostrophes, no extension…).
-    // Only refuse clearly non-audio MIME types from the browser.
-    if (!isAcceptableAudioPick(file)) {
-      setError("Choisissez un fichier audio (mp3, m4a, wav, ogg, webm…).");
+
+    // WAV always welcome — including iOS picks with empty MIME / no extension.
+    const wav =
+      /\.wa(?:v|ve)$/i.test(file.name || "") ||
+      /wav|wave/i.test(file.type || "") ||
+      (await blobLooksLikeWav(file));
+
+    if (!wav && !isAcceptableAudioPick(file)) {
+      setError("Choisissez un fichier audio (wav, mp3, m4a, ogg, webm…).");
       return;
     }
+
+    const label =
+      file.name?.trim() ||
+      (wav ? "audio.wav" : "audio");
+    const ensuredName =
+      wav && !/\.wa(?:v|ve)$/i.test(label) ? `${label}.wav` : label;
+
     setError(null);
-    setFileName(file.name || "audio");
-    onAudio(file, { source: "upload", fileName: file.name || undefined });
+    setFileName(ensuredName);
+    onAudio(file, { source: "upload", fileName: ensuredName });
   }
 
   return (
@@ -62,18 +74,21 @@ export function ImportPanel({ busy, onAudio }: Props) {
         <span className="import-file-copy">
           <span className="import-hero-label">Choisir un fichier audio</span>
           <span className="import-hero-hint">
-            Export Plaud, téléphone… Les gros fichiers sont découpés
+            WAV, mp3, m4a, export Plaud… Les gros fichiers sont découpés
             automatiquement.
           </span>
         </span>
       </button>
 
+      {/* WAV MIMEs first: iOS « audio/* » alone often hides .wav in Fichiers. */}
       <input
         ref={fileRef}
         type="file"
-        accept="audio/*,.webm,.mp3,.m4a,.wav,.ogg,.opus,.flac,.aac,.caf,.aiff,.aif,.amr"
+        accept="audio/wav,audio/x-wav,audio/wave,.wav,.wave,audio/mpeg,audio/mp4,audio/x-m4a,audio/*,.mp3,.m4a,.ogg,.opus,.webm,.flac,.aac,.caf,.aiff,.aif,.amr"
         hidden
-        onChange={onFileChange}
+        onChange={(ev) => {
+          void onFileChange(ev);
+        }}
       />
 
       {fileName && !busy ? (

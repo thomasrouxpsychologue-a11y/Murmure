@@ -8,8 +8,8 @@ import { EntryDetail } from "./EntryDetail";
 import { materializeAudioFile, displayTitleFromFileName } from "../lib/audio-file";
 import {
   prepareClientWhisperParts,
+  shouldClientSplit,
   UPLOAD_MAX_BYTES,
-  WHISPER_CHUNK_BYTES,
 } from "../lib/client-audio-chunk";
 import {
   defaultTitle,
@@ -73,10 +73,13 @@ export function AppShell() {
         detail?: string;
       };
     } catch {
+      const gateway = res.status === 502 || res.status === 504 || res.status === 524;
       throw new Error(
         res.ok
           ? "Réponse serveur illisible."
-          : `Serveur indisponible (${res.status}). Réessayez ; si ça continue, le plantage a lieu avant la réponse JSON.`,
+          : gateway
+            ? `Serveur indisponible (${res.status}). Nouvel essai avec découpage plus court…`
+            : `Serveur indisponible (${res.status}). Réessayez dans un moment.`,
       );
     }
     if (!res.ok) {
@@ -104,18 +107,18 @@ export function AppShell() {
         );
       }
 
-      const large = blob.size > WHISPER_CHUNK_BYTES;
+      const split = await shouldClientSplit(blob);
       setImportPhase({
         kind: "verify",
         fileName: label,
-        note: large
-          ? "Fichier volumineux : découpage automatique en cours…"
+        note: split
+          ? "Fichier long ou volumineux : découpage automatique…"
           : undefined,
       });
 
       let parts: File[] = [];
       let clientChunked = false;
-      if (large) {
+      if (split) {
         try {
           const prepared = await prepareClientWhisperParts(blob, meta.fileName);
           parts = prepared.parts;
@@ -128,30 +131,65 @@ export function AppShell() {
         parts = [await materializeAudioFile(blob, meta.fileName)];
       }
 
-      const texts: string[] = [];
-      let demoMode = false;
-      let demoMessage: string | undefined;
-      let serverChunked = false;
-      let serverParts = parts.length;
+      async function transcribeParts(list: File[], chunkingHint: boolean) {
+        const texts: string[] = [];
+        let demoMode = false;
+        let demoMessage: string | undefined;
+        let serverChunked = false;
+        let serverParts = list.length;
 
-      for (let i = 0; i < parts.length; i++) {
-        const part = parts[i]!;
-        setImportPhase({
-          kind: "transcribe",
-          fileName: label,
-          part: parts.length > 1 ? i + 1 : undefined,
-          parts: parts.length > 1 ? parts.length : undefined,
-          chunking: large && parts.length === 1,
-        });
-        const data = await postTranscribe(part);
-        texts.push(data.text);
-        if (data.demoMode) {
-          demoMode = true;
-          demoMessage = data.message;
+        for (let i = 0; i < list.length; i++) {
+          const part = list[i]!;
+          setImportPhase({
+            kind: "transcribe",
+            fileName: label,
+            part: list.length > 1 ? i + 1 : undefined,
+            parts: list.length > 1 ? list.length : undefined,
+            chunking: chunkingHint && list.length === 1,
+          });
+          const data = await postTranscribe(part);
+          texts.push(data.text);
+          if (data.demoMode) {
+            demoMode = true;
+            demoMessage = data.message;
+          }
+          if (data.chunked) serverChunked = true;
+          if (data.parts && data.parts > serverParts) serverParts = data.parts;
         }
-        if (data.chunked) serverChunked = true;
-        if (data.parts && data.parts > serverParts) serverParts = data.parts;
+        return { texts, demoMode, demoMessage, serverChunked, serverParts };
       }
+
+      let result: Awaited<ReturnType<typeof transcribeParts>>;
+      try {
+        result = await transcribeParts(parts, split);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        // Opaque host 502: force short Web Audio slices and retry once.
+        if (/Serveur indisponible \(50[24]\)|Nouvel essai avec découpage/i.test(msg)) {
+          setImportPhase({
+            kind: "verify",
+            fileName: label,
+            note: "Nouvel essai : découpage plus court sur l’appareil…",
+          });
+          let prepared;
+          try {
+            prepared = await prepareClientWhisperParts(blob, meta.fileName, {
+              force: true,
+            });
+          } catch {
+            throw new Error(
+              "Impossible de découper cet audio sur l’appareil. Réessayez avec un fichier plus court (mp3 / wav).",
+            );
+          }
+          parts = prepared.parts;
+          clientChunked = prepared.chunked || parts.length > 1;
+          result = await transcribeParts(parts, true);
+        } else {
+          throw err;
+        }
+      }
+
+      const { texts, demoMode, demoMessage, serverChunked, serverParts } = result;
 
       const fullText = texts.filter(Boolean).join("\n\n").trim();
       if (!fullText) {

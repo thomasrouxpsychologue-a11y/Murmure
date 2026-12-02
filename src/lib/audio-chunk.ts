@@ -5,11 +5,15 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { extensionFromName, mimeForAudio, safeAudioFileName } from "./audio-file";
 import {
+  CLIENT_CHUNK_BYTES,
+  LONG_AUDIO_SECONDS,
   SEGMENT_SECONDS,
   WHISPER_CHUNK_BYTES,
 } from "./audio-limits";
 
 export {
+  CLIENT_CHUNK_BYTES,
+  LONG_AUDIO_SECONDS,
   SEGMENT_SECONDS,
   UPLOAD_MAX_BYTES,
   WHISPER_CHUNK_BYTES,
@@ -32,6 +36,28 @@ export async function hasFfmpeg(): Promise<boolean> {
 
 function isWavLike(name: string, type: string): boolean {
   return /\.wav$/i.test(name) || type.includes("wav") || type.includes("wave");
+}
+
+async function probeDurationSeconds(inputPath: string): Promise<number | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        inputPath,
+      ],
+      { timeout: 30_000 },
+    );
+    const n = Number.parseFloat(String(stdout).trim());
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Split a PCM WAV by byte budget; rewrite headers for each part. */
@@ -118,15 +144,34 @@ async function chunkWithFfmpeg(file: File): Promise<File[]> {
   }
 }
 
+async function shouldSplit(file: File): Promise<boolean> {
+  if (file.size > CLIENT_CHUNK_BYTES) return true;
+  if (!(await hasFfmpeg())) return file.size > WHISPER_CHUNK_BYTES;
+
+  const dir = await fs.mkdtemp(join(tmpdir(), "murmure-probe-"));
+  const ext = extensionFromName(file.name) || "bin";
+  const inputPath = join(dir, `probe.${ext}`);
+  try {
+    const bytes = Buffer.from(await file.arrayBuffer());
+    await fs.writeFile(inputPath, bytes);
+    const duration = await probeDurationSeconds(inputPath);
+    if (duration != null && duration > LONG_AUDIO_SECONDS) return true;
+    return file.size > WHISPER_CHUNK_BYTES;
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 /**
- * Returns one or more files under Whisper size. Prefer ffmpeg; WAV has a pure JS fallback.
+ * Returns one or more short files for Whisper.
+ * Splits by size OR duration (long Plaud mp3s crash the host on a single call).
  */
 export async function prepareWhisperParts(file: File): Promise<{
   parts: File[];
   chunked: boolean;
   method: "none" | "ffmpeg" | "wav";
 }> {
-  if (file.size <= WHISPER_CHUNK_BYTES) {
+  if (!(await shouldSplit(file))) {
     return { parts: [file], chunked: false, method: "none" };
   }
 
@@ -139,7 +184,7 @@ export async function prepareWhisperParts(file: File): Promise<{
   const type = mimeForAudio(name, file.type);
   if (isWavLike(name, type)) {
     const buf = Buffer.from(await file.arrayBuffer());
-    const chunks = chunkWavBuffer(buf, WHISPER_CHUNK_BYTES);
+    const chunks = chunkWavBuffer(buf, Math.min(WHISPER_CHUNK_BYTES, CLIENT_CHUNK_BYTES));
     const parts = chunks.map(
       (c, i) =>
         new File([new Uint8Array(c)], `part-${String(i + 1).padStart(3, "0")}.wav`, {
@@ -147,6 +192,11 @@ export async function prepareWhisperParts(file: File): Promise<{
         }),
     );
     return { parts, chunked: parts.length > 1, method: "wav" };
+  }
+
+  // No ffmpeg + compressed audio: still try single shot if under hard Whisper size.
+  if (file.size <= WHISPER_CHUNK_BYTES) {
+    return { parts: [file], chunked: false, method: "none" };
   }
 
   throw new Error(
