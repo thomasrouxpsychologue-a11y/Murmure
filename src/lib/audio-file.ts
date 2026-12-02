@@ -37,10 +37,10 @@ export function extensionFromName(name: string | undefined | null): string {
 
 export function extensionFromMime(mime: string | undefined | null): string {
   const t = (mime ?? "").toLowerCase().split(";")[0]?.trim() ?? "";
+  if (t.includes("wav") || t.includes("wave")) return "wav";
   if (t.includes("mpeg") || t.includes("mp3")) return "mp3";
   if (t.includes("mp4") || t.includes("m4a") || t.includes("aac")) return "m4a";
   if (t.includes("ogg") || t.includes("opus")) return "ogg";
-  if (t.includes("wav") || t.includes("wave")) return "wav";
   if (t.includes("flac")) return "flac";
   if (t.includes("webm")) return "webm";
   if (t.includes("caf")) return "caf";
@@ -48,6 +48,31 @@ export function extensionFromMime(mime: string | undefined | null): string {
   if (t.includes("amr")) return "amr";
   if (t.includes("3gpp") || t.includes("3gp")) return "3gp";
   return "";
+}
+
+/** True when the first bytes are a RIFF/WAVE header (Plaud / iOS often omit type). */
+export function isRiffWaveHeader(bytes: ArrayBuffer | Uint8Array): boolean {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (u8.length < 12) return false;
+  return (
+    u8[0] === 0x52 &&
+    u8[1] === 0x49 &&
+    u8[2] === 0x46 &&
+    u8[3] === 0x46 &&
+    u8[8] === 0x57 &&
+    u8[9] === 0x41 &&
+    u8[10] === 0x56 &&
+    u8[11] === 0x45
+  );
+}
+
+export async function blobLooksLikeWav(blob: Blob): Promise<boolean> {
+  try {
+    const head = await blob.slice(0, 12).arrayBuffer();
+    return isRiffWaveHeader(head);
+  } catch {
+    return false;
+  }
 }
 
 /** Keep human title (accents, spaces, apostrophes); strip only a known audio extension. */
@@ -84,23 +109,35 @@ export function mimeForAudio(
   mime: string | undefined | null,
 ): string {
   const raw = (mime ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  // Whisper + Safari: always normalize wav variants to audio/wav.
+  if (raw.includes("wav") || raw.includes("wave") || /\.wa(?:v|ve)$/i.test(name ?? "")) {
+    return "audio/wav";
+  }
   if (raw.startsWith("audio/")) return raw;
   if (raw === "video/mp4" || raw === "video/quicktime") return "audio/mp4";
   const ext = resolveAudioExt(name, mime);
   return EXT_MIME[ext] ?? "audio/wav";
 }
 
-/** True unless the browser clearly tagged a non-audio type. */
+function isWavNameOrMime(name: string, mime: string): boolean {
+  if (/\.wa(?:v|ve)$/i.test(name)) return true;
+  const t = mime.toLowerCase();
+  return t.includes("wav") || t.includes("wave");
+}
+
+/** True unless the browser clearly tagged a non-audio type. WAV always OK. */
 export function isAcceptableAudioPick(file: File): boolean {
   if (!file || file.size <= 0) return false;
+  const name = file.name || "";
   const t = (file.type || "").toLowerCase().split(";")[0]?.trim() ?? "";
+  if (isWavNameOrMime(name, t)) return true;
   if (t.startsWith("audio/")) return true;
   if (t === "video/mp4" || t === "video/quicktime") return true;
   if (t.startsWith("image/") || t.startsWith("text/") || t.includes("pdf") || t.includes("zip")) {
     return false;
   }
   if (!t || t === "application/octet-stream") return true;
-  if (EXT_RE.test(file.name || "")) return true;
+  if (EXT_RE.test(name)) return true;
   return false;
 }
 
@@ -132,12 +169,10 @@ export async function materializeAudioFile(
   blob: Blob,
   rawName?: string | null,
 ): Promise<File> {
-  const original =
+  let original =
     rawName ||
     (blob instanceof File && blob.name ? blob.name : null) ||
     "note";
-  const name = safeAudioFileName(original, blob.type);
-  const type = mimeForAudio(original, blob.type);
   try {
     const buf = await blob.arrayBuffer();
     if (!buf.byteLength) {
@@ -145,6 +180,13 @@ export async function materializeAudioFile(
     }
     // Detach from the source buffer (important for request body streams).
     const copy = buf.slice(0);
+    // Force .wav when the payload is RIFF/WAVE (even without extension / wrong MIME).
+    if (isRiffWaveHeader(copy)) {
+      original = /\.wa(?:v|ve)$/i.test(original) ? original : `${original}.wav`;
+      return makeFile([copy], "audio.wav", "audio/wav");
+    }
+    const name = safeAudioFileName(original, blob.type);
+    const type = mimeForAudio(original, blob.type);
     return makeFile([copy], name, type);
   } catch {
     return makeFile([blob], "audio.wav", "audio/wav");
