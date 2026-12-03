@@ -142,16 +142,18 @@ async function splitViaWebAudio(
 }
 
 /**
- * Découpe uniquement les fichiers > 25 Mo (parts ~8 Mo).
- * Ne jamais éclater un petit fichier (ex. 1,5 Mo) en dizaines de parts WAV.
- * `force` n’autorise le découpage que si la taille dépasse encore le seuil.
+ * Découpe si fichier > 25 Mo (parts ~8 Mo).
+ * Avec `force: true` (retry après 413 / trop lourd) : découpe même sous 25 Mo
+ * pour que l’essai par découpage démarre réellement.
+ * Sans force, les petits fichiers restent en un seul envoi.
  */
 export async function prepareClientWhisperParts(
   blob: Blob,
   fileName?: string,
   opts?: { force?: boolean; partBytes?: number },
 ): Promise<ClientChunkResult> {
-  const partBytes = Math.max(
+  const force = Boolean(opts?.force);
+  let partBytes = Math.max(
     1024 * 1024,
     Math.min(opts?.partBytes ?? CHUNK_PART_BYTES, WHISPER_MAX_BYTES),
   );
@@ -163,9 +165,20 @@ export async function prepareClientWhisperParts(
           type: blob.type || "application/octet-stream",
         });
 
-  // Small files: always one shot — even on "force" retry (évite 1,5 Mo → 15 parts).
-  if (blob.size <= SPLIT_THRESHOLD_BYTES) {
+  // Normal path: ≤ 25 Mo = one shot (évite 1,5 Mo → 15 parts).
+  if (!force && blob.size <= SPLIT_THRESHOLD_BYTES) {
     return { parts: [asFile()], chunked: false, method: "none" };
+  }
+
+  // Tiny files: never explode into many WAV parts.
+  if (blob.size <= 2 * 1024 * 1024) {
+    return { parts: [asFile()], chunked: false, method: "none" };
+  }
+
+  // Force after 413: if the file itself is ≤ target part size, shrink the
+  // budget so WAV/size-based split actually yields ≥ 2 parts.
+  if (force && blob.size <= partBytes) {
+    partBytes = Math.max(1024 * 1024, Math.floor(blob.size / 2));
   }
 
   const looksWav =
