@@ -394,13 +394,27 @@ export function AppShell() {
           // optional
         }
 
-        async function forceSplitAndTranscribe(partBytes: number) {
+        async function forceSplitAndTranscribe(partBytes: number, note: string) {
+          setImportPhase({
+            kind: "raw",
+            fileName: label,
+            progress: true,
+            note,
+          });
+          announceStepDone(
+            "Échec envoi unique — démarrage du découpage automatique…",
+          );
           const prepared = await prepareClientWhisperParts(blob, meta.fileName, {
             force: true,
             partBytes,
           });
+          if (!prepared.chunked || prepared.parts.length < 2) {
+            throw new Error(
+              "Découpage impossible sur ce fichier. Réessayez en WAV, ou un export plus léger.",
+            );
+          }
           parts = prepared.parts;
-          clientChunked = prepared.chunked || parts.length > 1;
+          clientChunked = true;
           const nextJobId = newId();
           try {
             await clearImportJob(jobId);
@@ -418,10 +432,18 @@ export function AppShell() {
           } catch {
             // ignore
           }
+          setImportPhase({
+            kind: "raw",
+            fileName: label,
+            progress: true,
+            part: 1,
+            parts: parts.length,
+            note: `Découpage OK — ${parts.length} parties (~${Math.round(partBytes / (1024 * 1024))} Mo)…`,
+          });
           await runTranscriptionJob({
             label,
             parts,
-            clientChunked,
+            clientChunked: true,
             durationMs: meta.durationMs,
             fileName: meta.fileName,
             jobId: nextJobId,
@@ -441,14 +463,41 @@ export function AppShell() {
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : "";
+          // 413 / trop lourd → always auto-split (even if original ≤ 25 Mo).
+          const needsSplit =
+            /413|trop lourd|découpage|Payload Too Large|too large/i.test(msg);
           const retriable =
+            needsSplit ||
             isTransientNetworkError(err) ||
-            /Serveur indisponible \(50[24]\)|413|timeout|trop longue|Load failed/i.test(
+            /Serveur indisponible \(50[24]\)|timeout|trop longue|Load failed/i.test(
               msg,
             );
           if (!retriable) throw err;
 
-          if (blob.size <= WHISPER_MAX_BYTES) {
+          if (needsSplit) {
+            try {
+              await forceSplitAndTranscribe(
+                CHUNK_PART_BYTES,
+                "Fichier trop lourd — découpage automatique en ~8 Mo…",
+              );
+            } catch (err2) {
+              if (
+                !(
+                  isTransientNetworkError(err2) ||
+                  /413|timeout|trop|Load failed|50[24]|découpage/i.test(
+                    err2 instanceof Error ? err2.message : "",
+                  )
+                )
+              ) {
+                throw err2;
+              }
+              await forceSplitAndTranscribe(
+                CHUNK_RETRY_BYTES,
+                "Nouvel essai — découpage plus fin (~4 Mo)…",
+              );
+            }
+          } else if (blob.size <= WHISPER_MAX_BYTES) {
+            // Transient network on a small file: one simple retry, no split.
             parts = [await materializeAudioFile(blob, meta.fileName)];
             const retryId = newId();
             try {
@@ -477,7 +526,10 @@ export function AppShell() {
             });
           } else {
             try {
-              await forceSplitAndTranscribe(CHUNK_PART_BYTES);
+              await forceSplitAndTranscribe(
+                CHUNK_PART_BYTES,
+                "Nouvel essai — découpage ~8 Mo…",
+              );
             } catch (err2) {
               if (
                 !(
@@ -489,7 +541,10 @@ export function AppShell() {
               ) {
                 throw err2;
               }
-              await forceSplitAndTranscribe(CHUNK_RETRY_BYTES);
+              await forceSplitAndTranscribe(
+                CHUNK_RETRY_BYTES,
+                "Dernier essai — découpage ~4 Mo…",
+              );
             }
           }
         }
