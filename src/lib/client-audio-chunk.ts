@@ -78,7 +78,7 @@ export function encodeWavSlice(
   return new Blob([ab], { type: "audio/wav" });
 }
 
-/** Split when the file exceeds the piece budget — any larger size is OK. */
+/** Split whenever the file is larger than one safe piece (~4 Mo). */
 export async function shouldClientSplit(blob: Blob): Promise<boolean> {
   return blob.size > SPLIT_THRESHOLD_BYTES;
 }
@@ -142,10 +142,9 @@ async function splitViaWebAudio(
 }
 
 /**
- * Découpe si fichier > 25 Mo (parts ~8 Mo).
- * Avec `force: true` (retry après 413 / trop lourd) : découpe même sous 25 Mo
- * pour que l’essai par découpage démarre réellement.
- * Sans force, les petits fichiers restent en un seul envoi.
+ * Découpe systématiquement dès que le fichier dépasse une part (~4 Mo).
+ * `force: true` (retry 413) réduit encore la taille de part si besoin.
+ * Les tout petits fichiers (≤ taille de part) restent en un seul envoi.
  */
 export async function prepareClientWhisperParts(
   blob: Blob,
@@ -165,20 +164,19 @@ export async function prepareClientWhisperParts(
           type: blob.type || "application/octet-stream",
         });
 
-  // Normal path: ≤ 25 Mo = one shot (évite 1,5 Mo → 15 parts).
-  if (!force && blob.size <= SPLIT_THRESHOLD_BYTES) {
+  // One shot only when already smaller than (or equal to) a safe part.
+  if (blob.size <= partBytes && !force) {
     return { parts: [asFile()], chunked: false, method: "none" };
   }
 
-  // Tiny files: never explode into many WAV parts.
-  if (blob.size <= 2 * 1024 * 1024) {
-    return { parts: [asFile()], chunked: false, method: "none" };
-  }
-
-  // Force after 413: if the file itself is ≤ target part size, shrink the
-  // budget so WAV/size-based split actually yields ≥ 2 parts.
+  // Force after 413: shrink budget so we actually get ≥ 2 parts.
   if (force && blob.size <= partBytes) {
+    if (blob.size <= 1024 * 1024) {
+      return { parts: [asFile()], chunked: false, method: "none" };
+    }
     partBytes = Math.max(1024 * 1024, Math.floor(blob.size / 2));
+  } else if (blob.size <= partBytes) {
+    return { parts: [asFile()], chunked: false, method: "none" };
   }
 
   const looksWav =

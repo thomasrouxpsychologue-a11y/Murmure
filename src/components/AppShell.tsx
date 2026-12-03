@@ -478,7 +478,7 @@ export function AppShell() {
             try {
               await forceSplitAndTranscribe(
                 CHUNK_PART_BYTES,
-                "Fichier trop lourd — découpage automatique en ~8 Mo…",
+                "Fichier trop lourd — découpage automatique en ~4 Mo…",
               );
             } catch (err2) {
               if (
@@ -493,7 +493,7 @@ export function AppShell() {
               }
               await forceSplitAndTranscribe(
                 CHUNK_RETRY_BYTES,
-                "Nouvel essai — découpage plus fin (~4 Mo)…",
+                "Nouvel essai — découpage plus fin (~2 Mo)…",
               );
             }
           } else if (blob.size <= WHISPER_MAX_BYTES) {
@@ -528,7 +528,7 @@ export function AppShell() {
             try {
               await forceSplitAndTranscribe(
                 CHUNK_PART_BYTES,
-                "Nouvel essai — découpage ~8 Mo…",
+                "Nouvel essai — découpage ~4 Mo…",
               );
             } catch (err2) {
               if (
@@ -543,7 +543,7 @@ export function AppShell() {
               }
               await forceSplitAndTranscribe(
                 CHUNK_RETRY_BYTES,
-                "Dernier essai — découpage ~4 Mo…",
+                "Dernier essai — découpage ~2 Mo…",
               );
             }
           }

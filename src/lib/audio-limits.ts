@@ -1,17 +1,14 @@
 /**
- * Do NOT split original files under this size (speed).
- * Aligns with Whisper’s hard cap — under 25 Mo = one shot.
+ * Split whenever the original file exceeds one part.
+ * Small pieces pass Whisper / gateway reliably (évite 413).
  */
-export const SPLIT_THRESHOLD_BYTES = 25 * 1024 * 1024;
+export const CHUNK_PART_BYTES = 4 * 1024 * 1024;
+/** Same as part size — always split above one piece. */
+export const SPLIT_THRESHOLD_BYTES = CHUNK_PART_BYTES;
 /** Whisper absolute max for a single API call. */
-export const WHISPER_MAX_BYTES = SPLIT_THRESHOLD_BYTES;
-/**
- * Size of each piece WHEN we split (fichier > 25 Mo).
- * 25 Mo était trop gros pour les morceaux.
- */
-export const CHUNK_PART_BYTES = 8 * 1024 * 1024;
-/** Smaller retry pieces only for oversized files that still fail. */
-export const CHUNK_RETRY_BYTES = 4 * 1024 * 1024;
+export const WHISPER_MAX_BYTES = 25 * 1024 * 1024;
+/** Smaller retry pieces if a part still fails (413 / trop lourd). */
+export const CHUNK_RETRY_BYTES = 2 * 1024 * 1024;
 /** @deprecated aliases */
 export const WHISPER_CHUNK_BYTES = CHUNK_PART_BYTES;
 export const CLIENT_CHUNK_BYTES = CHUNK_PART_BYTES;
