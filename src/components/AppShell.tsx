@@ -34,6 +34,7 @@ import { withIdbTimeout } from "../lib/idb-timeout";
 import {
   defaultTitle,
   deleteEntry,
+  getEntry,
   listEntries,
   saveEntry,
   searchEntries,
@@ -106,6 +107,8 @@ export function AppShell() {
   /** In-memory parts for mid-session pause — never reload IDB buffers on Safari. */
   const livePartsRef = useRef<File[] | null>(null);
   const liveJobRef = useRef<PersistedImportJob | null>(null);
+  /** Saved entry awaiting late voice diarization persistence. */
+  const pendingVoiceEntryRef = useRef<{ gen: number; entryId: string } | null>(null);
   const importPhaseRef = useRef<ImportPhase>({ kind: "idle" });
   importPhaseRef.current = importPhase;
   const [pendingResume, setPendingResume] = useState<PersistedImportJob | null>(
@@ -340,11 +343,34 @@ export function AppShell() {
         error?: string;
       }>(res, "Diarisation vocale impossible");
       if (!res.ok || !data.markdown?.trim()) return;
+      const markdown = data.markdown.trim();
       setDraft((prev) =>
         prev && !isImportStale(gen)
-          ? { ...prev, diarizationMd: data.markdown!.trim() }
+          ? { ...prev, diarizationMd: markdown }
           : prev,
       );
+      const pendingVoice = pendingVoiceEntryRef.current;
+      if (pendingVoice?.gen === gen) {
+        const entry = await withIdbTimeout(
+          () => getEntry(pendingVoice.entryId),
+          4000,
+          "getVoiceEntry",
+        );
+        if (entry) {
+          await withIdbTimeout(
+            () =>
+              saveEntry({
+                ...entry,
+                diarizationMd: markdown,
+                updatedAt: new Date().toISOString(),
+              }),
+            4000,
+            "saveVoiceEntry",
+          );
+          await refresh();
+        }
+        pendingVoiceEntryRef.current = null;
+      }
       setStatusMsg("Diarisation vocale prête (par interlocuteur).");
     } catch {
       // Non-blocking — raw text + CR stay usable.
@@ -368,6 +394,9 @@ export function AppShell() {
       audioMimeType: draft.audioMimeType,
     };
     await withIdbTimeout(() => saveEntry(entry), 4000, "saveRawEntry");
+    if (!draft.diarizationMd) {
+      pendingVoiceEntryRef.current = { gen: importGenRef.current, entryId: entry.id };
+    }
     if (draft.jobId) {
       try {
         await clearImportJob(draft.jobId);
@@ -1019,6 +1048,9 @@ export function AppShell() {
       audioMimeType: draft.audioMimeType,
     };
     await withIdbTimeout(() => saveEntry(entry), 4000, "saveEntry");
+    if (!draft.diarizationMd) {
+      pendingVoiceEntryRef.current = { gen: importGenRef.current, entryId: entry.id };
+    }
     if (draft.jobId) {
       try {
         await clearImportJob(draft.jobId);
@@ -1051,6 +1083,7 @@ export function AppShell() {
     resumingRef.current = false;
     livePartsRef.current = null;
     liveJobRef.current = null;
+    pendingVoiceEntryRef.current = null;
     setPendingResume(null);
     setWriteBusy(false);
     setDraft(null);
