@@ -126,7 +126,8 @@ function mixdownResampleTo16k(
   return out;
 }
 
-function isLikelyCompressedAudio(name: string, type: string): boolean {
+/** MP3/M4A/ogg/webm/… — Safari must not decode these via Web Audio for large files. */
+export function isLikelyCompressedAudio(name: string, type: string): boolean {
   return (
     /\.(mp3|mpeg|m4a|mp4|aac|ogg|opus|webm|flac|caf)$/i.test(name) ||
     /mpeg|mp3|mp4|m4a|aac|ogg|opus|webm|flac|caf/i.test(type)
