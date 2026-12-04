@@ -25,12 +25,16 @@ export async function withScreenWakeLock<T>(fn: () => Promise<T>): Promise<T> {
 
   await acquire();
 
+  // Debounce re-acquire — Safari fires visibility/pageshow in bursts.
+  let acquireTimer: ReturnType<typeof setTimeout> | null = null;
   const onVisibility = () => {
-    if (document.visibilityState === "visible") {
-      if (!lock || lock.released) {
-        void acquire();
-      }
-    }
+    if (document.visibilityState !== "visible") return;
+    if (lock && !lock.released) return;
+    if (acquireTimer) clearTimeout(acquireTimer);
+    acquireTimer = setTimeout(() => {
+      acquireTimer = null;
+      void acquire();
+    }, 250);
   };
   document.addEventListener("visibilitychange", onVisibility);
   window.addEventListener("pageshow", onVisibility);
@@ -46,6 +50,7 @@ export async function withScreenWakeLock<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } finally {
+    if (acquireTimer) clearTimeout(acquireTimer);
     document.removeEventListener("visibilitychange", onVisibility);
     window.removeEventListener("pageshow", onVisibility);
     document.removeEventListener("resume", onVisibility as EventListener);
