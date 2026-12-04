@@ -35,7 +35,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
   );
   const [reportMd, setReportMd] = useState(entry.reportMd ?? "");
   const [diarizationMd, setDiarizationMd] = useState(entry.diarizationMd ?? "");
-  const [showRaw, setShowRaw] = useState(!entry.reportMd);
+  const [showRaw, setShowRaw] = useState(true);
   const [showDiarization, setShowDiarization] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
