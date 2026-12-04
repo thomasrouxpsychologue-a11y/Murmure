@@ -57,6 +57,7 @@ async function chunkWithFfmpeg(file: File): Promise<File[]> {
     const bytes = Buffer.from(await file.arrayBuffer());
     await fs.writeFile(inputPath, bytes);
 
+    // Target ~CHUNK_PART size: mono 16 kHz @ 64 kbps, short segments.
     const pattern = join(dir, "part-%03d.mp3");
     await execFileAsync(
       "ffmpeg",
@@ -70,8 +71,8 @@ async function chunkWithFfmpeg(file: File): Promise<File[]> {
         "16000",
         "-c:a",
         "libmp3lame",
-        "-q:a",
-        "5",
+        "-b:a",
+        "64k",
         "-f",
         "segment",
         "-segment_time",

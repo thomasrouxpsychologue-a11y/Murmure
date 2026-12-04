@@ -16,7 +16,10 @@ export const CLIENT_CHUNK_BYTES = CHUNK_PART_BYTES;
 export const REQUEST_MAX_BYTES = WHISPER_MAX_BYTES;
 /** Hard limit for the original file (will be split into many parts). */
 export const UPLOAD_MAX_BYTES = 2 * 1024 * 1024 * 1024;
-/** Target seconds per segment when splitting oversized files. */
-export const SEGMENT_SECONDS = 4 * 60;
+/**
+ * FFmpeg segment length for compressed audio.
+ * ~2 Mo @ ~64 kbps mono ≈ 250 s — use 90 s for VBR headroom / gateway.
+ */
+export const SEGMENT_SECONDS = 90;
 /** @deprecated — never split by duration alone (causait 1,5 Mo → 15 parts). */
 export const LONG_AUDIO_SECONDS = Number.POSITIVE_INFINITY;
