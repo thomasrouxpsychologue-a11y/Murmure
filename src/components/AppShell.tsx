@@ -19,7 +19,8 @@ import {
 import {
   clearAllImportJobs,
   clearImportJob,
-  loadActiveImportJob,
+  loadImportJobParts,
+  peekActiveImportJob,
   saveImportJob,
   updateImportJobProgress,
   type PersistedImportJob,
@@ -91,8 +92,14 @@ export function AppShell() {
   const resumeStarted = useRef(false);
   const busyRef = useRef(false);
   const resumingRef = useRef(false);
+  /** In-memory parts for mid-session pause — never reload IDB buffers on Safari. */
+  const livePartsRef = useRef<File[] | null>(null);
+  const liveJobRef = useRef<PersistedImportJob | null>(null);
   const importPhaseRef = useRef<ImportPhase>({ kind: "idle" });
   importPhaseRef.current = importPhase;
+  const [pendingResume, setPendingResume] = useState<PersistedImportJob | null>(
+    null,
+  );
 
   function announceStepDone(message: string) {
     setCompletedNotice(message);
@@ -105,7 +112,7 @@ export function AppShell() {
   }, []);
 
   useEffect(() => {
-    void refresh();
+    void refresh().catch(() => undefined);
     void fetch("/api/status", { cache: "no-store" })
       .then((r) => r.json())
       .then((d: StatusResponse) => setApiStatus(d))
@@ -236,6 +243,9 @@ export function AppShell() {
       jobId: opts.jobId,
     };
     setDraft(next);
+    livePartsRef.current = null;
+    liveJobRef.current = null;
+    setPendingResume(null);
     setImportPhase({
       kind: "plan",
       fileName: opts.label,
@@ -254,7 +264,12 @@ export function AppShell() {
     fileName?: string;
     jobId: string;
     initialTexts?: string[];
+    /** Index into `parts` to start from (usually 0). */
     startIndex?: number;
+    /** Absolute part offset already done (for resume + progress UI). */
+    progressOffset?: number;
+    /** Absolute total parts for UI (defaults to parts.length). */
+    progressTotal?: number;
     splitHint?: boolean;
   }) {
     const {
@@ -265,21 +280,26 @@ export function AppShell() {
       jobId,
       initialTexts = [],
       startIndex = 0,
+      progressOffset = 0,
+      progressTotal = parts.length,
       splitHint = false,
     } = opts;
 
     const texts = initialTexts.slice();
     let demoMode = false;
     let demoMessage: string | undefined;
+    // Remaining parts only — mid-session unpause reuses this without IDB.
+    livePartsRef.current = parts.slice(startIndex);
 
     for (let i = startIndex; i < parts.length; i++) {
       const part = parts[i]!;
+      const absIndex = progressOffset + i;
       setImportPhase({
         kind: "raw",
         fileName: label,
         progress: true,
-        part: parts.length > 1 ? i + 1 : undefined,
-        parts: parts.length > 1 ? parts.length : undefined,
+        part: progressTotal > 1 ? absIndex + 1 : undefined,
+        parts: progressTotal > 1 ? progressTotal : undefined,
         note:
           splitHint && parts.length === 1
             ? "Découpage puis retranscription…"
@@ -295,12 +315,23 @@ export function AppShell() {
       try {
         await updateImportJobProgress(jobId, {
           texts: texts.slice(),
-          nextIndex: i + 1,
+          nextIndex: absIndex + 1,
           demoMode,
           demoMessage,
         });
       } catch {
         // best-effort
+      }
+      // Drop finished part from the in-memory remaining list (Safari RAM).
+      livePartsRef.current = parts.slice(i + 1);
+      if (liveJobRef.current?.id === jobId) {
+        liveJobRef.current = {
+          ...liveJobRef.current,
+          texts: texts.slice(),
+          nextIndex: absIndex + 1,
+          demoMode,
+          demoMessage,
+        };
       }
     }
 
@@ -332,6 +363,9 @@ export function AppShell() {
       // ignore
     }
     resumingRef.current = false;
+    livePartsRef.current = null;
+    liveJobRef.current = null;
+    setPendingResume(null);
     setDraft(null);
     setBusy(true);
     busyRef.current = true;
@@ -393,6 +427,7 @@ export function AppShell() {
         } catch {
           // optional
         }
+        liveJobRef.current = job;
 
         async function forceSplitAndTranscribe(partBytes: number, note: string) {
           setImportPhase({
@@ -416,22 +451,22 @@ export function AppShell() {
           parts = prepared.parts;
           clientChunked = true;
           const nextJobId = newId();
+          const nextJob: PersistedImportJob = {
+            ...job,
+            id: nextJobId,
+            texts: [],
+            nextIndex: 0,
+            totalParts: parts.length,
+            updatedAt: new Date().toISOString(),
+          };
           try {
             await clearImportJob(jobId);
-            await saveImportJob(
-              {
-                ...job,
-                id: nextJobId,
-                texts: [],
-                nextIndex: 0,
-                totalParts: parts.length,
-                updatedAt: new Date().toISOString(),
-              },
-              parts,
-            );
+            await saveImportJob(nextJob, parts);
           } catch {
             // ignore
           }
+          liveJobRef.current = nextJob;
+          livePartsRef.current = parts;
           setImportPhase({
             kind: "raw",
             fileName: label,
@@ -689,6 +724,9 @@ export function AppShell() {
     setBusy(false);
     busyRef.current = false;
     resumingRef.current = false;
+    livePartsRef.current = null;
+    liveJobRef.current = null;
+    setPendingResume(null);
     setWriteBusy(false);
     setDraft(null);
     setImportPhase({ kind: "idle" });
@@ -696,87 +734,118 @@ export function AppShell() {
     setStatusMsg("Annulé — recommencez à l’étape 1 (choix du fichier).");
   }
 
-  useEffect(() => {
-    const resume = async (reason: "mount" | "unpause") => {
-      if (busyRef.current || resumingRef.current) return;
-      let loaded: Awaited<ReturnType<typeof loadActiveImportJob>> = null;
+  async function startResumeFromJob(
+    job: PersistedImportJob,
+    partsOverride?: File[],
+  ) {
+    if (busyRef.current || resumingRef.current) return;
+    resumingRef.current = true;
+    setPendingResume(null);
+    setBusy(true);
+    busyRef.current = true;
+    setView("home");
+    setImportPhase({
+      kind: "raw",
+      fileName: job.fileName,
+      progress: true,
+      part: job.totalParts > 1 ? job.nextIndex + 1 : undefined,
+      parts: job.totalParts > 1 ? job.totalParts : undefined,
+      note: "Reprise de la retranscription…",
+    });
+
+    await withScreenWakeLock(async () => {
       try {
-        loaded = await loadActiveImportJob();
-      } catch {
-        return;
-      }
-      if (!loaded) return;
-      if (busyRef.current || resumingRef.current) return;
-      if (reason === "unpause") {
-        const phase = importPhaseRef.current;
-        const paused = phase.kind === "raw" && phase.background === true;
-        if (!paused) return;
-      }
-
-      const { job, parts } = loaded;
-      resumingRef.current = true;
-      setBusy(true);
-      busyRef.current = true;
-      setView("home");
-      setImportPhase({
-        kind: "raw",
-        fileName: job.fileName,
-        progress: true,
-        part: job.totalParts > 1 ? job.nextIndex + 1 : undefined,
-        parts: job.totalParts > 1 ? job.totalParts : undefined,
-        note: "Reprise de la retranscription…",
-      });
-
-      await withScreenWakeLock(async () => {
-        try {
-          await runTranscriptionJob({
-            label: job.fileName,
-            parts,
-            clientChunked: job.totalParts > 1,
-            durationMs: job.durationMs,
-            fileName: job.fileName,
-            jobId: job.id,
-            initialTexts: job.texts,
-            startIndex: job.nextIndex,
-            splitHint: job.totalParts > 1,
-          });
-        } catch (err) {
-          if (isTransientNetworkError(err)) {
-            setImportPhase({
-              kind: "raw",
-              fileName: job.fileName,
-              progress: true,
-              background: true,
-              note: "Toujours en pause — ou Annuler.",
-            });
-          } else {
-            try {
-              await clearImportJob(job.id);
-            } catch {
-              // ignore
-            }
-            setImportPhase({
-              kind: "error",
-              fileName: job.fileName,
-              reason: err instanceof Error ? err.message : "Erreur inattendue.",
-            });
-          }
-        } finally {
-          if (importPhaseRef.current.kind !== "plan") {
-            setBusy(false);
-            busyRef.current = false;
-          }
-          resumingRef.current = false;
+        let parts = partsOverride ?? null;
+        if (!parts) {
+          // Only remaining parts — never getAll() on Safari.
+          parts = await loadImportJobParts(
+            job.id,
+            job.totalParts,
+            job.nextIndex,
+          );
         }
-      });
-    };
+        liveJobRef.current = job;
+        await runTranscriptionJob({
+          label: job.fileName,
+          parts,
+          clientChunked: job.totalParts > 1,
+          durationMs: job.durationMs,
+          fileName: job.fileName,
+          jobId: job.id,
+          initialTexts: job.texts,
+          startIndex: 0,
+          progressOffset: job.nextIndex,
+          progressTotal: job.totalParts,
+          splitHint: job.totalParts > 1,
+        });
+      } catch (err) {
+        if (isTransientNetworkError(err)) {
+          setImportPhase({
+            kind: "raw",
+            fileName: job.fileName,
+            progress: true,
+            background: true,
+            note: "Toujours en pause — ou Annuler.",
+          });
+        } else {
+          livePartsRef.current = null;
+          liveJobRef.current = null;
+          try {
+            await clearImportJob(job.id);
+          } catch {
+            // ignore
+          }
+          setImportPhase({
+            kind: "error",
+            fileName: job.fileName,
+            reason: err instanceof Error ? err.message : "Erreur inattendue.",
+          });
+        }
+      } finally {
+        if (importPhaseRef.current.kind !== "plan") {
+          setBusy(false);
+          busyRef.current = false;
+        }
+        resumingRef.current = false;
+      }
+    });
+  }
 
+  useEffect(() => {
+    // Cold start: peek metadata ONLY. Loading all audio parts into RAM
+    // crashes Safari iOS ("Un problème récurrent est survenu").
+    const peek = async () => {
+      try {
+        const job = await peekActiveImportJob();
+        if (job && !busyRef.current) setPendingResume(job);
+      } catch {
+        // IndexedDB unavailable (private mode) — ignore.
+      }
+    };
     if (!resumeStarted.current) {
       resumeStarted.current = true;
-      void resume("mount");
+      void peek();
     }
+
     const onVisible = () => {
-      if (document.visibilityState === "visible") void resume("unpause");
+      if (document.visibilityState !== "visible") return;
+      if (busyRef.current || resumingRef.current) return;
+      const phase = importPhaseRef.current;
+      const paused = phase.kind === "raw" && phase.background === true;
+      if (!paused) return;
+      const liveJob = liveJobRef.current;
+      const liveParts = livePartsRef.current;
+      // Mid-session: reuse remaining in-memory parts (no IDB reload — Safari OOM).
+      if (liveJob && liveParts?.length) {
+        void startResumeFromJob({ ...liveJob }, liveParts);
+        return;
+      }
+      // Cold / lost memory: offer button, do not auto-load buffers.
+      void peekActiveImportJob()
+        .then((job) => {
+          if (job) setPendingResume(job);
+        })
+        .catch(() => undefined);
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
@@ -881,6 +950,50 @@ export function AppShell() {
               phase={importPhase}
               completedNotice={completedNotice}
             />
+
+            {pendingResume && showFileStep && !busy ? (
+              <section
+                className="pipeline-panel"
+                aria-label="Reprendre une retranscription"
+              >
+                <p className="pipeline-step-label">Reprise en attente</p>
+                <p className="lede" style={{ marginTop: 0 }}>
+                  Retranscription interrompue : « {pendingResume.fileName} »
+                  {pendingResume.totalParts > 1
+                    ? ` (partie ${pendingResume.nextIndex + 1}/${pendingResume.totalParts})`
+                    : ""}
+                  . Sur Safari, la reprise se lance seulement si vous confirmez —
+                  pour éviter un plantage mémoire.
+                </p>
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: "0.6rem",
+                    marginTop: "0.75rem",
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="solid-btn"
+                    onClick={() => void startResumeFromJob(pendingResume)}
+                  >
+                    Reprendre
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={() => {
+                      const id = pendingResume.id;
+                      setPendingResume(null);
+                      void clearImportJob(id).catch(() => undefined);
+                    }}
+                  >
+                    Abandonner
+                  </button>
+                </div>
+              </section>
+            ) : null}
 
             {showFileStep ? (
               <ImportPanel
