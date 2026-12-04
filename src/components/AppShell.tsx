@@ -13,6 +13,7 @@ import {
   materializeAudioFile,
 } from "../lib/audio-file";
 import {
+  isLikelyCompressedAudio,
   prepareClientWhisperParts,
   shouldClientSplit,
   UPLOAD_MAX_BYTES,
@@ -139,14 +140,20 @@ export function AppShell() {
 
   async function postTranscribe(
     file: File,
-    opts?: { forceSplit?: boolean; segmentSeconds?: number },
+    opts?: { forceSplit?: boolean; segmentSeconds?: number; gen?: number },
   ): Promise<TranscribeResponse> {
-    // One materialize — retries reuse the same File (Safari RAM).
-    const upload = await materializeAudioFile(file, file.name);
+    // Prefer already-normalized File (avoid triple ArrayBuffer copy on Safari).
+    const upload =
+      file instanceof File && /^audio\./i.test(file.name)
+        ? file
+        : await materializeAudioFile(file, file.name);
     const name = upload.name || "audio.bin";
 
     return withBackgroundRetries(
       async () => {
+        if (opts?.gen != null && isImportStale(opts.gen)) {
+          throw new Error("Import annulé.");
+        }
         const form = new FormData();
         form.append("audio", upload);
         if (opts?.forceSplit) form.append("forceSplit", "1");
@@ -231,6 +238,7 @@ export function AppShell() {
       {
         maxAttempts: 8,
         onWaiting: ({ hidden }) => {
+          if (opts?.gen != null && isImportStale(opts.gen)) return;
           setImportPhase((prev) => {
             if (prev.kind !== "raw") {
               return {
@@ -267,7 +275,9 @@ export function AppShell() {
     fileName?: string;
     audioMimeType?: string;
     jobId?: string;
+    gen?: number;
   }) {
+    if (opts.gen != null && isImportStale(opts.gen)) return;
     const titleFromFile = displayTitleFromFileName(opts.fileName);
     const entryTitle = titleFromFile || defaultTitle(new Date());
     const next: Draft = {
@@ -309,6 +319,7 @@ export function AppShell() {
     /** Absolute total parts for UI (defaults to parts.length). */
     progressTotal?: number;
     splitHint?: boolean;
+    gen?: number;
   }) {
     const {
       label,
@@ -321,6 +332,7 @@ export function AppShell() {
       progressOffset = 0,
       progressTotal = parts.length,
       splitHint = false,
+      gen,
     } = opts;
 
     const texts = initialTexts.slice();
@@ -330,6 +342,9 @@ export function AppShell() {
     livePartsRef.current = parts.slice(startIndex);
 
     for (let i = startIndex; i < parts.length; i++) {
+      if (gen != null && isImportStale(gen)) {
+        throw new Error("Import annulé.");
+      }
       if (!busyRef.current && !resumingRef.current) {
         throw new Error("Import annulé.");
       }
@@ -347,7 +362,7 @@ export function AppShell() {
             : undefined,
       });
 
-      const data = await postTranscribe(part);
+      const data = await postTranscribe(part, { gen });
       texts.push(data.text);
       if (data.demoMode) {
         demoMode = true;
@@ -395,6 +410,7 @@ export function AppShell() {
       fileName,
       audioMimeType: parts[0]?.type,
       jobId,
+      gen,
     });
   }
 
@@ -440,11 +456,14 @@ export function AppShell() {
         }
 
         const split = await shouldClientSplit(blob);
-        const compressed =
-          /\.(mp3|mpeg|m4a|mp4|aac)$/i.test(label) ||
-          /mpeg|mp3|mp4|m4a|aac/i.test(blob.type || "");
-        // Safari: decoding a large MP3 in Web Audio often OOMs → white flash /
-        // state reset. Prefer server ffmpeg split when ≤ Whisper max.
+        const compressed = isLikelyCompressedAudio(label, blob.type || "");
+        // Safari: never Web Audio on compressed audio (OOM). ≤25 Mo → serveur
+        // ffmpeg ; >25 Mo → refus guidé (pas de decode local).
+        if (isAppleWebKit() && compressed && blob.size > WHISPER_MAX_BYTES) {
+          throw new Error(
+            `Sur Safari, les fichiers compressés de plus de ${Math.round(WHISPER_MAX_BYTES / (1024 * 1024))} Mo provoquent un plantage mémoire. Exportez en WAV découpé, ou un MP3 ≤ ${Math.round(WHISPER_MAX_BYTES / (1024 * 1024))} Mo.`,
+          );
+        }
         const safariServerSplit =
           isAppleWebKit() &&
           compressed &&
@@ -562,6 +581,7 @@ export function AppShell() {
           const data = await postTranscribe(single, {
             forceSplit: true,
             segmentSeconds,
+            gen,
           });
           if (isImportStale(gen)) return;
           await onRawReady({
@@ -573,13 +593,19 @@ export function AppShell() {
             fileName: meta.fileName,
             audioMimeType: single.type,
             jobId,
+            gen,
           });
         }
 
         async function forceSplitAndTranscribe(partBytes: number, note: string) {
           if (isImportStale(gen)) return;
           // Safari + compressed: server ffmpeg only (no client Web Audio).
-          if (isAppleWebKit() && compressed && blob.size <= WHISPER_MAX_BYTES) {
+          if (isAppleWebKit() && compressed) {
+            if (blob.size > WHISPER_MAX_BYTES) {
+              throw new Error(
+                `Sur Safari, fichier compressé trop lourd (>${Math.round(WHISPER_MAX_BYTES / (1024 * 1024))} Mo). Exportez en WAV.`,
+              );
+            }
             const seg =
               partBytes <= CHUNK_RETRY_BYTES ? 45 : 60;
             await safariServerForceSplit(seg);
@@ -616,8 +642,12 @@ export function AppShell() {
             updatedAt: new Date().toISOString(),
           };
           try {
-            await clearImportJob(jobId);
-            await saveImportJob(nextJob, parts);
+            await withIdbTimeout(() => clearImportJob(jobId), 2500, "clearJob");
+            await withIdbTimeout(
+              () => saveImportJob(nextJob, parts),
+              8000,
+              "saveSplitJob",
+            );
           } catch {
             // ignore
           }
@@ -640,6 +670,7 @@ export function AppShell() {
             fileName: meta.fileName,
             jobId: nextJobId,
             splitHint: true,
+            gen,
           });
         }
 
@@ -649,6 +680,7 @@ export function AppShell() {
             const data = await postTranscribe(parts[0]!, {
               forceSplit: true,
               segmentSeconds: 90,
+              gen,
             });
             if (isImportStale(gen)) return;
             await onRawReady({
@@ -660,6 +692,7 @@ export function AppShell() {
               fileName: meta.fileName,
               audioMimeType: parts[0]?.type,
               jobId,
+              gen,
             });
           } else {
             await runTranscriptionJob({
@@ -670,11 +703,13 @@ export function AppShell() {
               fileName: meta.fileName,
               jobId,
               splitHint: split,
+              gen,
             });
           }
         } catch (err) {
           if (isImportStale(gen)) return;
           const msg = err instanceof Error ? err.message : "";
+          if (/Import annulé/i.test(msg)) return;
           // 413 / trop lourd → always auto-split (even if original ≤ 25 Mo).
           const needsSplit =
             /413|trop lourd|découpage|Payload Too Large|too large/i.test(msg);
@@ -718,17 +753,22 @@ export function AppShell() {
             parts = [await materializeAudioFile(blob, meta.fileName)];
             const retryId = newId();
             try {
-              await clearImportJob(jobId);
-              await saveImportJob(
-                {
-                  ...job,
-                  id: retryId,
-                  texts: [],
-                  nextIndex: 0,
-                  totalParts: 1,
-                  updatedAt: new Date().toISOString(),
-                },
-                parts,
+              await withIdbTimeout(() => clearImportJob(jobId), 2500, "clearRetry");
+              await withIdbTimeout(
+                () =>
+                  saveImportJob(
+                    {
+                      ...job,
+                      id: retryId,
+                      texts: [],
+                      nextIndex: 0,
+                      totalParts: 1,
+                      updatedAt: new Date().toISOString(),
+                    },
+                    parts,
+                  ),
+                8000,
+                "saveRetry",
               );
             } catch {
               // ignore
@@ -741,6 +781,7 @@ export function AppShell() {
               durationMs: meta.durationMs,
               fileName: meta.fileName,
               jobId: retryId,
+              gen,
             });
           } else {
             try {
@@ -769,17 +810,30 @@ export function AppShell() {
         }
       } catch (err) {
         if (isImportStale(gen)) return;
+        const msg = err instanceof Error ? err.message : "";
+        if (/Import annulé/i.test(msg)) return;
         if (isTransientNetworkError(err)) {
-          setImportPhase({
-            kind: "raw",
-            fileName: label,
-            progress: true,
-            background: true,
-            note: "Pause — reprise à la réouverture, ou Annuler.",
-          });
-          setStatusMsg("Retranscription en pause.");
+          // Safari cold pause without in-memory parts → no auto-resume possible.
+          if (isAppleWebKit() && !livePartsRef.current?.length) {
+            setImportPhase({
+              kind: "error",
+              fileName: label,
+              reason:
+                "Connexion interrompue. Sur Safari, recommencez l’import (Annuler / nouvel fichier).",
+            });
+            setStatusMsg("Connexion interrompue — recommencez.");
+          } else {
+            setImportPhase({
+              kind: "raw",
+              fileName: label,
+              progress: true,
+              background: true,
+              note: "Pause — reprise à la réouverture, ou Annuler.",
+            });
+            setStatusMsg("Retranscription en pause.");
+          }
         } else {
-          const raw = err instanceof Error ? err.message : "Erreur inattendue.";
+          const raw = msg || "Erreur inattendue.";
           setImportPhase({ kind: "error", fileName: label, reason: raw });
           setStatusMsg(raw);
         }
@@ -927,6 +981,7 @@ export function AppShell() {
     partsOverride?: File[],
   ) {
     if (busyRef.current || resumingRef.current) return;
+    const gen = ++importGenRef.current;
     resumingRef.current = true;
     setPendingResume(null);
     setBusy(true);
@@ -953,6 +1008,7 @@ export function AppShell() {
             "loadImportParts",
           );
         }
+        if (isImportStale(gen)) return;
         liveJobRef.current = job;
         await runTranscriptionJob({
           label: job.fileName,
@@ -966,8 +1022,12 @@ export function AppShell() {
           progressOffset: job.nextIndex,
           progressTotal: job.totalParts,
           splitHint: job.totalParts > 1,
+          gen,
         });
       } catch (err) {
+        if (isImportStale(gen)) return;
+        const msg = err instanceof Error ? err.message : "";
+        if (/Import annulé/i.test(msg)) return;
         if (isTransientNetworkError(err)) {
           setImportPhase({
             kind: "raw",
@@ -980,17 +1040,25 @@ export function AppShell() {
           livePartsRef.current = null;
           liveJobRef.current = null;
           try {
-            await clearImportJob(job.id);
+            await withIdbTimeout(
+              () => clearImportJob(job.id),
+              2500,
+              "clearResumeJob",
+            );
           } catch {
             // ignore
           }
           setImportPhase({
             kind: "error",
             fileName: job.fileName,
-            reason: err instanceof Error ? err.message : "Erreur inattendue.",
+            reason: msg || "Erreur inattendue.",
           });
         }
       } finally {
+        if (isImportStale(gen)) {
+          resumingRef.current = false;
+          return;
+        }
         if (importPhaseRef.current.kind !== "plan") {
           setBusy(false);
           busyRef.current = false;
@@ -1123,6 +1191,10 @@ export function AppShell() {
     importPhase.kind === "file" ||
     importPhase.kind === "error" ||
     importPhase.kind === "done";
+  // Pause réseau : busy=false mais phase raw+background — Annuler doit rester visible.
+  const showCancelRaw =
+    importPhase.kind === "raw" &&
+    (busy || importPhase.background === true);
   const tpl = getReportTemplate(reportKind);
 
   return (
@@ -1229,7 +1301,7 @@ export function AppShell() {
               />
             ) : null}
 
-            {busy && importPhase.kind === "raw" ? (
+            {showCancelRaw ? (
               <button
                 type="button"
                 className="ghost-btn"
