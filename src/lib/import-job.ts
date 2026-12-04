@@ -6,8 +6,13 @@
  * ("Un problème récurrent est survenu"). Peek metadata only; load remaining
  * parts by key, and only when the user resumes. All IDB helpers should be
  * called behind withIdbTimeout from the UI so a wedged DB can't freeze import.
+ *
+ * Also: never persist part ArrayBuffers on Apple WebKit, and never scan
+ * PART_STORE with getAllKeys during boot heal — leftover WAV chunks from a
+ * crashed tab tip Safari into the recurrent crash dialog on the next open.
  */
 
+import { isAppleWebKit } from "./audio-file";
 import type { DiaryEntry } from "./types";
 
 const DB_NAME = "murmure-diary";
@@ -18,7 +23,9 @@ const ENTRY_STORE = "entries";
 const SETTINGS_STORE = "settings";
 
 /** Skip persisting part blobs above this total — metadata only (Safari RAM). */
-const PERSIST_PARTS_MAX_BYTES = 32 * 1024 * 1024;
+const PERSIST_PARTS_MAX_BYTES = 16 * 1024 * 1024;
+/** Safety cap when deleting parts by known index (no getAllKeys). */
+const CLEAR_PART_INDEX_CAP = 512;
 
 export type PersistedImportJob = {
   id: string;
@@ -96,8 +103,11 @@ export async function saveImportJob(
   parts: File[],
 ): Promise<void> {
   const totalBytes = parts.reduce((n, p) => n + (p.size || 0), 0);
+  // Safari: never write audio buffers to IDB — mid-session resume uses RAM only.
   const skipParts =
-    Boolean(job.partsSkipped) || totalBytes > PERSIST_PARTS_MAX_BYTES;
+    Boolean(job.partsSkipped) ||
+    isAppleWebKit() ||
+    totalBytes > PERSIST_PARTS_MAX_BYTES;
 
   const db = await openDb();
 
@@ -166,6 +176,7 @@ export async function updateImportJobProgress(
 
 /**
  * Metadata only. Auto-clears corrupt / unresumable jobs so the fil stays usable.
+ * Never materializes part buffers. Prefer clearAllImportJobs on Safari boot.
  */
 export async function peekActiveImportJob(): Promise<PersistedImportJob | null> {
   const db = await openDb();
@@ -179,29 +190,33 @@ export async function peekActiveImportJob(): Promise<PersistedImportJob | null> 
   const job = jobs
     .slice()
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]!;
+  const partCap = Math.min(
+    CLEAR_PART_INDEX_CAP,
+    Math.max(0, job.totalParts || 0) + 8,
+  );
   const ageMs = Date.now() - Date.parse(job.updatedAt || job.createdAt);
   if (!Number.isFinite(ageMs) || ageMs > 6 * 60 * 60 * 1000) {
-    await clearImportJob(job.id);
+    await clearImportJob(job.id, partCap);
     return null;
   }
   if (job.nextIndex >= job.totalParts) {
-    await clearImportJob(job.id);
+    await clearImportJob(job.id, partCap);
     return null;
   }
-  // Parts were never persisted (large job) — cannot cold-resume; clear.
+  // Parts were never persisted (large job / Safari) — cannot cold-resume; clear.
   if (job.partsSkipped) {
-    await clearImportJob(job.id);
+    await clearImportJob(job.id, partCap);
     return null;
   }
   // Heal: next part missing → clear so import isn't stuck behind a dead resume.
   try {
     const ok = await partExists(job.id, job.nextIndex);
     if (!ok) {
-      await clearImportJob(job.id);
+      await clearImportJob(job.id, partCap);
       return null;
     }
   } catch {
-    await clearImportJob(job.id).catch(() => undefined);
+    await clearImportJob(job.id, partCap).catch(() => undefined);
     return null;
   }
   return job;
@@ -255,26 +270,29 @@ export async function loadActiveImportJob(): Promise<{
   return { job, parts: remaining };
 }
 
-export async function clearImportJob(jobId: string): Promise<void> {
+/**
+ * Delete job + parts by known indices only — never getAllKeys on PART_STORE
+ * (Safari can OOM while scanning a store full of WAV ArrayBuffers).
+ */
+export async function clearImportJob(
+  jobId: string,
+  totalParts = CLEAR_PART_INDEX_CAP,
+): Promise<void> {
   const db = await openDb();
-  const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
-    const tx = db.transaction(PART_STORE, "readonly");
-    const req = tx.objectStore(PART_STORE).getAllKeys();
-    req.onsuccess = () => resolve((req.result as IDBValidKey[]) || []);
-    req.onerror = () => reject(req.error);
-  });
-  const prefix = `${jobId}:`;
   const tx = db.transaction([JOB_STORE, PART_STORE], "readwrite");
   tx.objectStore(JOB_STORE).delete(jobId);
   const partStore = tx.objectStore(PART_STORE);
-  for (const key of keys) {
-    if (typeof key === "string" && key.startsWith(prefix)) {
-      partStore.delete(key);
-    }
+  const n = Math.min(
+    CLEAR_PART_INDEX_CAP,
+    Math.max(0, totalParts) || CLEAR_PART_INDEX_CAP,
+  );
+  for (let i = 0; i < n; i++) {
+    partStore.delete(partKey(jobId, i));
   }
   await txDone(tx);
 }
 
+/** Drop all import metadata + part blobs without reading values (Safari-safe). */
 export async function clearAllImportJobs(): Promise<void> {
   const db = await openDb();
   const tx = db.transaction([JOB_STORE, PART_STORE], "readwrite");

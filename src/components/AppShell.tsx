@@ -112,12 +112,11 @@ export function AppShell() {
   }
 
   const refresh = useCallback(async () => {
-    const rows = await listEntries();
+    const rows = await withIdbTimeout(() => listEntries(), 4000, "listEntries");
     startTransition(() => setEntries(rows));
   }, []);
 
   useEffect(() => {
-    void refresh().catch(() => undefined);
     void fetch("/api/status", { cache: "no-store" })
       .then((r) => r.json())
       .then((d: StatusResponse) => setApiStatus(d))
@@ -127,7 +126,7 @@ export function AppShell() {
           llmReady: false,
         }),
       );
-  }, [refresh]);
+  }, []);
 
   const filtered = useMemo(() => searchEntries(entries, query), [entries, query]);
   const active = entries.find((e) => e.id === activeId) ?? null;
@@ -903,24 +902,48 @@ export function AppShell() {
   }
 
   useEffect(() => {
-    // Cold start: peek metadata ONLY. Loading all audio parts into RAM
-    // crashes Safari iOS ("Un problème récurrent est survenu").
-    const peek = async () => {
+    // Cold start — Safari: leftover importParts WAV buffers OOM WebKit on open
+    // ("Un problème récurrent est survenu"). Purge audio caches WITHOUT reading
+    // values, then load the journal. Never getAll() part buffers; never race
+    // listEntries with a PART_STORE scan.
+    const boot = async () => {
       try {
-        const job = await withIdbTimeout(
-          () => peekActiveImportJob(),
-          2500,
-          "peekImportJob",
-        );
-        if (job && !busyRef.current) setPendingResume(job);
+        if (isAppleWebKit()) {
+          await withIdbTimeout(
+            () => clearAllImportJobs(),
+            2000,
+            "purgeImportSafari",
+          );
+          setPendingResume(null);
+        } else {
+          const job = await withIdbTimeout(
+            () => peekActiveImportJob(),
+            2500,
+            "peekImportJob",
+          );
+          if (job && !busyRef.current) setPendingResume(job);
+        }
       } catch {
-        // IndexedDB unavailable / wedged after Safari OOM — ignore so UI stays usable.
         setPendingResume(null);
+        try {
+          await withIdbTimeout(
+            () => clearAllImportJobs(),
+            1500,
+            "purgeImportFallback",
+          );
+        } catch {
+          // IndexedDB wedged — UI must still paint.
+        }
+      }
+      try {
+        await refresh();
+      } catch {
+        // Journal load failed / timed out — keep empty list usable.
       }
     };
     if (!resumeStarted.current) {
       resumeStarted.current = true;
-      void peek();
+      void boot();
     }
 
     const onVisible = () => {
@@ -936,7 +959,11 @@ export function AppShell() {
         void startResumeFromJob({ ...liveJob }, liveParts);
         return;
       }
-      // Cold / lost memory: offer button, do not auto-load buffers.
+      // Cold / lost memory: Safari cannot cold-resume audio from IDB.
+      if (isAppleWebKit()) {
+        setPendingResume(null);
+        return;
+      }
       void peekActiveImportJob()
         .then((job) => {
           if (job) setPendingResume(job);
