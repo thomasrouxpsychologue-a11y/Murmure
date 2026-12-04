@@ -1122,3 +1122,170 @@ code {
     background: rgba(216, 195, 165, 0.1);
   }
 }
+
+/* Structured diarization (timeline / speakers) */
+.diarization-panel {
+  margin-top: 1rem;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.diarization-heading {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.15rem;
+  font-weight: 600;
+}
+
+.speaker-editor {
+  padding: 0.85rem 0.95rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: rgba(14, 26, 20, 0.45);
+}
+
+.speaker-editor-title {
+  margin: 0 0 0.5rem;
+  font-family: var(--font-display);
+  font-size: 1rem;
+}
+
+.speaker-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.4rem;
+}
+
+.speaker-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.speaker-swatch {
+  width: 0.65rem;
+  height: 0.65rem;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.speaker-label {
+  flex: 1;
+}
+
+.speaker-label input {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  padding: 0.4rem 0.6rem;
+  background: rgba(240, 226, 204, 0.05);
+}
+
+.timeline {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.timeline-track {
+  position: relative;
+  height: 1.25rem;
+  border-radius: 999px;
+  background: rgba(240, 226, 204, 0.08);
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.timeline-bar {
+  position: absolute;
+  top: 0.18rem;
+  bottom: 0.18rem;
+  border-radius: 999px;
+  opacity: 0.92;
+  min-width: 2px;
+}
+
+.timeline-bar.is-overlap {
+  box-shadow: 0 0 0 1px rgba(196, 92, 74, 0.9);
+}
+
+.timeline-bar.is-short {
+  outline: 1px dashed rgba(240, 226, 204, 0.5);
+  outline-offset: -1px;
+}
+
+.timeline-scale {
+  display: flex;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.segment-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.5rem;
+  max-height: min(48vh, 26rem);
+  overflow: auto;
+}
+
+.segment-card {
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  padding: 0.65rem 0.8rem;
+  background: rgba(14, 26, 20, 0.4);
+}
+
+.segment-card.is-overlap {
+  border-color: rgba(196, 92, 74, 0.5);
+}
+
+.segment-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.55rem;
+  align-items: center;
+  margin-bottom: 0.3rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.speaker-pill {
+  border: 1px solid;
+  border-radius: 999px;
+  padding: 0.1rem 0.5rem;
+  font-weight: 600;
+  font-size: 0.75rem;
+}
+
+.badge {
+  border-radius: 999px;
+  padding: 0.08rem 0.4rem;
+  font-size: 0.7rem;
+  border: 1px solid transparent;
+}
+
+.badge-short {
+  border-color: rgba(199, 146, 62, 0.55);
+  color: var(--amber);
+}
+
+.badge-overlap {
+  border-color: rgba(196, 92, 74, 0.55);
+  color: var(--danger);
+}
+
+.badge-conf {
+  border-color: rgba(143, 191, 154, 0.45);
+  color: var(--lichen);
+}
+
+.segment-text {
+  margin: 0;
+  line-height: 1.5;
+}

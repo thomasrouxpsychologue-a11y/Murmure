@@ -53,6 +53,7 @@ import {
 } from "../lib/report-templates";
 import type {
   DiaryEntry,
+  DiarizationResult,
   ReportResponse,
   StatusResponse,
   TranscribeResponse,
@@ -75,6 +76,8 @@ type Draft = {
   reportMd?: string;
   /** Voice (or text) diarization Markdown by interlocutor. */
   diarizationMd?: string;
+  /** Structured diarization for timeline / rename / JSON·SRT. */
+  diarization?: DiarizationResult;
 };
 
 function newId(): string {
@@ -340,13 +343,15 @@ export function AppShell() {
       if (isImportStale(gen)) return;
       const data = await readJsonResponse<{
         markdown?: string;
+        result?: DiarizationResult;
         error?: string;
       }>(res, "Diarisation vocale impossible");
       if (!res.ok || !data.markdown?.trim()) return;
       const markdown = data.markdown.trim();
+      const structured = data.result ?? undefined;
       setDraft((prev) =>
         prev && !isImportStale(gen)
-          ? { ...prev, diarizationMd: markdown }
+          ? { ...prev, diarizationMd: markdown, diarization: structured }
           : prev,
       );
       const pendingVoice = pendingVoiceEntryRef.current;
@@ -362,6 +367,7 @@ export function AppShell() {
               saveEntry({
                 ...entry,
                 diarizationMd: markdown,
+                diarization: structured,
                 updatedAt: new Date().toISOString(),
               }),
             4000,
@@ -388,6 +394,7 @@ export function AppShell() {
       title: draft.title,
       transcript: draft.transcript,
       diarizationMd: draft.diarizationMd,
+      diarization: draft.diarization,
       durationMs: draft.durationMs,
       source: "upload",
       demoMode: draft.demoMode,
@@ -1040,6 +1047,7 @@ export function AppShell() {
       title: draft.title,
       transcript: draft.transcript,
       diarizationMd: draft.diarizationMd,
+      diarization: draft.diarization,
       reportKind: draft.reportKind || reportKind,
       reportMd: draft.reportMd,
       durationMs: draft.durationMs,
@@ -1261,7 +1269,13 @@ export function AppShell() {
   async function patchActive(
     patch: Pick<
       DiaryEntry,
-      "title" | "transcript" | "summary" | "diarizationMd" | "reportKind" | "reportMd"
+      | "title"
+      | "transcript"
+      | "summary"
+      | "diarizationMd"
+      | "diarization"
+      | "reportKind"
+      | "reportMd"
     >,
   ) {
     if (!active) return;

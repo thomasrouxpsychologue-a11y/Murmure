@@ -2,12 +2,16 @@ import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
 import { materializeAudioFile } from "../../../lib/audio-file";
 import { WHISPER_MAX_BYTES } from "../../../lib/audio-limits";
+import {
+  buildDiarizationResult,
+  resultToTurns,
+} from "../../../lib/diarization-build";
 import { turnsToMarkdown } from "../../../lib/diarize-md";
+import type { RawDiarizedSegment } from "../../../lib/diarization-types";
 import {
   hasOpenAiKey,
   maxAudioBytes,
   rateLimit,
-  segmentsToSpeakerTurns,
   whisperTranscribeDiarized,
 } from "../../../lib/openai";
 
@@ -23,7 +27,7 @@ function jsonError(error: string, status: number, detail?: string) {
 }
 
 /**
- * Voice diarization: multipart audio → Markdown by speaker
+ * Voice diarization: multipart audio → structured segments + Markdown
  * (gpt-4o-transcribe-diarize). Accepts one or more `audio` parts.
  */
 export async function POST(request: Request) {
@@ -63,12 +67,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const allSegments: {
-      speaker: string;
-      text: string;
-      start?: number;
-      end?: number;
-    }[] = [];
+    const allSegments: RawDiarizedSegment[] = [];
     let offsetSec = 0;
 
     for (let i = 0; i < rawFiles.length; i++) {
@@ -88,7 +87,6 @@ export async function POST(request: Request) {
       for (const s of segments) {
         allSegments.push({
           ...s,
-          // Keep relative labels per part; remapped globally below.
           speaker: `${i}:${s.speaker}`,
           start: s.start != null ? s.start + offsetSec : undefined,
           end: s.end != null ? s.end + offsetSec : undefined,
@@ -105,18 +103,28 @@ export async function POST(request: Request) {
       return jsonError("Aucun segment locuteur détecté.", 502);
     }
 
-    // Keep part-prefixed keys (0:A, 1:B…) so speakers aren't falsely merged
-    // across ffmpeg/client chunks; segmentsToSpeakerTurns → Locuteur 1, 2…
-    const turns = segmentsToSpeakerTurns(allSegments);
+    const result = buildDiarizationResult({
+      title,
+      createdAt,
+      method: "gpt-4o-transcribe-diarize",
+      raw: allSegments,
+    });
+    const turns = resultToTurns(result).map((t) => ({
+      speaker: t.speaker,
+      text: t.text,
+    }));
     const markdown = turnsToMarkdown({ title, createdAt, turns });
 
     return NextResponse.json(
       {
         markdown,
+        result,
         demoMode: false,
         method: "gpt-4o-transcribe-diarize",
-        segments: allSegments.length,
+        segments: result.rawSegmentCount,
         turns: turns.length,
+        overlaps: result.segments.filter((s) => s.overlap).length,
+        shortTurns: result.segments.filter((s) => s.shortTurn).length,
       },
       { headers: { "cache-control": "private, no-store" } },
     );

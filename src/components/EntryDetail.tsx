@@ -1,7 +1,14 @@
 "use client";
 
 import { useState } from "react";
+import { renameSpeaker } from "../lib/diarization-build";
 import { downloadMarkdownFile } from "../lib/diarize-md";
+import {
+  diarizationToMarkdown,
+  downloadDiarizationJson,
+  downloadDiarizationMarkdown,
+  downloadDiarizationSrt,
+} from "../lib/export-diarization";
 import { downloadMarkdownAsDocx } from "../lib/md-to-docx";
 import {
   DEFAULT_REPORT_KIND,
@@ -11,16 +18,24 @@ import {
   type ReportKind,
 } from "../lib/report-templates";
 import { readJsonResponse } from "../lib/http-json";
-import type { DiaryEntry, ReportResponse } from "../lib/types";
+import type { DiaryEntry, DiarizationResult, ReportResponse } from "../lib/types";
 import { formatClock, formatEntryTime } from "../lib/format";
+import { DiarizationTimeline } from "./DiarizationTimeline";
 import { ReportKindPicker } from "./ReportKindPicker";
+import { SpeakerEditor } from "./SpeakerEditor";
 
 type Props = {
   entry: DiaryEntry;
   onSave: (
     patch: Pick<
       DiaryEntry,
-      "title" | "transcript" | "summary" | "diarizationMd" | "reportKind" | "reportMd"
+      | "title"
+      | "transcript"
+      | "summary"
+      | "diarizationMd"
+      | "diarization"
+      | "reportKind"
+      | "reportMd"
     >,
   ) => void;
   onDelete: () => void;
@@ -35,8 +50,13 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
   );
   const [reportMd, setReportMd] = useState(entry.reportMd ?? "");
   const [diarizationMd, setDiarizationMd] = useState(entry.diarizationMd ?? "");
+  const [diarization, setDiarization] = useState<DiarizationResult | null>(
+    entry.diarization ?? null,
+  );
   const [showRaw, setShowRaw] = useState(true);
-  const [showDiarization, setShowDiarization] = useState(false);
+  const [showDiarization, setShowDiarization] = useState(
+    Boolean(entry.diarization?.segments?.length || entry.diarizationMd),
+  );
   const [dirty, setDirty] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
@@ -47,7 +67,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
 
   function save(
     extra?: Partial<
-      Pick<DiaryEntry, "reportKind" | "reportMd" | "diarizationMd">
+      Pick<DiaryEntry, "reportKind" | "reportMd" | "diarizationMd" | "diarization">
     >,
   ) {
     onSave({
@@ -56,10 +76,23 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
       summary: entry.summary,
       diarizationMd:
         extra?.diarizationMd ?? (diarizationMd.trim() || undefined),
+      diarization:
+        extra && "diarization" in extra
+          ? extra.diarization
+          : (diarization ?? undefined),
       reportKind: extra?.reportKind ?? reportKind,
       reportMd: extra?.reportMd ?? (reportMd || undefined),
     });
     setDirty(false);
+  }
+
+  function onRenameSpeaker(speakerId: string, label: string) {
+    if (!diarization) return;
+    const next = renameSpeaker(diarization, speakerId, label);
+    const md = diarizationToMarkdown(next);
+    setDiarization(next);
+    setDiarizationMd(md);
+    save({ diarization: next, diarizationMd: md });
   }
 
   async function runTextDiarization() {
@@ -92,8 +125,9 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
       const md = data.markdown?.trim() || "";
       if (!md) throw new Error("Diarisation vide.");
       setDiarizationMd(md);
+      setDiarization(null);
       setShowDiarization(true);
-      save({ diarizationMd: md });
+      save({ diarizationMd: md, diarization: undefined });
       setExportMsg(
         data.message ||
           "Diarisation par interlocuteur enregistrée (texte intégral).",
@@ -264,6 +298,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
   }).format(new Date(entry.createdAt));
 
   const tpl = getReportTemplate(reportKind);
+  const hasStructured = Boolean(diarization?.segments?.length);
 
   return (
     <section className="detail" aria-label="Détail de la note">
@@ -381,7 +416,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         >
           {exportBusy ? "Diarisation…" : "Diariser par interlocuteur"}
         </button>
-        {diarizationMd.trim() ? (
+        {diarizationMd.trim() || hasStructured ? (
           <>
             <button
               type="button"
@@ -392,18 +427,50 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
                 ? "Masquer la diarisation"
                 : "Voir la diarisation"}
             </button>
-            <button
-              type="button"
-              className="ghost-btn"
-              onClick={() =>
-                downloadMarkdownFile(
-                  `diarisation_${title.trim() || entry.title || "note"}`,
-                  diarizationMd,
-                )
-              }
-            >
-              Exporter diarisation (.md)
-            </button>
+            {hasStructured ? (
+              <>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() =>
+                    diarization && downloadDiarizationJson(diarization)
+                  }
+                >
+                  Exporter diarisation (.json)
+                </button>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() =>
+                    diarization && downloadDiarizationSrt(diarization)
+                  }
+                >
+                  Exporter diarisation (.srt)
+                </button>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() =>
+                    diarization && downloadDiarizationMarkdown(diarization)
+                  }
+                >
+                  Exporter diarisation (.md)
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={() =>
+                  downloadMarkdownFile(
+                    `diarisation_${title.trim() || entry.title || "note"}`,
+                    diarizationMd,
+                  )
+                }
+              >
+                Exporter diarisation (.md)
+              </button>
+            )}
           </>
         ) : null}
         <button
@@ -439,19 +506,32 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         </label>
       ) : null}
 
-      {showDiarization && diarizationMd.trim() ? (
-        <label className="field">
-          <span>Diarisation par interlocuteur</span>
-          <textarea
-            className="raw-full-editor"
-            rows={12}
-            value={diarizationMd}
-            onChange={(e) => {
-              setDiarizationMd(e.target.value);
-              markDirty();
-            }}
-          />
-        </label>
+      {showDiarization ? (
+        <div className="diarization-panel">
+          <h2 className="diarization-heading">Diarisation par interlocuteur</h2>
+          {hasStructured && diarization ? (
+            <>
+              <SpeakerEditor
+                speakers={diarization.speakers}
+                onRename={onRenameSpeaker}
+              />
+              <DiarizationTimeline result={diarization} />
+            </>
+          ) : diarizationMd.trim() ? (
+            <label className="field">
+              <span>Markdown</span>
+              <textarea
+                className="raw-full-editor"
+                rows={12}
+                value={diarizationMd}
+                onChange={(e) => {
+                  setDiarizationMd(e.target.value);
+                  markDirty();
+                }}
+              />
+            </label>
+          ) : null}
+        </div>
       ) : null}
 
       {exportMsg ? (

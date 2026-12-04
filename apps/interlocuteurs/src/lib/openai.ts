@@ -58,6 +58,8 @@ export type DiarizedSegment = {
   text: string;
   start?: number;
   end?: number;
+  /** 0–1 when the API exposes a score. */
+  confidence?: number;
 };
 
 /**
@@ -122,16 +124,31 @@ export async function whisperTranscribeDiarized(
       text?: string;
       start?: number;
       end?: number;
+      confidence?: number;
+      avg_logprob?: number;
     }[];
   };
 
   const segments: DiarizedSegment[] = (data.segments ?? [])
-    .map((s) => ({
-      speaker: (s.speaker || "A").trim() || "A",
-      text: (s.text || "").trim(),
-      start: typeof s.start === "number" ? s.start : undefined,
-      end: typeof s.end === "number" ? s.end : undefined,
-    }))
+    .map((s) => {
+      let confidence: number | undefined;
+      if (typeof s.confidence === "number" && Number.isFinite(s.confidence)) {
+        confidence = Math.min(1, Math.max(0, s.confidence));
+      } else if (
+        typeof s.avg_logprob === "number" &&
+        Number.isFinite(s.avg_logprob)
+      ) {
+        // Map typical Whisper logprob (~-1..0) into a soft 0–1 confidence.
+        confidence = Math.min(1, Math.max(0, 1 + s.avg_logprob / 2));
+      }
+      return {
+        speaker: (s.speaker || "A").trim() || "A",
+        text: (s.text || "").trim(),
+        start: typeof s.start === "number" ? s.start : undefined,
+        end: typeof s.end === "number" ? s.end : undefined,
+        confidence,
+      };
+    })
     .filter((s) => s.text);
 
   const text =

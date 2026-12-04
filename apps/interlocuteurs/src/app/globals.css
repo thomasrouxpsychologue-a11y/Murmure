@@ -303,6 +303,200 @@ textarea {
   }
 }
 
+.engine-fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem 0.9rem;
+  margin: 0 0 1rem;
+  padding: 0;
+  border: none;
+}
+
+.engine-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.9rem;
+  color: rgba(243, 239, 228, 0.78);
+  cursor: pointer;
+}
+
+.engine-option.is-muted {
+  opacity: 0.45;
+}
+
+.engine-option input {
+  accent-color: var(--copper);
+}
+
+.speaker-editor {
+  margin: 0 0 1.1rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.9rem;
+  background: rgba(8, 14, 11, 0.35);
+  animation: rise 480ms ease-out both;
+}
+
+.speaker-editor-title {
+  margin: 0 0 0.55rem;
+  font-family: var(--font-display);
+  font-size: 1.05rem;
+}
+
+.speaker-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.45rem;
+}
+
+.speaker-row {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.speaker-swatch {
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.speaker-label {
+  flex: 1;
+}
+
+.speaker-label input {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  padding: 0.45rem 0.65rem;
+  background: rgba(243, 239, 228, 0.04);
+  color: var(--paper);
+}
+
+.speaker-label input:focus {
+  outline: 2px solid rgba(196, 107, 58, 0.55);
+  outline-offset: 1px;
+}
+
+.timeline {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.timeline-track {
+  position: relative;
+  height: 1.35rem;
+  border-radius: 999px;
+  background: rgba(243, 239, 228, 0.08);
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.timeline-bar {
+  position: absolute;
+  top: 0.2rem;
+  bottom: 0.2rem;
+  border-radius: 999px;
+  opacity: 0.92;
+  min-width: 2px;
+}
+
+.timeline-bar.is-overlap {
+  box-shadow: 0 0 0 1px rgba(208, 112, 96, 0.95);
+  opacity: 1;
+}
+
+.timeline-bar.is-short {
+  outline: 1px dashed rgba(243, 239, 228, 0.55);
+  outline-offset: -1px;
+}
+
+.timeline-scale {
+  display: flex;
+  justify-content: space-between;
+  color: rgba(243, 239, 228, 0.45);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.segment-list {
+  list-style: none;
+  margin: 0.35rem 0 0;
+  padding: 0;
+  display: grid;
+  gap: 0.55rem;
+  max-height: min(52vh, 28rem);
+  overflow: auto;
+  padding-right: 0.2rem;
+}
+
+.segment-card {
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  padding: 0.7rem 0.85rem;
+  background: rgba(8, 14, 11, 0.4);
+}
+
+.segment-card.is-overlap {
+  border-color: rgba(208, 112, 96, 0.55);
+}
+
+.segment-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.65rem;
+  align-items: center;
+  margin-bottom: 0.35rem;
+  font-size: 0.8rem;
+  color: rgba(243, 239, 228, 0.62);
+  font-variant-numeric: tabular-nums;
+}
+
+.speaker-pill {
+  border: 1px solid;
+  border-radius: 999px;
+  padding: 0.12rem 0.55rem;
+  font-weight: 600;
+  font-size: 0.78rem;
+}
+
+.badge {
+  border-radius: 999px;
+  padding: 0.1rem 0.45rem;
+  font-size: 0.72rem;
+  border: 1px solid transparent;
+}
+
+.badge-short {
+  border-color: rgba(212, 162, 90, 0.55);
+  color: var(--warn);
+}
+
+.badge-overlap {
+  border-color: rgba(208, 112, 96, 0.55);
+  color: var(--danger);
+}
+
+.badge-conf {
+  border-color: rgba(125, 184, 138, 0.45);
+  color: var(--ok);
+}
+
+.segment-text {
+  margin: 0;
+  line-height: 1.5;
+  color: rgba(243, 239, 228, 0.9);
+}
+
+.md-toggle-row {
+  margin: 1rem 0 0.65rem;
+}
+
 @media (min-width: 900px) {
   .main {
     padding-top: 3.4rem;

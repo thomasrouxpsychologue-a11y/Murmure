@@ -15,14 +15,26 @@ import {
   UPLOAD_MAX_BYTES,
   WHISPER_MAX_BYTES,
 } from "../lib/client-audio-chunk";
-import { downloadMarkdownFile } from "../lib/diarize-md";
+import { renameSpeaker } from "../lib/diarization-build";
+import type { DiarizationResult } from "../lib/diarization-types";
+import {
+  diarizationToMarkdown,
+  downloadDiarizationJson,
+  downloadDiarizationMarkdown,
+  downloadDiarizationSrt,
+} from "../lib/export-diarization";
 import { readJsonResponse } from "../lib/http-json";
+import { DiarizationTimeline } from "./DiarizationTimeline";
+import { SpeakerEditor } from "./SpeakerEditor";
 
 type Status = {
   diarizeReady?: boolean;
   whisperReady?: boolean;
+  precisionReady?: boolean;
   buildId?: string;
 };
+
+type Engine = "auto" | "openai" | "precision";
 
 export function DiarizeApp() {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -30,9 +42,12 @@ export function DiarizeApp() {
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [title, setTitle] = useState("Diarisation");
-  const [markdown, setMarkdown] = useState("");
+  const [result, setResult] = useState<DiarizationResult | null>(null);
   const [meta, setMeta] = useState<string | null>(null);
   const [apiStatus, setApiStatus] = useState<Status | null>(null);
+  const [engine, setEngine] = useState<Engine>("auto");
+  const [showMd, setShowMd] = useState(false);
+  const [markdown, setMarkdown] = useState("");
 
   useEffect(() => {
     void fetch("/api/status", { cache: "no-store" })
@@ -44,8 +59,10 @@ export function DiarizeApp() {
   async function runDiarize(file: File) {
     setBusy(true);
     setStatusMsg(null);
+    setResult(null);
     setMarkdown("");
     setMeta(null);
+    setShowMd(false);
 
     try {
       if (!file.size) {
@@ -93,15 +110,22 @@ export function DiarizeApp() {
         }
       }
 
+      const engineLabel =
+        engine === "precision"
+          ? "pipeline précision (pyannote)"
+          : engine === "openai"
+            ? "OpenAI diarize"
+            : "moteur auto";
       setStatusMsg(
         parts.length > 1
-          ? `Diarisation vocale (${parts.length} parties)…`
-          : "Diarisation vocale précise…",
+          ? `Diarisation (${parts.length} parties, ${engineLabel})…`
+          : `Diarisation précise (${engineLabel})…`,
       );
 
       const form = new FormData();
       form.append("title", entryTitle);
       form.append("createdAt", new Date().toISOString());
+      form.append("engine", engine);
       for (const p of parts) {
         form.append("audio", p, p.name || "audio.wav");
       }
@@ -113,29 +137,41 @@ export function DiarizeApp() {
       });
       const data = await readJsonResponse<{
         markdown?: string;
+        result?: DiarizationResult;
         error?: string;
         turns?: number;
         segments?: number;
+        overlaps?: number;
+        shortTurns?: number;
         method?: string;
+        precision?: boolean;
       }>(res, "Diarisation impossible");
 
       if (!res.ok) {
         throw new Error(data.error || "Diarisation impossible.");
       }
-      const md = data.markdown?.trim() || "";
-      if (!md) throw new Error("Diarisation vide.");
+      if (!data.result?.segments?.length) {
+        throw new Error("Diarisation vide.");
+      }
 
-      setMarkdown(md);
+      setResult(data.result);
+      setMarkdown(data.markdown?.trim() || "");
+      setTitle(data.result.title || entryTitle);
       setMeta(
         [
           data.turns != null ? `${data.turns} tours` : null,
           data.segments != null ? `${data.segments} segments` : null,
+          data.overlaps ? `${data.overlaps} chevauchements` : null,
+          data.shortTurns ? `${data.shortTurns} tours courts` : null,
           data.method || null,
+          data.precision ? "précision locale" : null,
         ]
           .filter(Boolean)
           .join(" · "),
       );
-      setStatusMsg("Diarisation prête — vous pouvez exporter le Markdown.");
+      setStatusMsg(
+        "Diarisation prête — renommez les interlocuteurs, puis exportez.",
+      );
     } catch (err) {
       setStatusMsg(
         err instanceof Error ? err.message : "Diarisation impossible.",
@@ -151,6 +187,15 @@ export function DiarizeApp() {
     void runDiarize(file);
   }
 
+  function onRename(speakerId: string, label: string) {
+    setResult((prev) => {
+      if (!prev) return prev;
+      const next = renameSpeaker(prev, speakerId, label);
+      setMarkdown(diarizationToMarkdown(next));
+      return next;
+    });
+  }
+
   return (
     <div className="shell">
       <div className="atmosphere" aria-hidden />
@@ -160,8 +205,9 @@ export function DiarizeApp() {
             <p className="brand">Interlocuteurs</p>
             <h1 className="headline">Qui parle, tour par tour</h1>
             <p className="lede">
-              Importez un audio. Obtenez une diarisation précise par
-              interlocuteur, puis exportez-la.
+              Importez un entretien ou une séance. Obtenez une diarisation
+              précise (chevauchements, tours courts, confiance), renommez les
+              locuteurs, exportez JSON / SRT / Markdown.
             </p>
           </div>
 
@@ -187,6 +233,46 @@ export function DiarizeApp() {
               Glissez-déposez un fichier, ou choisissez-en un (mp3, m4a, wav…).
               Pas de micro, pas de journal.
             </p>
+
+            <fieldset className="engine-fieldset" disabled={busy}>
+              <legend className="sr-only">Moteur de diarisation</legend>
+              <label className="engine-option">
+                <input
+                  type="radio"
+                  name="engine"
+                  checked={engine === "auto"}
+                  onChange={() => setEngine("auto")}
+                />
+                Auto
+              </label>
+              <label className="engine-option">
+                <input
+                  type="radio"
+                  name="engine"
+                  checked={engine === "openai"}
+                  onChange={() => setEngine("openai")}
+                />
+                OpenAI
+              </label>
+              <label
+                className={`engine-option${apiStatus?.precisionReady ? "" : " is-muted"}`}
+                title={
+                  apiStatus?.precisionReady
+                    ? "pyannote + Whisper (sidecar local)"
+                    : "Démarrez le sidecar précision (DIARIZE_PRECISION_URL)"
+                }
+              >
+                <input
+                  type="radio"
+                  name="engine"
+                  checked={engine === "precision"}
+                  onChange={() => setEngine("precision")}
+                  disabled={!apiStatus?.precisionReady}
+                />
+                Précision locale
+              </label>
+            </fieldset>
+
             <div className="cta-row">
               <button
                 type="button"
@@ -220,17 +306,34 @@ export function DiarizeApp() {
           </div>
         </section>
 
-        {markdown ? (
+        {result ? (
           <section className="result" aria-label="Résultat">
             <div className="result-head">
-              <h2>{title}</h2>
+              <div>
+                <h2>{title}</h2>
+                {meta ? <p className="meta">{meta}</p> : null}
+              </div>
               <div className="cta-row">
                 <button
                   type="button"
                   className="solid-btn"
-                  onClick={() => downloadMarkdownFile(title || "diarisation", markdown)}
+                  onClick={() => downloadDiarizationJson(result)}
                 >
-                  Exporter (.md)
+                  JSON
+                </button>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => downloadDiarizationSrt(result)}
+                >
+                  SRT
+                </button>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => downloadDiarizationMarkdown(result)}
+                >
+                  Markdown
                 </button>
                 <button
                   type="button"
@@ -242,25 +345,47 @@ export function DiarizeApp() {
                 </button>
               </div>
             </div>
-            <label className="sr-only" htmlFor="diarize-editor">
-              Diarisation Markdown
-            </label>
-            <textarea
-              id="diarize-editor"
-              className="editor"
-              value={markdown}
-              onChange={(e) => setMarkdown(e.target.value)}
-            />
-            {meta ? <p className="meta">{meta}</p> : null}
+
+            <SpeakerEditor speakers={result.speakers} onRename={onRename} />
+            <DiarizationTimeline result={result} />
+
+            <div className="md-toggle-row">
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={() => setShowMd((v) => !v)}
+              >
+                {showMd ? "Masquer le Markdown" : "Voir / éditer le Markdown"}
+              </button>
+            </div>
+            {showMd ? (
+              <>
+                <label className="sr-only" htmlFor="diarize-editor">
+                  Diarisation Markdown
+                </label>
+                <textarea
+                  id="diarize-editor"
+                  className="editor"
+                  value={markdown}
+                  onChange={(e) => setMarkdown(e.target.value)}
+                />
+              </>
+            ) : null}
           </section>
         ) : null}
 
         <p className="build-chip" role="status">
           {apiStatus == null
             ? "Vérification du mode…"
-            : apiStatus.diarizeReady || apiStatus.whisperReady
-              ? `Diarisation vocale prête · build ${apiStatus.buildId ?? "—"}`
-              : "Mode démo — OPENAI_API_KEY manquante."}
+            : [
+                apiStatus.diarizeReady || apiStatus.whisperReady
+                  ? "OpenAI prêt"
+                  : "OpenAI non configuré",
+                apiStatus.precisionReady
+                  ? "précision locale prête"
+                  : "précision locale off",
+                `build ${apiStatus.buildId ?? "—"}`,
+              ].join(" · ")}
         </p>
       </main>
     </div>
