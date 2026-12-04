@@ -423,9 +423,43 @@ export function AppShell() {
         let parts: File[] = [];
         let clientChunked = false;
         if (split) {
-          const prepared = await prepareClientWhisperParts(blob, meta.fileName);
-          parts = prepared.parts;
-          clientChunked = prepared.chunked;
+          try {
+            const prepared = await prepareClientWhisperParts(
+              blob,
+              meta.fileName,
+            );
+            parts = prepared.parts;
+            clientChunked = prepared.chunked;
+            if (!clientChunked || parts.length < 2) {
+              // Compressed file that didn't yield parts — still try force.
+              const forced = await prepareClientWhisperParts(
+                blob,
+                meta.fileName,
+                { force: true, partBytes: CHUNK_PART_BYTES },
+              );
+              if (forced.chunked && forced.parts.length > 1) {
+                parts = forced.parts;
+                clientChunked = true;
+              }
+            }
+          } catch (splitErr) {
+            // MP3 decode can fail on Safari — fall back to one upload ≤25 Mo
+            // so the serveur (ffmpeg) can découper.
+            if (blob.size <= WHISPER_MAX_BYTES) {
+              setImportPhase({
+                kind: "raw",
+                fileName: label,
+                progress: true,
+                note: "Découpage local impossible — envoi au serveur…",
+              });
+              parts = [await materializeAudioFile(blob, meta.fileName)];
+              clientChunked = false;
+            } else {
+              throw splitErr instanceof Error
+                ? splitErr
+                : new Error("Découpage MP3 impossible.");
+            }
+          }
         } else {
           parts = [await materializeAudioFile(blob, meta.fileName)];
         }

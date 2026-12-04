@@ -23,24 +23,21 @@ export {
   WHISPER_MAX_BYTES,
 };
 
+/** Whisper-friendly PCM rate — smaller WAVs, fewer Safari OOM. */
+const TARGET_RATE = 16_000;
+
 function writeString(view: DataView, offset: number, str: string) {
   for (let i = 0; i < str.length; i++) {
     view.setUint8(offset + i, str.charCodeAt(i));
   }
 }
 
-/** Encode a mono 16-bit PCM WAV slice from an AudioBuffer. */
-export function encodeWavSlice(
-  buffer: AudioBuffer,
-  startSample: number,
-  endSample: number,
+/** Encode mono 16-bit PCM WAV at a fixed sample rate from mixed floats. */
+export function encodeMonoPcmWav(
+  samples: Float32Array,
+  sampleRate: number,
 ): Blob {
-  const channels = buffer.numberOfChannels;
-  const rate = buffer.sampleRate;
-  const start = Math.max(0, Math.min(startSample, buffer.length));
-  const end = Math.max(start, Math.min(endSample, buffer.length));
-  const samples = end - start;
-  const dataSize = samples * 2;
+  const dataSize = samples.length * 2;
   const ab = new ArrayBuffer(44 + dataSize);
   const view = new DataView(ab);
 
@@ -51,31 +48,89 @@ export function encodeWavSlice(
   view.setUint32(16, 16, true);
   view.setUint16(20, 1, true);
   view.setUint16(22, 1, true);
-  view.setUint32(24, rate, true);
-  view.setUint32(28, rate * 2, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
   view.setUint16(32, 2, true);
   view.setUint16(34, 16, true);
   writeString(view, 36, "data");
   view.setUint32(40, dataSize, true);
 
-  const channelData: Float32Array[] = [];
-  for (let c = 0; c < channels; c++) {
-    channelData.push(buffer.getChannelData(c));
-  }
-
   let offset = 44;
-  for (let i = 0; i < samples; i++) {
-    let mixed = 0;
-    for (let c = 0; c < channels; c++) {
-      mixed += channelData[c]![start + i]!;
-    }
-    mixed /= channels;
-    const s = Math.max(-1, Math.min(1, mixed));
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]!));
     view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
     offset += 2;
   }
 
   return new Blob([ab], { type: "audio/wav" });
+}
+
+/** Encode a mono 16-bit PCM WAV slice from an AudioBuffer (source rate). */
+export function encodeWavSlice(
+  buffer: AudioBuffer,
+  startSample: number,
+  endSample: number,
+): Blob {
+  const channels = buffer.numberOfChannels;
+  const rate = buffer.sampleRate;
+  const start = Math.max(0, Math.min(startSample, buffer.length));
+  const end = Math.max(start, Math.min(endSample, buffer.length));
+  const samples = end - start;
+  const mixed = new Float32Array(samples);
+  for (let i = 0; i < samples; i++) {
+    let sum = 0;
+    for (let c = 0; c < channels; c++) {
+      sum += buffer.getChannelData(c)[start + i]!;
+    }
+    mixed[i] = sum / channels;
+  }
+  return encodeMonoPcmWav(mixed, rate);
+}
+
+/** Linear resample + mixdown to mono TARGET_RATE for Whisper-sized parts. */
+function mixdownResampleTo16k(
+  buffer: AudioBuffer,
+  startSample: number,
+  endSample: number,
+): Float32Array {
+  const channels = buffer.numberOfChannels;
+  const srcRate = buffer.sampleRate;
+  const start = Math.max(0, Math.min(startSample, buffer.length));
+  const end = Math.max(start, Math.min(endSample, buffer.length));
+  const srcLen = end - start;
+  if (srcLen <= 0) return new Float32Array(0);
+
+  const duration = srcLen / srcRate;
+  const outLen = Math.max(1, Math.round(duration * TARGET_RATE));
+  const out = new Float32Array(outLen);
+  const channelData: Float32Array[] = [];
+  for (let c = 0; c < channels; c++) {
+    channelData.push(buffer.getChannelData(c));
+  }
+
+  for (let i = 0; i < outLen; i++) {
+    const srcPos = start + (i * srcRate) / TARGET_RATE;
+    const i0 = Math.floor(srcPos);
+    const i1 = Math.min(end - 1, i0 + 1);
+    const frac = srcPos - i0;
+    let s0 = 0;
+    let s1 = 0;
+    for (let c = 0; c < channels; c++) {
+      s0 += channelData[c]![i0]!;
+      s1 += channelData[c]![i1]!;
+    }
+    s0 /= channels;
+    s1 /= channels;
+    out[i] = s0 + (s1 - s0) * frac;
+  }
+  return out;
+}
+
+function isLikelyCompressedAudio(name: string, type: string): boolean {
+  return (
+    /\.(mp3|mpeg|m4a|mp4|aac|ogg|opus|webm|flac|caf)$/i.test(name) ||
+    /mpeg|mp3|mp4|m4a|aac|ogg|opus|webm|flac|caf/i.test(type)
+  );
 }
 
 /** Split whenever the file is larger than one safe piece (~2 Mo). */
@@ -89,6 +144,10 @@ export type ClientChunkResult = {
   method: "none" | "wav" | "webaudio";
 };
 
+/**
+ * Decode compressed audio (mp3/m4a/…) via Web Audio, emit ~partBytes WAV
+ * slices at 16 kHz mono (Whisper-friendly, Safari-safer than native rate).
+ */
 async function splitViaWebAudio(
   blob: Blob,
   partBytes: number,
@@ -106,34 +165,74 @@ async function splitViaWebAudio(
   const ctx = new AudioCtx();
   try {
     const raw = await blob.arrayBuffer();
-    const audio = await ctx.decodeAudioData(raw.slice(0));
-    const total = audio.length;
-    const rate = audio.sampleRate;
-    const maxSamplesByBytes = Math.floor((partBytes - 44) / 2);
-    const maxSamplesByTime = Math.floor(SEGMENT_SECONDS * rate);
-    const windowSamples = Math.max(
-      rate,
-      Math.min(maxSamplesByBytes, maxSamplesByTime),
+    let audio: AudioBuffer;
+    try {
+      audio = await ctx.decodeAudioData(raw.slice(0));
+    } catch {
+      throw new Error(
+        "Impossible de décoder ce MP3/M4A pour le découpage. Réessayez, ou exportez en WAV.",
+      );
+    }
+
+    // Bytes of PCM at 16 kHz mono 16-bit → samples per part.
+    const maxOutSamples = Math.max(
+      TARGET_RATE, // ≥ 1 s
+      Math.floor((partBytes - 44) / 2),
+    );
+    // Also cap by wall-clock so a part stays Whisper-friendly.
+    const maxByTime = Math.floor(
+      Math.min(SEGMENT_SECONDS, 90) * TARGET_RATE,
+    );
+    const windowOut = Math.min(maxOutSamples, maxByTime);
+
+    // Source-sample step corresponding to windowOut at 16 kHz.
+    const srcWindow = Math.max(
+      audio.sampleRate,
+      Math.round((windowOut * audio.sampleRate) / TARGET_RATE),
     );
 
     const parts: File[] = [];
-    let idx = 0;
-    for (let start = 0; start < total; start += windowSamples) {
-      idx += 1;
-      const end = Math.min(total, start + windowSamples);
-      const wav = encodeWavSlice(audio, start, end);
-      parts.push(
-        new File([wav], `part-${String(idx).padStart(3, "0")}.wav`, {
-          type: "audio/wav",
-        }),
-      );
+    for (let start = 0; start < audio.length; start += srcWindow) {
+      const end = Math.min(audio.length, start + srcWindow);
+      const pcm = mixdownResampleTo16k(audio, start, end);
+      const wav = encodeMonoPcmWav(pcm, TARGET_RATE);
+      // If a slice still exceeds budget (edge), split further by samples.
+      if (wav.size > partBytes && pcm.length > TARGET_RATE) {
+        const subBudget = Math.max(
+          TARGET_RATE,
+          Math.floor((partBytes - 44) / 2),
+        );
+        for (let s = 0; s < pcm.length; s += subBudget) {
+          const slice = pcm.subarray(s, Math.min(pcm.length, s + subBudget));
+          const sub = encodeMonoPcmWav(slice, TARGET_RATE);
+          parts.push(
+            new File([sub], `part-${String(parts.length + 1).padStart(3, "0")}.wav`, {
+              type: "audio/wav",
+            }),
+          );
+        }
+      } else {
+        parts.push(
+          new File([wav], `part-${String(parts.length + 1).padStart(3, "0")}.wav`, {
+            type: "audio/wav",
+          }),
+        );
+      }
     }
+
     if (!parts.length) {
       throw new Error("Découpage : aucune partie produite.");
     }
+    // Renumber after possible sub-splits.
+    const numbered = parts.map(
+      (f, i) =>
+        new File([f], `part-${String(i + 1).padStart(3, "0")}.wav`, {
+          type: "audio/wav",
+        }),
+    );
     return {
-      parts,
-      chunked: parts.length > 1,
+      parts: numbered,
+      chunked: numbered.length > 1,
       method: "webaudio",
     };
   } finally {
@@ -143,8 +242,8 @@ async function splitViaWebAudio(
 
 /**
  * Découpe systématiquement dès que le fichier dépasse une part (~2 Mo).
+ * WAV → découpe RIFF ; MP3/M4A/… → Web Audio → WAV 16 kHz.
  * `force: true` (retry 413) réduit encore la taille de part si besoin.
- * Les tout petits fichiers (≤ taille de part) restent en un seul envoi.
  */
 export async function prepareClientWhisperParts(
   blob: Blob,
@@ -157,11 +256,12 @@ export async function prepareClientWhisperParts(
     Math.min(opts?.partBytes ?? CHUNK_PART_BYTES, WHISPER_MAX_BYTES),
   );
   const name = fileName || (blob instanceof File ? blob.name : "audio");
+  const type = blob.type || "";
   const asFile = (): File =>
     blob instanceof File
       ? blob
       : new File([blob], name || "audio.wav", {
-          type: blob.type || "application/octet-stream",
+          type: type || "application/octet-stream",
         });
 
   // One shot only when already smaller than (or equal to) a safe part.
@@ -179,10 +279,13 @@ export async function prepareClientWhisperParts(
     return { parts: [asFile()], chunked: false, method: "none" };
   }
 
+  const compressed = isLikelyCompressedAudio(name, type);
+  // Never treat MP3/M4A as WAV even if sniff fails oddly — use Web Audio.
   const looksWav =
-    /\.wa(?:v|ve)$/i.test(name) ||
-    /wav|wave/i.test(blob.type || "") ||
-    (await blobLooksLikeWav(blob));
+    !compressed &&
+    (/\.wa(?:v|ve)$/i.test(name) ||
+      /wav|wave/i.test(type) ||
+      (await blobLooksLikeWav(blob)));
 
   if (looksWav) {
     const parts = await splitWavBlobToFiles(blob, partBytes);
