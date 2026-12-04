@@ -10,6 +10,7 @@ import {
   isReportKind,
   type ReportKind,
 } from "../lib/report-templates";
+import { readJsonResponse } from "../lib/http-json";
 import type { DiaryEntry, ReportResponse } from "../lib/types";
 import { formatClock, formatEntryTime } from "../lib/format";
 import { ReportKindPicker } from "./ReportKindPicker";
@@ -80,11 +81,11 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         }),
         cache: "no-store",
       });
-      const data = (await res.json()) as {
+      const data = await readJsonResponse<{
         markdown?: string;
         error?: string;
         message?: string;
-      };
+      }>(res, "Diarisation impossible");
       if (!res.ok) {
         throw new Error(data.error || "Diarisation impossible.");
       }
@@ -156,7 +157,10 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
       }),
       cache: "no-store",
     });
-    const data = (await res.json()) as ReportResponse & { error?: string };
+    const data = await readJsonResponse<ReportResponse & { error?: string }>(
+      res,
+      "Rédaction impossible",
+    );
     if (!res.ok) {
       throw new Error(data.error || "Rédaction impossible.");
     }

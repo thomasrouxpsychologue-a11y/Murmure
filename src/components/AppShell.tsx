@@ -57,6 +57,7 @@ import type {
   TranscribeResponse,
 } from "../lib/types";
 import { withScreenWakeLock } from "../lib/wake-lock";
+import { readJsonResponse } from "../lib/http-json";
 
 type View = "home" | "journal" | "detail" | "compte";
 
@@ -334,10 +335,10 @@ export function AppShell() {
         cache: "no-store",
       });
       if (isImportStale(gen)) return;
-      const data = (await res.json()) as {
+      const data = await readJsonResponse<{
         markdown?: string;
         error?: string;
-      };
+      }>(res, "Diarisation vocale impossible");
       if (!res.ok || !data.markdown?.trim()) return;
       setDraft((prev) =>
         prev && !isImportStale(gen)
