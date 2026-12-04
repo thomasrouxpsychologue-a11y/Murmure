@@ -25,6 +25,7 @@ import {
   updateImportJobProgress,
   type PersistedImportJob,
 } from "../lib/import-job";
+import { withIdbTimeout } from "../lib/idb-timeout";
 import {
   defaultTitle,
   deleteEntry,
@@ -154,13 +155,21 @@ export function AppShell() {
             detail?: string;
           };
         } catch {
+          if (res.status === 401 || res.status === 403) {
+            throw new Error(
+              "Session Cursor expirée — rouvrez l’app depuis Cursor puis réessayez.",
+            );
+          }
           if (res.status === 413) {
             throw new Error(
               "Fichier trop lourd pour un seul envoi (413). Nouvel essai avec découpage…",
             );
           }
           const gateway =
-            res.status === 502 || res.status === 504 || res.status === 524;
+            res.status === 502 ||
+            res.status === 503 ||
+            res.status === 504 ||
+            res.status === 524;
           if (!res.ok && (gateway || !rawBody.trim())) {
             throw new TypeError(`Load failed (${res.status})`);
           }
@@ -173,13 +182,26 @@ export function AppShell() {
           );
         }
         if (!res.ok) {
+          if (res.status === 401 || res.status === 403) {
+            throw new Error(
+              data.error === "unauthorized" || data.error === "forbidden"
+                ? "Session Cursor expirée — rouvrez l’app depuis Cursor puis réessayez."
+                : data.error ||
+                    "Session Cursor expirée — rouvrez l’app depuis Cursor puis réessayez.",
+            );
+          }
           if (res.status === 413) {
             throw new Error(
               data.error ||
                 "Fichier trop lourd pour un seul envoi (413). Nouvel essai avec découpage…",
             );
           }
-          if (res.status === 502 || res.status === 504 || res.status === 524) {
+          if (
+            res.status === 502 ||
+            res.status === 503 ||
+            res.status === 504 ||
+            res.status === 524
+          ) {
             throw new TypeError(`Load failed (${res.status})`);
           }
           const reason = [data.error, data.detail].filter(Boolean).join(" — ");
@@ -313,12 +335,17 @@ export function AppShell() {
         demoMessage = data.message;
       }
       try {
-        await updateImportJobProgress(jobId, {
-          texts: texts.slice(),
-          nextIndex: absIndex + 1,
-          demoMode,
-          demoMessage,
-        });
+        await withIdbTimeout(
+          () =>
+            updateImportJobProgress(jobId, {
+              texts: texts.slice(),
+              nextIndex: absIndex + 1,
+              demoMode,
+              demoMessage,
+            }),
+          2500,
+          "updateImportJob",
+        );
       } catch {
         // best-effort
       }
@@ -357,10 +384,11 @@ export function AppShell() {
     meta: { source: "upload"; durationMs?: number; fileName?: string },
   ) {
     const label = meta.fileName?.trim() || "audio";
+    // Never let a wedged IndexedDB (post-Safari-OOM) block a new import.
     try {
-      await clearAllImportJobs();
+      await withIdbTimeout(() => clearAllImportJobs(), 2500, "clearImportJobs");
     } catch {
-      // ignore
+      // ignore — transcription can proceed without resume persistence
     }
     resumingRef.current = false;
     livePartsRef.current = null;
@@ -423,9 +451,13 @@ export function AppShell() {
           source: "upload",
         };
         try {
-          await saveImportJob(job, parts);
+          await withIdbTimeout(
+            () => saveImportJob(job, parts),
+            8000,
+            "saveImportJob",
+          );
         } catch {
-          // optional
+          // optional — don't stall Whisper on IDB
         }
         liveJobRef.current = job;
 
@@ -758,10 +790,11 @@ export function AppShell() {
         let parts = partsOverride ?? null;
         if (!parts) {
           // Only remaining parts — never getAll() on Safari.
-          parts = await loadImportJobParts(
-            job.id,
-            job.totalParts,
-            job.nextIndex,
+          parts = await withIdbTimeout(
+            () =>
+              loadImportJobParts(job.id, job.totalParts, job.nextIndex),
+            15000,
+            "loadImportParts",
           );
         }
         liveJobRef.current = job;
@@ -816,10 +849,15 @@ export function AppShell() {
     // crashes Safari iOS ("Un problème récurrent est survenu").
     const peek = async () => {
       try {
-        const job = await peekActiveImportJob();
+        const job = await withIdbTimeout(
+          () => peekActiveImportJob(),
+          2500,
+          "peekImportJob",
+        );
         if (job && !busyRef.current) setPendingResume(job);
       } catch {
-        // IndexedDB unavailable (private mode) — ignore.
+        // IndexedDB unavailable / wedged after Safari OOM — ignore so UI stays usable.
+        setPendingResume(null);
       }
     };
     if (!resumeStarted.current) {
@@ -962,8 +1000,7 @@ export function AppShell() {
                   {pendingResume.totalParts > 1
                     ? ` (partie ${pendingResume.nextIndex + 1}/${pendingResume.totalParts})`
                     : ""}
-                  . Sur Safari, la reprise se lance seulement si vous confirmez —
-                  pour éviter un plantage mémoire.
+                  . Reprenez, abandonnez, ou choisissez un nouveau fichier.
                 </p>
                 <div
                   style={{
