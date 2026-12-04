@@ -19,6 +19,7 @@ type Props = {
 /**
  * Step 1 only — choose the audio file.
  * Safari iOS: opacity-0 overlay input (no hidden + programmatic click).
+ * Desktop: drag-and-drop onto the zone.
  * Always snapshot the File before clearing the input (Safari invalidates it).
  */
 export function ImportPanel({ busy, onAudio, onCancelBusy }: Props) {
@@ -26,21 +27,16 @@ export function ImportPanel({ busy, onAudio, onCancelBusy }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
 
-  async function onFileChange(e: React.ChangeEvent<HTMLInputElement>) {
-    const input = e.target;
-    const picked = input.files?.[0];
-    if (!picked) return;
-
+  async function ingestFile(picked: File) {
     setPicking(true);
     setError(null);
 
     let stable: File;
     try {
-      // MUST copy before input.value = "" — Safari clears the backing store.
       stable = await snapshotPickedAudioFile(picked);
     } catch (err) {
-      input.value = "";
       setPicking(false);
       setError(
         err instanceof Error
@@ -49,9 +45,6 @@ export function ImportPanel({ busy, onAudio, onCancelBusy }: Props) {
       );
       return;
     }
-
-    // Safe to reset now — we hold an independent copy.
-    input.value = "";
 
     try {
       let wav = false;
@@ -87,12 +80,57 @@ export function ImportPanel({ busy, onAudio, onCancelBusy }: Props) {
     }
   }
 
+  async function onFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const input = e.target;
+    const picked = input.files?.[0];
+    if (!picked) return;
+    try {
+      await ingestFile(picked);
+    } finally {
+      // MUST clear after snapshot inside ingestFile's copy — clear here for picker.
+      input.value = "";
+    }
+  }
+
+  function onDragOver(e: React.DragEvent) {
+    if (busy || picking) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    setDragOver(true);
+  }
+
+  function onDragLeave(e: React.DragEvent) {
+    e.preventDefault();
+    setDragOver(false);
+  }
+
+  function onDrop(e: React.DragEvent) {
+    e.preventDefault();
+    setDragOver(false);
+    if (busy || picking) return;
+    const picked = e.dataTransfer.files?.[0];
+    if (!picked) return;
+    void ingestFile(picked);
+  }
+
   const locked = busy || picking;
 
   return (
     <section className="importer" aria-label="1. Choix du fichier audio">
       <p className="pipeline-step-label">1 — Choix du fichier</p>
-      <div className={locked ? "import-file-wrap is-disabled" : "import-file-wrap"}>
+      <div
+        className={
+          locked
+            ? "import-file-wrap is-disabled"
+            : dragOver
+              ? "import-file-wrap is-dragover"
+              : "import-file-wrap"
+        }
+        onDragEnter={onDragOver}
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
+      >
         <input
           id={inputId}
           className="import-file-input"
@@ -129,10 +167,14 @@ export function ImportPanel({ busy, onAudio, onCancelBusy }: Props) {
           </span>
           <span className="import-file-copy">
             <span className="import-hero-label">
-              {picking ? "Lecture du fichier…" : "Choisir un fichier audio"}
+              {picking
+                ? "Lecture du fichier…"
+                : dragOver
+                  ? "Déposez le fichier audio"
+                  : "Choisir un fichier audio"}
             </span>
             <span className="import-hero-hint">
-              WAV, mp3, m4a (Plaud / iPhone). Étape 1 du fil Murmure.
+              WAV, mp3, m4a — clic ou glisser-déposer (ordinateur).
             </span>
           </span>
         </label>

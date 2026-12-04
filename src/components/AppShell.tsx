@@ -1042,7 +1042,7 @@ export function AppShell() {
             <h1 className="headline">Fil exact</h1>
             <p className="lede">
               1 fichier → 2 texte brut → 3 plan → 4 document → 5 validation.
-              Aucun micro.
+              Aucun micro. Téléphone ou ordinateur — mêmes étapes.
             </p>
 
             <ImportFlowStatus
@@ -1235,29 +1235,41 @@ export function AppShell() {
           </div>
         ) : null}
 
-        {view === "journal" ? (
-          <JournalList
-            entries={filtered}
-            query={query}
-            onQuery={setQuery}
-            onOpen={(id) => {
-              setActiveId(id);
-              setView("detail");
-            }}
-          />
-        ) : null}
-
-        {view === "detail" && active ? (
-          <EntryDetail
-            key={active.id}
-            entry={active}
-            onSave={patchActive}
-            onDelete={removeActive}
-            onBack={() => {
-              setActiveId(null);
-              setView("journal");
-            }}
-          />
+        {view === "journal" || view === "detail" ? (
+          <div
+            className={
+              view === "detail" && active
+                ? "journal-layout is-split"
+                : "journal-layout"
+            }
+          >
+            <div className="journal-pane">
+              <JournalList
+                entries={filtered}
+                query={query}
+                onQuery={setQuery}
+                activeId={view === "detail" ? activeId : null}
+                onOpen={(id) => {
+                  setActiveId(id);
+                  setView("detail");
+                }}
+              />
+            </div>
+            {view === "detail" && active ? (
+              <div className="detail-pane">
+                <EntryDetail
+                  key={active.id}
+                  entry={active}
+                  onSave={patchActive}
+                  onDelete={removeActive}
+                  onBack={() => {
+                    setActiveId(null);
+                    setView("journal");
+                  }}
+                />
+              </div>
+            ) : null}
+          </div>
         ) : null}
 
         {view === "compte" ? (

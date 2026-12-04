@@ -557,8 +557,29 @@ button {
   transition: background 160ms ease;
 }
 
+.entry-row:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
 .entry-row:active {
   background: rgba(255, 255, 255, 0.03);
+}
+
+.entry-row.is-active {
+  background: rgba(143, 191, 154, 0.1);
+  border-bottom-color: rgba(143, 191, 154, 0.35);
+}
+
+.journal-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  width: 100%;
+}
+
+.journal-pane,
+.detail-pane {
+  min-width: 0;
 }
 
 .entry-meta {
@@ -930,9 +951,158 @@ code {
   transform: scale(0.98);
 }
 
+/* —— Desktop / laptop (same app, wider chrome) —— */
 @media (min-width: 720px) {
   .shell {
-    max-width: 520px;
-    padding-top: 0.5rem;
+    max-width: 720px;
+    padding: 0 1.5rem 2.75rem;
+    padding-top: 0.35rem;
+  }
+
+  .tabs {
+    grid-template-columns: 1fr 1fr 1fr;
+    max-width: 28rem;
+  }
+
+  .brand {
+    font-size: clamp(2.8rem, 5vw, 3.6rem);
+  }
+
+  .headline {
+    max-width: 22ch;
+    font-size: clamp(1.55rem, 2.4vw, 1.95rem);
+  }
+
+  .lede {
+    max-width: 48ch;
+  }
+
+  .import-file-btn {
+    padding: 1.35rem 1.25rem;
+  }
+
+  .import-file-wrap.is-dragover .import-file-btn {
+    border-color: rgba(143, 191, 154, 0.75);
+    background: rgba(22, 48, 36, 0.85);
+    border-style: solid;
+  }
+
+  .tab:focus-visible,
+  .solid-btn:focus-visible,
+  .ghost-btn:focus-visible,
+  .btn-primary:focus-visible,
+  .btn-ghost:focus-visible,
+  .import-file-input:focus-visible + .import-file-btn,
+  .search input:focus-visible,
+  .field input:focus-visible,
+  .field textarea:focus-visible {
+    outline: 2px solid rgba(143, 191, 154, 0.7);
+    outline-offset: 2px;
+  }
+
+  .pipeline-panel {
+    padding: 1rem 0;
+  }
+
+  .raw-preview,
+  .md-preview {
+    max-height: min(50vh, 28rem);
+  }
+}
+
+@media (min-width: 960px) {
+  .shell {
+    max-width: 1080px;
+    padding-left: 2rem;
+    padding-right: 2rem;
+  }
+
+  .topbar {
+    padding-top: 1rem;
+  }
+
+  .tabs {
+    max-width: 32rem;
+  }
+
+  .home {
+    display: grid;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+    gap: 1.25rem 2rem;
+    align-items: start;
+  }
+
+  .home > .brand,
+  .home > .headline,
+  .home > .lede {
+    grid-column: 1 / -1;
+  }
+
+  .home > .import-flow {
+    grid-column: 1;
+  }
+
+  .home > .pipeline-panel,
+  .home > .importer,
+  .home > .mode-hint,
+  .home > .busy-bar,
+  .home > .build-chip,
+  .home > .status-line,
+  .home > .solid-btn,
+  .home > .ghost-btn {
+    grid-column: 1 / -1;
+  }
+
+  /* Status steps left, import / work right when idle */
+  .home > .importer {
+    grid-column: 2;
+    grid-row: 4;
+    margin-top: 0;
+  }
+
+  .home > .import-flow {
+    grid-row: 4;
+  }
+
+  .journal-layout.is-split {
+    display: grid;
+    grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
+    gap: 1.5rem 1.75rem;
+    align-items: start;
+  }
+
+  .journal-layout.is-split .journal-pane {
+    position: sticky;
+    top: 4.25rem;
+    max-height: calc(100dvh - 5rem);
+    overflow: auto;
+    padding-right: 0.35rem;
+    border-right: 1px solid var(--line);
+  }
+
+  .compte {
+    max-width: 36rem;
+  }
+}
+
+@media (max-width: 959px) {
+  .journal-layout.is-split .journal-pane {
+    display: none;
+  }
+}
+
+@media (pointer: fine) {
+  .tab:hover:not(.is-active) {
+    color: var(--sand-bright);
+  }
+
+  .solid-btn:hover:not(:disabled),
+  .btn-primary:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+
+  .ghost-btn:hover:not(:disabled),
+  .btn-ghost:hover:not(:disabled) {
+    background: rgba(216, 195, 165, 0.1);
   }
 }

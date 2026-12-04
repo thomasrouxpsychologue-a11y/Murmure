@@ -9,9 +9,17 @@ type Props = {
   query: string;
   onQuery: (q: string) => void;
   onOpen: (id: string) => void;
+  /** Highlight the open note (desktop split journal). */
+  activeId?: string | null;
 };
 
-export function JournalList({ entries, query, onQuery, onOpen }: Props) {
+export function JournalList({
+  entries,
+  query,
+  onQuery,
+  onOpen,
+  activeId = null,
+}: Props) {
   const groups = groupByDay(entries);
 
   return (
@@ -42,7 +50,9 @@ export function JournalList({ entries, query, onQuery, onOpen }: Props) {
                 <li key={e.id}>
                   <button
                     type="button"
-                    className="entry-row"
+                    className={
+                      e.id === activeId ? "entry-row is-active" : "entry-row"
+                    }
                     onClick={() => onOpen(e.id)}
                   >
                     <div className="entry-meta">
