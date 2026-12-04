@@ -7,7 +7,11 @@ import { JournalList } from "./JournalList";
 import { EntryDetail } from "./EntryDetail";
 import { DocPreview } from "./DocPreview";
 import { ReportKindPicker } from "./ReportKindPicker";
-import { materializeAudioFile, displayTitleFromFileName } from "../lib/audio-file";
+import {
+  displayTitleFromFileName,
+  isAppleWebKit,
+  materializeAudioFile,
+} from "../lib/audio-file";
 import {
   prepareClientWhisperParts,
   shouldClientSplit,
@@ -384,12 +388,7 @@ export function AppShell() {
     meta: { source: "upload"; durationMs?: number; fileName?: string },
   ) {
     const label = meta.fileName?.trim() || "audio";
-    // Never let a wedged IndexedDB (post-Safari-OOM) block a new import.
-    try {
-      await withIdbTimeout(() => clearAllImportJobs(), 2500, "clearImportJobs");
-    } catch {
-      // ignore — transcription can proceed without resume persistence
-    }
+    // Set busy/phase synchronously so the UI doesn't "flash" idle → gone.
     resumingRef.current = false;
     livePartsRef.current = null;
     liveJobRef.current = null;
@@ -402,8 +401,20 @@ export function AppShell() {
     setImportPhase({ kind: "file", fileName: label });
     announceStepDone("Étape terminée : fichier choisi.");
 
+    // Never let a wedged IndexedDB (post-Safari-OOM) block a new import.
+    try {
+      await withIdbTimeout(() => clearAllImportJobs(), 2500, "clearImportJobs");
+    } catch {
+      // ignore — transcription can proceed without resume persistence
+    }
+
     await withScreenWakeLock(async () => {
       try {
+        if (!blob.size) {
+          throw new Error(
+            "Fichier audio vide après sélection (Safari). Réessayez.",
+          );
+        }
         if (blob.size > UPLOAD_MAX_BYTES) {
           throw new Error(
             `Fichier trop volumineux (max ~${Math.round(UPLOAD_MAX_BYTES / (1024 * 1024))} Mo).`,
@@ -411,18 +422,34 @@ export function AppShell() {
         }
 
         const split = await shouldClientSplit(blob);
+        const compressed =
+          /\.(mp3|mpeg|m4a|mp4|aac)$/i.test(label) ||
+          /mpeg|mp3|mp4|m4a|aac/i.test(blob.type || "");
+        // Safari: decoding a large MP3 in Web Audio often OOMs → white flash /
+        // state reset. Prefer server ffmpeg split when ≤ Whisper max.
+        const safariServerSplit =
+          isAppleWebKit() &&
+          compressed &&
+          split &&
+          blob.size <= WHISPER_MAX_BYTES;
+
         setImportPhase({
           kind: "raw",
           fileName: label,
           progress: true,
-          note: split
-            ? "Préparation / découpage puis retranscription…"
-            : "Retranscription brute…",
+          note: safariServerSplit
+            ? "Envoi au serveur pour découpage…"
+            : split
+              ? "Préparation / découpage puis retranscription…"
+              : "Retranscription brute…",
         });
 
         let parts: File[] = [];
         let clientChunked = false;
-        if (split) {
+        if (safariServerSplit) {
+          parts = [await materializeAudioFile(blob, meta.fileName)];
+          clientChunked = false;
+        } else if (split) {
           try {
             const prepared = await prepareClientWhisperParts(
               blob,
@@ -431,7 +458,6 @@ export function AppShell() {
             parts = prepared.parts;
             clientChunked = prepared.chunked;
             if (!clientChunked || parts.length < 2) {
-              // Compressed file that didn't yield parts — still try force.
               const forced = await prepareClientWhisperParts(
                 blob,
                 meta.fileName,
@@ -443,8 +469,6 @@ export function AppShell() {
               }
             }
           } catch (splitErr) {
-            // MP3 decode can fail on Safari — fall back to one upload ≤25 Mo
-            // so the serveur (ffmpeg) can découper.
             if (blob.size <= WHISPER_MAX_BYTES) {
               setImportPhase({
                 kind: "raw",
@@ -966,8 +990,11 @@ export function AppShell() {
     setStatusMsg("Fichier JSON téléchargé.");
   }
 
+  // Keep the picker mounted during kind "file" (busy) so Safari doesn't
+  // flash-unmount the control before raw progress appears.
   const showFileStep =
     importPhase.kind === "idle" ||
+    importPhase.kind === "file" ||
     importPhase.kind === "error" ||
     importPhase.kind === "done";
   const tpl = getReportTemplate(reportKind);
