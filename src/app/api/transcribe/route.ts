@@ -54,6 +54,18 @@ export async function POST(request: Request) {
     const originalName =
       (raw instanceof File && raw.name ? raw.name : null) || "audio";
 
+    // Safari retry: shorter ffmpeg segments without client Web Audio (OOM).
+    const segRaw = form.get("segmentSeconds");
+    const forceRaw = form.get("forceSplit");
+    const segmentSeconds =
+      typeof segRaw === "string" && /^\d+$/.test(segRaw)
+        ? Number(segRaw)
+        : undefined;
+    const forceSplit =
+      forceRaw === "1" ||
+      forceRaw === "true" ||
+      (typeof forceRaw === "string" && forceRaw.toLowerCase() === "yes");
+
     // Materialize immediately so the request body stream is fully consumed
     // before we open an outbound OpenAI multipart (avoids host 502 crashes).
     let file: File;
@@ -84,7 +96,10 @@ export async function POST(request: Request) {
       );
     }
 
-    const result = await whisperTranscribeSmart(file);
+    const result = await whisperTranscribeSmart(file, {
+      segmentSeconds,
+      forceSplit,
+    });
     return NextResponse.json(
       {
         text: result.text || "(aucun texte détecté)",

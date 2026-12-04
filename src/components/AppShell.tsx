@@ -97,6 +97,8 @@ export function AppShell() {
   const resumeStarted = useRef(false);
   const busyRef = useRef(false);
   const resumingRef = useRef(false);
+  /** Bumped on cancel / new import — ignore stale async work. */
+  const importGenRef = useRef(0);
   /** In-memory parts for mid-session pause — never reload IDB buffers on Safari. */
   const livePartsRef = useRef<File[] | null>(null);
   const liveJobRef = useRef<PersistedImportJob | null>(null);
@@ -105,6 +107,10 @@ export function AppShell() {
   const [pendingResume, setPendingResume] = useState<PersistedImportJob | null>(
     null,
   );
+
+  function isImportStale(gen: number): boolean {
+    return gen !== importGenRef.current;
+  }
 
   function announceStepDone(message: string) {
     setCompletedNotice(message);
@@ -131,15 +137,22 @@ export function AppShell() {
   const filtered = useMemo(() => searchEntries(entries, query), [entries, query]);
   const active = entries.find((e) => e.id === activeId) ?? null;
 
-  async function postTranscribe(file: File): Promise<TranscribeResponse> {
-    const bytes = await file.arrayBuffer();
-    const type = file.type || "application/octet-stream";
-    const name = file.name || "audio.bin";
+  async function postTranscribe(
+    file: File,
+    opts?: { forceSplit?: boolean; segmentSeconds?: number },
+  ): Promise<TranscribeResponse> {
+    // One materialize — retries reuse the same File (Safari RAM).
+    const upload = await materializeAudioFile(file, file.name);
+    const name = upload.name || "audio.bin";
 
     return withBackgroundRetries(
       async () => {
         const form = new FormData();
-        form.append("audio", new File([bytes], name, { type }));
+        form.append("audio", upload);
+        if (opts?.forceSplit) form.append("forceSplit", "1");
+        if (opts?.segmentSeconds != null) {
+          form.append("segmentSeconds", String(opts.segmentSeconds));
+        }
         let res: Response;
         try {
           res = await fetch("/api/transcribe", {
@@ -317,6 +330,9 @@ export function AppShell() {
     livePartsRef.current = parts.slice(startIndex);
 
     for (let i = startIndex; i < parts.length; i++) {
+      if (!busyRef.current && !resumingRef.current) {
+        throw new Error("Import annulé.");
+      }
       const part = parts[i]!;
       const absIndex = progressOffset + i;
       setImportPhase({
@@ -387,6 +403,7 @@ export function AppShell() {
     meta: { source: "upload"; durationMs?: number; fileName?: string },
   ) {
     const label = meta.fileName?.trim() || "audio";
+    const gen = ++importGenRef.current;
     // Set busy/phase synchronously so the UI doesn't "flash" idle → gone.
     resumingRef.current = false;
     livePartsRef.current = null;
@@ -406,9 +423,11 @@ export function AppShell() {
     } catch {
       // ignore — transcription can proceed without resume persistence
     }
+    if (isImportStale(gen)) return;
 
     await withScreenWakeLock(async () => {
       try {
+        if (isImportStale(gen)) return;
         if (!blob.size) {
           throw new Error(
             "Fichier audio vide après sélection (Safari). Réessayez.",
@@ -456,7 +475,11 @@ export function AppShell() {
             );
             parts = prepared.parts;
             clientChunked = prepared.chunked;
-            if (!clientChunked || parts.length < 2) {
+            // Avoid a second full Web Audio decode when the first already ran.
+            if (
+              (!clientChunked || parts.length < 2) &&
+              prepared.method === "none"
+            ) {
               const forced = await prepareClientWhisperParts(
                 blob,
                 meta.fileName,
@@ -486,6 +509,7 @@ export function AppShell() {
         } else {
           parts = [await materializeAudioFile(blob, meta.fileName)];
         }
+        if (isImportStale(gen)) return;
 
         for (const p of parts) {
           if (p.size > WHISPER_MAX_BYTES) {
@@ -516,9 +540,51 @@ export function AppShell() {
         } catch {
           // optional — don't stall Whisper on IDB
         }
+        if (isImportStale(gen)) return;
         liveJobRef.current = job;
 
+        /**
+         * Safari: never decode MP3 in Web Audio after a failed single POST —
+         * that is the recurrent OOM. Re-POST with forceSplit + shorter ffmpeg.
+         */
+        async function safariServerForceSplit(segmentSeconds: number) {
+          if (isImportStale(gen)) return;
+          setImportPhase({
+            kind: "raw",
+            fileName: label,
+            progress: true,
+            note: `Découpage serveur (~${segmentSeconds}s)…`,
+          });
+          announceStepDone(
+            "Échec envoi — découpage serveur (sans Web Audio Safari)…",
+          );
+          const single = await materializeAudioFile(blob, meta.fileName);
+          const data = await postTranscribe(single, {
+            forceSplit: true,
+            segmentSeconds,
+          });
+          if (isImportStale(gen)) return;
+          await onRawReady({
+            label,
+            fullText: data.text,
+            demoMode: data.demoMode,
+            demoMessage: data.message,
+            durationMs: meta.durationMs,
+            fileName: meta.fileName,
+            audioMimeType: single.type,
+            jobId,
+          });
+        }
+
         async function forceSplitAndTranscribe(partBytes: number, note: string) {
+          if (isImportStale(gen)) return;
+          // Safari + compressed: server ffmpeg only (no client Web Audio).
+          if (isAppleWebKit() && compressed && blob.size <= WHISPER_MAX_BYTES) {
+            const seg =
+              partBytes <= CHUNK_RETRY_BYTES ? 45 : 60;
+            await safariServerForceSplit(seg);
+            return;
+          }
           setImportPhase({
             kind: "raw",
             fileName: label,
@@ -537,6 +603,7 @@ export function AppShell() {
               "Découpage impossible sur ce fichier. Réessayez en WAV, ou un export plus léger.",
             );
           }
+          if (isImportStale(gen)) return;
           parts = prepared.parts;
           clientChunked = true;
           const nextJobId = newId();
@@ -554,6 +621,7 @@ export function AppShell() {
           } catch {
             // ignore
           }
+          if (isImportStale(gen)) return;
           liveJobRef.current = nextJob;
           livePartsRef.current = parts;
           setImportPhase({
@@ -576,16 +644,36 @@ export function AppShell() {
         }
 
         try {
-          await runTranscriptionJob({
-            label,
-            parts,
-            clientChunked,
-            durationMs: meta.durationMs,
-            fileName: meta.fileName,
-            jobId,
-            splitHint: split,
-          });
+          if (safariServerSplit) {
+            // One POST; server ffmpeg splits. Avoid client multi-part + Web Audio.
+            const data = await postTranscribe(parts[0]!, {
+              forceSplit: true,
+              segmentSeconds: 90,
+            });
+            if (isImportStale(gen)) return;
+            await onRawReady({
+              label,
+              fullText: data.text,
+              demoMode: data.demoMode,
+              demoMessage: data.message,
+              durationMs: meta.durationMs,
+              fileName: meta.fileName,
+              audioMimeType: parts[0]?.type,
+              jobId,
+            });
+          } else {
+            await runTranscriptionJob({
+              label,
+              parts,
+              clientChunked,
+              durationMs: meta.durationMs,
+              fileName: meta.fileName,
+              jobId,
+              splitHint: split,
+            });
+          }
         } catch (err) {
+          if (isImportStale(gen)) return;
           const msg = err instanceof Error ? err.message : "";
           // 413 / trop lourd → always auto-split (even if original ≤ 25 Mo).
           const needsSplit =
@@ -605,6 +693,7 @@ export function AppShell() {
                 "Fichier trop lourd — découpage automatique en ~2 Mo…",
               );
             } catch (err2) {
+              if (isImportStale(gen)) return;
               if (
                 !(
                   isTransientNetworkError(err2) ||
@@ -621,6 +710,10 @@ export function AppShell() {
               );
             }
           } else if (blob.size <= WHISPER_MAX_BYTES) {
+            if (isAppleWebKit() && compressed) {
+              await safariServerForceSplit(60);
+              return;
+            }
             // Transient network on a small file: one simple retry, no split.
             parts = [await materializeAudioFile(blob, meta.fileName)];
             const retryId = newId();
@@ -640,6 +733,7 @@ export function AppShell() {
             } catch {
               // ignore
             }
+            if (isImportStale(gen)) return;
             await runTranscriptionJob({
               label,
               parts,
@@ -655,6 +749,7 @@ export function AppShell() {
                 "Nouvel essai — découpage ~2 Mo…",
               );
             } catch (err2) {
+              if (isImportStale(gen)) return;
               if (
                 !(
                   isTransientNetworkError(err2) ||
@@ -673,6 +768,7 @@ export function AppShell() {
           }
         }
       } catch (err) {
+        if (isImportStale(gen)) return;
         if (isTransientNetworkError(err)) {
           setImportPhase({
             kind: "raw",
@@ -688,6 +784,7 @@ export function AppShell() {
           setStatusMsg(raw);
         }
       } finally {
+        if (isImportStale(gen)) return;
         // onRawReady already clears busy on success
         if (importPhaseRef.current.kind !== "plan") {
           setBusy(false);
@@ -805,8 +902,10 @@ export function AppShell() {
   }
 
   async function cancelBusyImport() {
+    // Invalidate any in-flight handleAudio / postTranscribe loops.
+    importGenRef.current += 1;
     try {
-      await clearAllImportJobs();
+      await withIdbTimeout(() => clearAllImportJobs(), 2000, "cancelClearJobs");
     } catch {
       // ignore
     }

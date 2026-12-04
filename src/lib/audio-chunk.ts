@@ -49,10 +49,14 @@ export function chunkWavBuffer(buf: Buffer, maxBytes: number): Buffer[] {
   return chunkWavBytes(new Uint8Array(buf), maxBytes).map((u) => Buffer.from(u));
 }
 
-async function chunkWithFfmpeg(file: File): Promise<File[]> {
+async function chunkWithFfmpeg(
+  file: File,
+  segmentSeconds = SEGMENT_SECONDS,
+): Promise<File[]> {
   const dir = await fs.mkdtemp(join(tmpdir(), "murmure-chunk-"));
   const ext = extensionFromName(file.name) || "bin";
   const inputPath = join(dir, `input.${ext}`);
+  const seg = Math.max(30, Math.min(120, Math.round(segmentSeconds)));
   try {
     const bytes = Buffer.from(await file.arrayBuffer());
     await fs.writeFile(inputPath, bytes);
@@ -76,7 +80,7 @@ async function chunkWithFfmpeg(file: File): Promise<File[]> {
         "-f",
         "segment",
         "-segment_time",
-        String(SEGMENT_SECONDS),
+        String(seg),
         "-reset_timestamps",
         "1",
         pattern,
@@ -112,17 +116,21 @@ function shouldSplit(file: File): boolean {
  * Returns one or more files for Whisper.
  * ≤ ~2 Mo → one shot ; above → ~2 Mo parts (never explode tiny files).
  */
-export async function prepareWhisperParts(file: File): Promise<{
+export async function prepareWhisperParts(
+  file: File,
+  opts?: { segmentSeconds?: number; forceSplit?: boolean },
+): Promise<{
   parts: File[];
   chunked: boolean;
   method: "none" | "ffmpeg" | "wav";
 }> {
-  if (!shouldSplit(file)) {
+  const forceSplit = Boolean(opts?.forceSplit);
+  if (!forceSplit && !shouldSplit(file)) {
     return { parts: [file], chunked: false, method: "none" };
   }
 
   if (await hasFfmpeg()) {
-    const parts = await chunkWithFfmpeg(file);
+    const parts = await chunkWithFfmpeg(file, opts?.segmentSeconds);
     return { parts, chunked: parts.length > 1, method: "ffmpeg" };
   }
 
