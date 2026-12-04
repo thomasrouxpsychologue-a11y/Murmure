@@ -120,8 +120,9 @@ export type WhisperSmartResult = {
 /** Découpe si besoin, transcrit chaque part, fusionne le texte. */
 export async function whisperTranscribeSmart(
   file: File,
+  opts?: { segmentSeconds?: number; forceSplit?: boolean },
 ): Promise<WhisperSmartResult> {
-  const prepared = await prepareWhisperParts(file);
+  const prepared = await prepareWhisperParts(file, opts);
   const texts: string[] = [];
   for (const part of prepared.parts) {
     texts.push(await whisperTranscribe(part));
