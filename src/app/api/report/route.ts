@@ -79,6 +79,7 @@ export async function POST(request: Request) {
       kind,
       sections: tpl.sections,
       label: tpl.label,
+      writingHints: tpl.writingHints,
     });
     const markdown = ensureReportSections(raw, kind);
     return NextResponse.json(
