@@ -78,7 +78,7 @@ export function encodeWavSlice(
   return new Blob([ab], { type: "audio/wav" });
 }
 
-/** Split whenever the file is larger than one safe piece (~4 Mo). */
+/** Split whenever the file is larger than one safe piece (~2 Mo). */
 export async function shouldClientSplit(blob: Blob): Promise<boolean> {
   return blob.size > SPLIT_THRESHOLD_BYTES;
 }
@@ -142,7 +142,7 @@ async function splitViaWebAudio(
 }
 
 /**
- * Découpe systématiquement dès que le fichier dépasse une part (~4 Mo).
+ * Découpe systématiquement dès que le fichier dépasse une part (~2 Mo).
  * `force: true` (retry 413) réduit encore la taille de part si besoin.
  * Les tout petits fichiers (≤ taille de part) restent en un seul envoi.
  */
