@@ -4,7 +4,8 @@
  *
  * Safari iOS: never getAll() part buffers on page load — that OOMs WebKit
  * ("Un problème récurrent est survenu"). Peek metadata only; load remaining
- * parts by key, and only when the user resumes.
+ * parts by key, and only when the user resumes. All IDB helpers should be
+ * called behind withIdbTimeout from the UI so a wedged DB can't freeze import.
  */
 
 import type { DiaryEntry } from "./types";
@@ -15,6 +16,9 @@ const JOB_STORE = "importJobs";
 const PART_STORE = "importParts";
 const ENTRY_STORE = "entries";
 const SETTINGS_STORE = "settings";
+
+/** Skip persisting part blobs above this total — metadata only (Safari RAM). */
+const PERSIST_PARTS_MAX_BYTES = 32 * 1024 * 1024;
 
 export type PersistedImportJob = {
   id: string;
@@ -28,6 +32,8 @@ export type PersistedImportJob = {
   demoMessage?: string;
   durationMs?: number;
   source: "upload";
+  /** True when part buffers were not written (large job / Safari). */
+  partsSkipped?: boolean;
 };
 
 type PartRow = {
@@ -75,29 +81,54 @@ function partKey(jobId: string, index: number): string {
   return `${jobId}:${index}`;
 }
 
+async function partExists(jobId: string, index: number): Promise<boolean> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(PART_STORE, "readonly");
+    const req = tx.objectStore(PART_STORE).getKey(partKey(jobId, index));
+    req.onsuccess = () => resolve(req.result !== undefined);
+    req.onerror = () => reject(req.error);
+  });
+}
+
 export async function saveImportJob(
   job: PersistedImportJob,
   parts: File[],
 ): Promise<void> {
-  // Read buffers BEFORE opening the IDB transaction (await would auto-commit).
-  const prepared = await Promise.all(
-    parts.map(async (file, i) => ({
+  const totalBytes = parts.reduce((n, p) => n + (p.size || 0), 0);
+  const skipParts =
+    Boolean(job.partsSkipped) || totalBytes > PERSIST_PARTS_MAX_BYTES;
+
+  const db = await openDb();
+
+  // Metadata first — never block transcription if blob persist fails.
+  {
+    const tx = db.transaction(JOB_STORE, "readwrite");
+    tx.objectStore(JOB_STORE).put({
+      ...job,
+      partsSkipped: skipParts || undefined,
+      totalParts: parts.length,
+    });
+    await txDone(tx);
+  }
+
+  if (skipParts) return;
+
+  // One part at a time (avoid Promise.all of every ArrayBuffer — Safari OOM).
+  for (let i = 0; i < parts.length; i++) {
+    const file = parts[i]!;
+    const buffer = await file.arrayBuffer();
+    const tx = db.transaction(PART_STORE, "readwrite");
+    tx.objectStore(PART_STORE).put({
       key: partKey(job.id, i),
       jobId: job.id,
       index: i,
       name: file.name,
       type: file.type || "application/octet-stream",
-      buffer: await file.arrayBuffer(),
-    })),
-  );
-  const db = await openDb();
-  const tx = db.transaction([JOB_STORE, PART_STORE], "readwrite");
-  tx.objectStore(JOB_STORE).put(job);
-  const partStore = tx.objectStore(PART_STORE);
-  for (const row of prepared) {
-    partStore.put(row);
+      buffer,
+    });
+    await txDone(tx);
   }
-  await txDone(tx);
 }
 
 export async function updateImportJobProgress(
@@ -126,7 +157,6 @@ export async function updateImportJobProgress(
     ...patch,
     updatedAt: patch.updatedAt ?? new Date().toISOString(),
   });
-  // Drop finished part buffers so a later resume stays small (Safari RAM).
   const partStore = tx.objectStore(PART_STORE);
   for (let i = 0; i < nextIndex; i++) {
     partStore.delete(partKey(jobId, i));
@@ -134,7 +164,9 @@ export async function updateImportJobProgress(
   await txDone(tx);
 }
 
-/** Metadata only — safe on Safari cold start (no audio buffers). */
+/**
+ * Metadata only. Auto-clears corrupt / unresumable jobs so the fil stays usable.
+ */
 export async function peekActiveImportJob(): Promise<PersistedImportJob | null> {
   const db = await openDb();
   const jobs = await new Promise<PersistedImportJob[]>((resolve, reject) => {
@@ -156,12 +188,27 @@ export async function peekActiveImportJob(): Promise<PersistedImportJob | null> 
     await clearImportJob(job.id);
     return null;
   }
+  // Parts were never persisted (large job) — cannot cold-resume; clear.
+  if (job.partsSkipped) {
+    await clearImportJob(job.id);
+    return null;
+  }
+  // Heal: next part missing → clear so import isn't stuck behind a dead resume.
+  try {
+    const ok = await partExists(job.id, job.nextIndex);
+    if (!ok) {
+      await clearImportJob(job.id);
+      return null;
+    }
+  } catch {
+    await clearImportJob(job.id).catch(() => undefined);
+    return null;
+  }
   return job;
 }
 
 /**
  * Load only remaining parts (fromIndex…), one key at a time.
- * Never getAll() the part store — that crashes Safari on large jobs.
  */
 export async function loadImportJobParts(
   jobId: string,
@@ -193,28 +240,23 @@ export async function loadImportJobParts(
   return parts;
 }
 
-/** @deprecated Prefer peek + loadImportJobParts — kept for callers. */
+/** @deprecated Prefer peek + loadImportJobParts. */
 export async function loadActiveImportJob(): Promise<{
   job: PersistedImportJob;
   parts: File[];
 } | null> {
   const job = await peekActiveImportJob();
   if (!job) return null;
-  // Only remaining parts — completed ones may already be deleted.
   const remaining = await loadImportJobParts(
     job.id,
     job.totalParts,
     job.nextIndex,
   );
-  // Pad with empty placeholders so indices align with runTranscriptionJob
-  // when startIndex = job.nextIndex (we pass only remaining + startIndex 0
-  // relative — see AppShell resume).
   return { job, parts: remaining };
 }
 
 export async function clearImportJob(jobId: string): Promise<void> {
   const db = await openDb();
-  // Keys only — never load ArrayBuffers just to delete (Safari OOM).
   const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
     const tx = db.transaction(PART_STORE, "readonly");
     const req = tx.objectStore(PART_STORE).getAllKeys();
@@ -241,5 +283,4 @@ export async function clearAllImportJobs(): Promise<void> {
   await txDone(tx);
 }
 
-/** Keep storage.ts DB upgrade in sync — entries still live in same DB. */
 export type { DiaryEntry };
