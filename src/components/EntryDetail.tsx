@@ -33,7 +33,9 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     isReportKind(entry.reportKind) ? entry.reportKind : DEFAULT_REPORT_KIND,
   );
   const [reportMd, setReportMd] = useState(entry.reportMd ?? "");
+  const [diarizationMd, setDiarizationMd] = useState(entry.diarizationMd ?? "");
   const [showRaw, setShowRaw] = useState(!entry.reportMd);
+  const [showDiarization, setShowDiarization] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
@@ -42,16 +44,66 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     setDirty(true);
   }
 
-  function save(extra?: Partial<Pick<DiaryEntry, "reportKind" | "reportMd">>) {
+  function save(
+    extra?: Partial<
+      Pick<DiaryEntry, "reportKind" | "reportMd" | "diarizationMd">
+    >,
+  ) {
     onSave({
       title: title.trim() || entry.title,
       transcript,
       summary: entry.summary,
-      diarizationMd: entry.diarizationMd,
+      diarizationMd:
+        extra?.diarizationMd ?? (diarizationMd.trim() || undefined),
       reportKind: extra?.reportKind ?? reportKind,
       reportMd: extra?.reportMd ?? (reportMd || undefined),
     });
     setDirty(false);
+  }
+
+  async function runTextDiarization() {
+    const body = transcript.trim();
+    if (!body) {
+      window.alert("Aucun texte brut pour la diarisation.");
+      return;
+    }
+    setExportBusy(true);
+    setExportMsg(null);
+    try {
+      const res = await fetch("/api/diarize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          transcript: body,
+          title: title.trim() || entry.title,
+          createdAt: entry.createdAt,
+        }),
+        cache: "no-store",
+      });
+      const data = (await res.json()) as {
+        markdown?: string;
+        error?: string;
+        message?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || "Diarisation impossible.");
+      }
+      const md = data.markdown?.trim() || "";
+      if (!md) throw new Error("Diarisation vide.");
+      setDiarizationMd(md);
+      setShowDiarization(true);
+      save({ diarizationMd: md });
+      setExportMsg(
+        data.message ||
+          "Diarisation par interlocuteur enregistrée (texte intégral).",
+      );
+    } catch (err) {
+      setExportMsg(
+        err instanceof Error ? err.message : "Diarisation impossible.",
+      );
+    } finally {
+      setExportBusy(false);
+    }
   }
 
   function exportText() {
@@ -312,11 +364,44 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
           className="ghost-btn"
           onClick={() => setShowRaw((v) => !v)}
         >
-          {showRaw ? "Masquer le texte brut" : "Voir le texte brut"}
+          {showRaw ? "Masquer le texte brut" : "Voir le texte brut (intégral)"}
         </button>
         <button type="button" className="ghost-btn" onClick={exportText}>
           Exporter le texte brut (.txt)
         </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={() => void runTextDiarization()}
+          disabled={exportBusy || !transcript.trim()}
+        >
+          {exportBusy ? "Diarisation…" : "Diariser par interlocuteur"}
+        </button>
+        {diarizationMd.trim() ? (
+          <>
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => setShowDiarization((v) => !v)}
+            >
+              {showDiarization
+                ? "Masquer la diarisation"
+                : "Voir la diarisation"}
+            </button>
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() =>
+                downloadMarkdownFile(
+                  `diarisation_${title.trim() || entry.title || "note"}`,
+                  diarizationMd,
+                )
+              }
+            >
+              Exporter diarisation (.md)
+            </button>
+          </>
+        ) : null}
         <button
           type="button"
           className="danger-btn"
@@ -330,14 +415,36 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
 
       {showRaw ? (
         <label className="field">
-          <span>Texte brut (retranscription)</span>
+          <span>
+            Texte brut (retranscription complète
+            {transcript.length
+              ? ` — ${transcript.length.toLocaleString("fr-FR")} car.`
+              : ""}
+            )
+          </span>
           <textarea
-            rows={10}
+            className="raw-full-editor"
+            rows={14}
             value={transcript}
             onChange={(e) => {
               setTranscript(e.target.value);
               markDirty();
               if (reportMd) setReportMd("");
+            }}
+          />
+        </label>
+      ) : null}
+
+      {showDiarization && diarizationMd.trim() ? (
+        <label className="field">
+          <span>Diarisation par interlocuteur</span>
+          <textarea
+            className="raw-full-editor"
+            rows={12}
+            value={diarizationMd}
+            onChange={(e) => {
+              setDiarizationMd(e.target.value);
+              markDirty();
             }}
           />
         </label>

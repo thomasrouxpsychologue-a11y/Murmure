@@ -71,6 +71,8 @@ type Draft = {
   jobId?: string;
   reportKind?: ReportKind;
   reportMd?: string;
+  /** Voice (or text) diarization Markdown by interlocutor. */
+  diarizationMd?: string;
 };
 
 function newId(): string {
@@ -276,6 +278,8 @@ export function AppShell() {
     audioMimeType?: string;
     jobId?: string;
     gen?: number;
+    /** Keep in-memory audio briefly for voice diarization. */
+    keepPartsForDiarize?: File[];
   }) {
     if (opts.gen != null && isImportStale(opts.gen)) return;
     const titleFromFile = displayTitleFromFileName(opts.fileName);
@@ -291,7 +295,6 @@ export function AppShell() {
       jobId: opts.jobId,
     };
     setDraft(next);
-    livePartsRef.current = null;
     liveJobRef.current = null;
     setPendingResume(null);
     setImportPhase({
@@ -302,6 +305,81 @@ export function AppShell() {
     announceStepDone("Étape terminée : texte brut prêt. Choisissez le plan.");
     setBusy(false);
     busyRef.current = false;
+
+    const partsForVoice = opts.keepPartsForDiarize?.length
+      ? opts.keepPartsForDiarize
+      : livePartsRef.current;
+    livePartsRef.current = null;
+    if (partsForVoice?.length && opts.gen != null) {
+      void runVoiceDiarization(partsForVoice, entryTitle, opts.gen);
+    }
+  }
+
+  /** Voice diarization while audio parts still available (gpt-4o-transcribe-diarize). */
+  async function runVoiceDiarization(
+    parts: File[],
+    title: string,
+    gen: number,
+  ) {
+    try {
+      const form = new FormData();
+      form.append("title", title);
+      form.append("createdAt", new Date().toISOString());
+      for (const p of parts) {
+        form.append("audio", p, p.name || "audio.wav");
+      }
+      const res = await fetch("/api/diarize-audio", {
+        method: "POST",
+        body: form,
+        cache: "no-store",
+      });
+      if (isImportStale(gen)) return;
+      const data = (await res.json()) as {
+        markdown?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.markdown?.trim()) return;
+      setDraft((prev) =>
+        prev && !isImportStale(gen)
+          ? { ...prev, diarizationMd: data.markdown!.trim() }
+          : prev,
+      );
+      setStatusMsg("Diarisation vocale prête (par interlocuteur).");
+    } catch {
+      // Non-blocking — raw text + CR stay usable.
+    }
+  }
+
+  /** Save full raw transcript to journal without requiring a CR yet. */
+  async function saveRawTranscriptOnly() {
+    if (!draft?.transcript.trim()) return;
+    const now = new Date();
+    const entry: DiaryEntry = {
+      id: newId(),
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      title: draft.title,
+      transcript: draft.transcript,
+      diarizationMd: draft.diarizationMd,
+      durationMs: draft.durationMs,
+      source: "upload",
+      demoMode: draft.demoMode,
+      audioMimeType: draft.audioMimeType,
+    };
+    await withIdbTimeout(() => saveEntry(entry), 4000, "saveRawEntry");
+    if (draft.jobId) {
+      try {
+        await clearImportJob(draft.jobId);
+      } catch {
+        // ignore
+      }
+    }
+    await refresh();
+    announceStepDone("Texte brut enregistré dans le journal (totalité).");
+    setActiveId(entry.id);
+    setView("detail");
+    setDraft(null);
+    setImportPhase({ kind: "done", fileName: entry.title });
   }
 
   async function runTranscriptionJob(opts: {
@@ -411,6 +489,7 @@ export function AppShell() {
       audioMimeType: parts[0]?.type,
       jobId,
       gen,
+      keepPartsForDiarize: parts,
     });
   }
 
@@ -594,6 +673,7 @@ export function AppShell() {
             audioMimeType: single.type,
             jobId,
             gen,
+            keepPartsForDiarize: [single],
           });
         }
 
@@ -693,6 +773,7 @@ export function AppShell() {
               audioMimeType: parts[0]?.type,
               jobId,
               gen,
+              keepPartsForDiarize: parts.slice(),
             });
           } else {
             await runTranscriptionJob({
@@ -928,6 +1009,7 @@ export function AppShell() {
       updatedAt: now.toISOString(),
       title: draft.title,
       transcript: draft.transcript,
+      diarizationMd: draft.diarizationMd,
       reportKind: draft.reportKind || reportKind,
       reportMd: draft.reportMd,
       durationMs: draft.durationMs,
@@ -935,7 +1017,7 @@ export function AppShell() {
       demoMode: draft.demoMode,
       audioMimeType: draft.audioMimeType,
     };
-    await saveEntry(entry);
+    await withIdbTimeout(() => saveEntry(entry), 4000, "saveEntry");
     if (draft.jobId) {
       try {
         await clearImportJob(draft.jobId);
@@ -1313,8 +1395,35 @@ export function AppShell() {
 
             {importPhase.kind === "plan" && draft ? (
               <section className="pipeline-panel" aria-label="3. Choix du plan">
-                <p className="pipeline-step-label">2 — Texte brut (aperçu)</p>
-                <pre className="raw-preview">{draft.transcript.slice(0, 1200)}{draft.transcript.length > 1200 ? "…" : ""}</pre>
+                <p className="pipeline-step-label">2 — Texte brut (intégral)</p>
+                <label className="field">
+                  <span className="sr-only">Texte brut complet</span>
+                  <textarea
+                    className="raw-full-editor"
+                    rows={14}
+                    value={draft.transcript}
+                    onChange={(e) =>
+                      setDraft({ ...draft, transcript: e.target.value })
+                    }
+                  />
+                </label>
+                <p className="lede" style={{ marginTop: 0 }}>
+                  Totalité du texte conservée
+                  {draft.transcript.length
+                    ? ` (${draft.transcript.length.toLocaleString("fr-FR")} caractères)`
+                    : ""}
+                  {draft.diarizationMd
+                    ? " · diarisation vocale prête"
+                    : " · diarisation vocale en cours si audio disponible"}
+                  .
+                </p>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => void saveRawTranscriptOnly()}
+                >
+                  Enregistrer le texte brut dans le journal
+                </button>
                 <p className="pipeline-step-label">3 — Choix du plan</p>
                 <ReportKindPicker
                   value={reportKind}

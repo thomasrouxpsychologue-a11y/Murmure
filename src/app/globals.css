@@ -805,6 +805,22 @@ button {
   color: var(--muted);
 }
 
+.raw-full-editor {
+  width: 100%;
+  min-height: 220px;
+  max-height: min(55vh, 420px);
+  resize: vertical;
+  padding: 0.75rem 0.85rem;
+  font-size: 0.9rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(14, 26, 20, 0.45);
+  color: var(--ink);
+  font-family: var(--font-sans), system-ui, sans-serif;
+}
+
 .doc-preview {
   margin: 0.25rem 0 0.5rem;
 }
