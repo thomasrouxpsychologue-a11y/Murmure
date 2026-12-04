@@ -1,51 +1,81 @@
 "use client";
 
 import { useId, useState } from "react";
-import { blobLooksLikeWav, isAcceptableAudioPick } from "../lib/audio-file";
+import {
+  blobLooksLikeWav,
+  isAcceptableAudioPick,
+  snapshotPickedAudioFile,
+} from "../lib/audio-file";
 
 type Props = {
   busy: boolean;
-  onAudio: (blob: Blob, meta: { source: "upload"; fileName?: string }) => void;
+  onAudio: (
+    blob: Blob,
+    meta: { source: "upload"; fileName?: string },
+  ) => void | Promise<void>;
   onCancelBusy?: () => void;
 };
 
 /**
  * Step 1 only — choose the audio file.
  * Safari iOS: opacity-0 overlay input (no hidden + programmatic click).
+ * Always snapshot the File before clearing the input (Safari invalidates it).
  */
 export function ImportPanel({ busy, onAudio, onCancelBusy }: Props) {
   const inputId = useId();
   const [error, setError] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
 
   async function onFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const input = e.target;
-    const file = input.files?.[0];
-    try {
-      if (!file) return;
+    const picked = input.files?.[0];
+    if (!picked) return;
 
+    setPicking(true);
+    setError(null);
+
+    let stable: File;
+    try {
+      // MUST copy before input.value = "" — Safari clears the backing store.
+      stable = await snapshotPickedAudioFile(picked);
+    } catch (err) {
+      input.value = "";
+      setPicking(false);
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Impossible de lire le fichier. Réessayez.",
+      );
+      return;
+    }
+
+    // Safe to reset now — we hold an independent copy.
+    input.value = "";
+
+    try {
       let wav = false;
       try {
         wav =
-          /\.wa(?:v|ve)$/i.test(file.name || "") ||
-          /wav|wave/i.test(file.type || "") ||
-          (await blobLooksLikeWav(file));
+          /\.wa(?:v|ve)$/i.test(stable.name || "") ||
+          /wav|wave/i.test(stable.type || "") ||
+          (await blobLooksLikeWav(stable));
       } catch {
-        wav = /\.wa(?:v|ve)$/i.test(file.name || "");
+        wav = /\.wa(?:v|ve)$/i.test(stable.name || "");
       }
 
-      if (!wav && !isAcceptableAudioPick(file)) {
+      if (!wav && !isAcceptableAudioPick(stable)) {
         setError("Choisissez un fichier audio (wav, mp3, m4a…).");
+        setPicking(false);
         return;
       }
 
-      const label = file.name?.trim() || (wav ? "audio.wav" : "audio");
+      const label = stable.name?.trim() || (wav ? "audio.wav" : "audio");
       const ensuredName =
         wav && !/\.wa(?:v|ve)$/i.test(label) ? `${label}.wav` : label;
 
-      setError(null);
       setFileName(ensuredName);
-      onAudio(file, { source: "upload", fileName: ensuredName });
+      await onAudio(stable, { source: "upload", fileName: ensuredName });
     } catch (err) {
       setError(
         err instanceof Error
@@ -53,20 +83,22 @@ export function ImportPanel({ busy, onAudio, onCancelBusy }: Props) {
           : "Impossible d’ajouter l’audio. Réessayez.",
       );
     } finally {
-      input.value = "";
+      setPicking(false);
     }
   }
+
+  const locked = busy || picking;
 
   return (
     <section className="importer" aria-label="1. Choix du fichier audio">
       <p className="pipeline-step-label">1 — Choix du fichier</p>
-      <div className={busy ? "import-file-wrap is-disabled" : "import-file-wrap"}>
+      <div className={locked ? "import-file-wrap is-disabled" : "import-file-wrap"}>
         <input
           id={inputId}
           className="import-file-input"
           type="file"
           accept="audio/*,.wav,.wave,.mp3,.m4a,.caf,.aac,.ogg,.webm,.flac"
-          disabled={busy}
+          disabled={locked}
           onChange={(ev) => {
             void onFileChange(ev);
           }}
@@ -96,7 +128,9 @@ export function ImportPanel({ busy, onAudio, onCancelBusy }: Props) {
             </svg>
           </span>
           <span className="import-file-copy">
-            <span className="import-hero-label">Choisir un fichier audio</span>
+            <span className="import-hero-label">
+              {picking ? "Lecture du fichier…" : "Choisir un fichier audio"}
+            </span>
             <span className="import-hero-hint">
               WAV, mp3, m4a (Plaud / iPhone). Étape 1 du fil Murmure.
             </span>
@@ -110,9 +144,9 @@ export function ImportPanel({ busy, onAudio, onCancelBusy }: Props) {
         </button>
       ) : null}
 
-      {fileName && !busy ? (
+      {fileName ? (
         <p className="import-file" aria-live="polite">
-          Fichier : {fileName}
+          {picking ? "Préparation…" : "Fichier"} : {fileName}
         </p>
       ) : null}
       {error ? <p className="form-error">{error}</p> : null}

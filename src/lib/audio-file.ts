@@ -161,6 +161,32 @@ export function toWhisperFile(blob: Blob, rawName?: string | null): File {
 }
 
 /**
+ * Detach a picker File from `<input type=file>` before clearing the input.
+ * Safari iOS invalidates `input.files[0]` when `input.value = ""` — without a
+ * byte copy the import "flashes" then the Blob reads empty / fails.
+ */
+export async function snapshotPickedAudioFile(file: File): Promise<File> {
+  const buf = await file.arrayBuffer();
+  if (!buf.byteLength) {
+    throw new Error("Fichier audio vide ou illisible (Safari). Réessayez.");
+  }
+  const copy = buf.slice(0);
+  const name = file.name?.trim() || "audio";
+  const type =
+    file.type ||
+    (isRiffWaveHeader(copy) ? "audio/wav" : "application/octet-stream");
+  return makeFile([copy], name, type);
+}
+
+/** True on Safari / iOS WebKit (not Chrome-on-iOS branded as CriOS alone). */
+export function isAppleWebKit(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  if (/iPhone|iPad|iPod/i.test(ua)) return true;
+  return /Safari/i.test(ua) && !/Chrome|Chromium|CriOS|EdgiOS|Android/i.test(ua);
+}
+
+/**
  * Always copy bytes into a fresh File. Avoids:
  * - Safari FormData « expected pattern » on exotic names
  * - Node/undici crashes when re-streaming a consumed request Blob to OpenAI (502)
