@@ -102,14 +102,14 @@ async function chunkWithFfmpeg(file: File): Promise<File[]> {
   }
 }
 
-/** Split whenever the original file exceeds one safe part (~4 Mo). */
+/** Split whenever the original file exceeds one safe part (~2 Mo). */
 function shouldSplit(file: File): boolean {
   return file.size > SPLIT_THRESHOLD_BYTES;
 }
 
 /**
  * Returns one or more files for Whisper.
- * ≤ ~4 Mo → one shot ; above → ~4 Mo parts (never explode tiny files).
+ * ≤ ~2 Mo → one shot ; above → ~2 Mo parts (never explode tiny files).
  */
 export async function prepareWhisperParts(file: File): Promise<{
   parts: File[];
