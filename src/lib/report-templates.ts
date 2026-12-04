@@ -11,6 +11,8 @@ export type ReportTemplate = {
   description: string;
   /** H2 section titles in order — the LLM must fill each. */
   sections: string[];
+  /** Extra FR instructions injected into the generation prompt. */
+  writingHints?: string[];
 };
 
 export const REPORT_TEMPLATES: Record<ReportKind, ReportTemplate> = {
@@ -32,14 +34,23 @@ export const REPORT_TEMPLATES: Record<ReportKind, ReportTemplate> = {
     kind: "reunion",
     label: "Compte rendu de réunion",
     shortLabel: "Réunion",
-    description: "Présents, OJ, sujets, décisions, en attente, suite.",
+    description:
+      "Présents ; sujets développés ; discussion ~750 mots ; décisions exhaustives ; attentes ; suite.",
     sections: [
       "Présents",
-      "Ordre du jour",
       "Sujets abordés",
+      "Discussion",
       "Décisions",
-      "En attente",
-      "Programme pour la prochaine réunion",
+      "En attentes",
+      "Sujets à aborder pour la fois d’après",
+    ],
+    writingHints: [
+      "Présents : liste à puces des personnes nommées ou clairement identifiables.",
+      "Sujets abordés : listes développées et complètes (puces ou sous-listes), sans omettre un thème traité dans l’audio.",
+      "Discussion : un résumé développé d’environ 750 mots (viser 700–800), fidèle au déroulé, paragraphes fluides — pas une liste sèche.",
+      "Décisions : développées et exhaustives ; chaque décision en puce avec le contexte utile (qui / quoi / échéance si dit).",
+      "En attentes : uniquement une liste à puces des points en suspens / à suivre.",
+      "Sujets à aborder pour la fois d’après : liste à puces des thèmes proposés pour la prochaine fois.",
     ],
   },
   dipole: {
@@ -100,7 +111,20 @@ export function emptyReportMarkdown(opts: {
         continue;
       }
     }
-    lines.push("_À compléter_");
+    if (opts.kind === "reunion" && section === "Discussion") {
+      lines.push("_Résumé développé (~750 mots) à compléter_");
+    } else if (
+      opts.kind === "reunion" &&
+      (section === "Présents" ||
+        section === "Sujets abordés" ||
+        section === "Décisions" ||
+        section === "En attentes" ||
+        section === "Sujets à aborder pour la fois d’après")
+    ) {
+      lines.push("- _À compléter_");
+    } else {
+      lines.push("_À compléter_");
+    }
     lines.push("");
   }
   if (opts.transcriptHint?.trim()) {

@@ -181,12 +181,17 @@ export async function chatReportMarkdown(opts: {
   kind: "seance" | "reunion" | "dipole";
   sections: string[];
   label: string;
+  writingHints?: string[];
 }): Promise<string> {
   const key = sanitizeApiKey(process.env.OPENAI_API_KEY);
   if (!key) {
     throw new Error("OPENAI_API_KEY missing");
   }
   const sectionList = opts.sections.map((s, i) => `${i + 1}. ${s}`).join("\n");
+  const hints = (opts.writingHints ?? []).map((h) => `- ${h}`);
+  // Réunion : discussion ~750 mots + listes → besoin de plus de tokens.
+  const maxTokens = opts.kind === "reunion" ? 8000 : 4000;
+  const transcriptBudget = opts.kind === "reunion" ? 20000 : 14000;
   const res = await fetch("https://api.openai.com/v1/chat/completions", {
     method: "POST",
     headers: {
@@ -196,7 +201,7 @@ export async function chatReportMarkdown(opts: {
     body: JSON.stringify({
       model: "gpt-4o-mini",
       temperature: 0.2,
-      max_tokens: 4000,
+      max_tokens: maxTokens,
       messages: [
         {
           role: "system",
@@ -208,9 +213,14 @@ export async function chatReportMarkdown(opts: {
             `- Commence par « # ${opts.label} ».`,
             "- Puis exactement ces sections H2, dans cet ordre, chacune remplie :",
             sectionList,
-            "- Utilise des listes à puces quand c’est clair ; phrases courtes, ton professionnel.",
-            "- Si une info manque dans le texte brut, écris « Non précisé dans l’audio » (ne pas inventer).",
+            "- Ton professionnel, français soigné ; ne pas inventer de faits absents du texte.",
+            "- Si une info manque dans le texte brut, écris « Non précisé dans l’audio ».",
             "- N’ajoute pas d’autres sections H2.",
+            ...(hints.length
+              ? ["Consignes spécifiques à ce modèle :", ...hints]
+              : [
+                  "- Utilise des listes à puces quand c’est clair ; phrases courtes.",
+                ]),
           ].join("\n"),
         },
         {
@@ -219,7 +229,7 @@ export async function chatReportMarkdown(opts: {
             opts.title?.trim() ? `Titre : ${opts.title.trim()}` : "Titre : Note",
             "",
             "Texte brut (retranscription) :",
-            opts.transcript.slice(0, 14000),
+            opts.transcript.slice(0, transcriptBudget),
           ].join("\n"),
         },
       ],
