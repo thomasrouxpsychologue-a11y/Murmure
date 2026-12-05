@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
 import { materializeAudioFile } from "../../../lib/audio-file";
-import { WHISPER_MAX_BYTES } from "../../../lib/audio-limits";
 import { buildDiarizationResult, resultToTurns } from "../../../lib/diarization-build";
 import { turnsToMarkdown } from "../../../lib/diarize-md";
 import type { RawDiarizedSegment } from "../../../lib/diarization-types";
@@ -92,7 +91,8 @@ export async function POST(request: Request) {
     const identity = await requireIdentity(request);
     if (identity instanceof Response) return identity;
 
-    if (!rateLimit(`diarize-audio:${identity.sub}`, 10)) {
+    // Sequential per-part uploads for large Plaud files need headroom.
+    if (!rateLimit(`diarize-audio:${identity.sub}`, 60)) {
       return jsonError("Trop de requêtes. Réessayez dans une minute.", 429);
     }
 
@@ -139,7 +139,7 @@ export async function POST(request: Request) {
       if (!raw.size) continue;
       if (raw.size > maxAudioBytes()) {
         return jsonError(
-          `Partie trop volumineuse (max ${Math.round(WHISPER_MAX_BYTES / (1024 * 1024))} Mo).`,
+          `Partie trop volumineuse pour la passerelle (max ${Math.round(maxAudioBytes() / (1024 * 1024))} Mo). Découpez côté client.`,
           413,
         );
       }
@@ -165,7 +165,7 @@ export async function POST(request: Request) {
       if (!hasPrecisionBackend()) {
         if (engine === "precision") {
           return jsonError(
-            "Pipeline précision requis : définissez DIARIZE_PRECISION_URL et démarrez le sidecar pyannote (HF_TOKEN, GPU conseillé).",
+            "Précision non configurée : ajoutez DIARIZE_PRECISION_URL (sidecar GPU public) dans les secrets Cursor. HF_TOKEN reste sur la machine sidecar. Ou choisissez OpenAI.",
             503,
           );
         }
@@ -202,7 +202,7 @@ export async function POST(request: Request) {
       method = out.method;
     } else if (!usedPrecision) {
       return jsonError(
-        "Pipeline précision requis : démarrez le sidecar (DIARIZE_PRECISION_URL + HF_TOKEN).",
+        "Pipeline précision indisponible. Démarrez le sidecar GPU joignable, ou choisissez OpenAI.",
         503,
       );
     }
@@ -227,6 +227,7 @@ export async function POST(request: Request) {
       {
         markdown,
         result,
+        raw,
         demoMode: false,
         method,
         segments: result.rawSegmentCount,
@@ -234,6 +235,7 @@ export async function POST(request: Request) {
         overlaps: result.segments.filter((s) => s.overlap).length,
         shortTurns: result.segments.filter((s) => s.shortTurn).length,
         precision: usedPrecision,
+        durationSec: result.durationSec,
       },
       { headers: { "cache-control": "private, no-store" } },
     );

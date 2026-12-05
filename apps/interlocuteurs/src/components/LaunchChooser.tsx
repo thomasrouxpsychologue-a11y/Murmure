@@ -27,8 +27,10 @@ export function LaunchChooser() {
           <h1 className="headline">Diarisation précise</h1>
           <p className="lede">
             Optimisé pour les exports <strong>Plaud Note (MP3 / WAV)</strong>.
-            Pipeline principal : <strong>pyannote + Whisper large-v3</strong>.
-            Choisissez la surface — même backend ultra-précis.
+            {apiStatus?.precisionReady
+              ? " Pipeline principal : pyannote + Whisper large-v3."
+              : " OpenAI tant que le sidecar précision (GPU) n’est pas joignable."}{" "}
+            Choisissez la surface — même backend.
           </p>
 
           <div className="chooser-cards">
@@ -55,7 +57,9 @@ export function LaunchChooser() {
               ? "Vérification du pipeline…"
               : apiStatus.precisionReady
                 ? `Pipeline précision prêt · build ${apiStatus.buildId ?? "—"}`
-                : `Pipeline précision off — démarrez le sidecar (HF_TOKEN, GPU conseillé) · build ${apiStatus.buildId ?? "—"}`}
+                : apiStatus.openaiReady
+                  ? `Précision off · OpenAI actif · build ${apiStatus.buildId ?? "—"}`
+                  : `Aucun moteur prêt · build ${apiStatus.buildId ?? "—"}`}
           </p>
         </section>
       </main>

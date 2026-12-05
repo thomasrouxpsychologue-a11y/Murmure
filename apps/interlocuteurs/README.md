@@ -13,7 +13,9 @@ Diarisation audio **précise** (qui parle quand) — surfaces **téléphone** et
 | Disque | ~5–10 Go de modèles au premier lancement |
 | `DIARIZE_PRECISION_URL` | URL du sidecar vue depuis Next (ex. `http://127.0.0.1:8090`) |
 
-OpenAI `gpt-4o-transcribe-diarize` reste un **secours explicite** uniquement (pas le défaut).
+OpenAI `gpt-4o-transcribe-diarize` est le **moteur actif** tant que le sidecar précision n’est pas joignable ; pyannote redevient le défaut dès que `/health` répond.
+
+**Anti-413 :** chaque Plaud / micro / drop est découpé en parties courtes (~45 s / ≤ ~1,5 Mo WAV, sous la limite passerelle ~3 Mo). Les parties sont diarisées **en parallèle** (×4) puis recollées sur une timeline continue.
 
 ## Surfaces
 
@@ -23,11 +25,11 @@ OpenAI `gpt-4o-transcribe-diarize` reste un **secours explicite** uniquement (pa
 | `/mobile` | Mobile / PWA : micro + import, relecture tactile |
 | `/desktop` | Bureau : glisser-déposer, frise large, exports |
 
-Les deux appellent `/api/diarize-audio` avec `engine=precision` par défaut.
+Les deux appellent `/api/diarize-audio` ; l’UI choisit `precision` si le sidecar est up, sinon `openai`.
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — pour la précision réelle, le sidecar doit tourner sur une machine joignable (`DIARIZE_PRECISION_URL`). Sans sidecar, l’UI indique clairement que le pipeline précision est off.
+**https://interlocuteurs.apps.grok.bot** — Cursor hosting **ne peut pas** exécuter le GPU pyannote. La précision exige un sidecar externe (`DIARIZE_PRECISION_URL`). Sans URL joignable, OpenAI est sélectionné automatiquement.
 
 ## Local — démarrage recommandé
 
@@ -70,21 +72,19 @@ Sur téléphone (même Wi‑Fi) : `http://<ip-du-pc>:3010/mobile` — ou install
 ## Publish (Cursor)
 
 1. Publier `apps/interlocuteurs` (app privée / équipe).
-2. Lier le secret `DIARIZE_PRECISION_URL` vers un sidecar hébergé (VPN / tunnel / machine GPU).
-3. Optionnel : `OPENAI_API_KEY` pour le bouton « Secours OpenAI ».
-4. `HF_TOKEN` reste **uniquement** côté sidecar (ne pas le mettre dans l’app Next publiée).
+2. Lier le secret `DIARIZE_PRECISION_URL` → URL **HTTPS publique** du sidecar GPU (RunPod, PC + Cloudflare Tunnel / ngrok, VPS CUDA).
+3. `OPENAI_API_KEY` déjà lié → diarisation utilisable immédiatement en mode OpenAI.
+4. `HF_TOKEN` reste **uniquement** côté sidecar (ne **jamais** le binder dans l’app Next publiée).
 
-Sans sidecar joignable depuis le cloud, la diarisation précision ne démarrera pas — c’est voulu (qualité d’abord).
+### Ce que Thomas doit fournir (hors code)
 
-## Secrets
+| Élément | Où le saisir | Notes |
+|---------|--------------|-------|
+| URL du sidecar GPU | Secret Cursor `DIARIZE_PRECISION_URL` | Doit répondre `GET /health` depuis internet |
+| `HF_TOKEN` | **Machine sidecar seulement** | Accepter les modèles pyannote gated ; pas dans Cursor app secrets |
+| ffmpeg + CUDA | Machine sidecar | Voir `precision-sidecar/README.md` |
 
-| Nom | Où | Rôle |
-|-----|-----|------|
-| `DIARIZE_PRECISION_URL` | Next | URL sidecar (requis pour le chemin principal) |
-| `HF_TOKEN` | Sidecar | Modèles pyannote gated |
-| `WHISPER_MODEL` | Sidecar | Défaut `large-v3` |
-| `DIARIZE_DEVICE` | Sidecar | `auto` / `cuda` / `cpu` |
-| `OPENAI_API_KEY` | Next | Secours cloud uniquement |
+Sans URL joignable, l’app cloud reste sur OpenAI — c’est le comportement attendu.
 
 ## Extraction Project dédié
 

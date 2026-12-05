@@ -25,6 +25,9 @@ export function DiarizeApp({ surface }: Props) {
     void d.runDiarize(file);
   }
 
+  const precisionUp = Boolean(d.apiStatus?.precisionReady);
+  const openaiUp = Boolean(d.apiStatus?.openaiReady);
+
   function engineField() {
     return (
       <fieldset className="engine-fieldset" disabled={d.busy}>
@@ -32,11 +35,11 @@ export function DiarizeApp({ surface }: Props) {
           Moteur
         </legend>
         <label
-          className={`engine-option${d.apiStatus?.precisionReady ? "" : " is-muted"}`}
+          className={`engine-option${precisionUp ? "" : " is-muted"}`}
           title={
-            d.apiStatus?.precisionReady
+            precisionUp
               ? "pyannote + Whisper — précision maximale"
-              : "Démarrez le sidecar (DIARIZE_PRECISION_URL, HF_TOKEN, GPU conseillé)"
+              : "Indisponible tant que le sidecar GPU n’est pas joignable"
           }
         >
           <input
@@ -44,21 +47,26 @@ export function DiarizeApp({ surface }: Props) {
             name="engine"
             checked={d.engine === "precision"}
             onChange={() => d.setEngine("precision")}
+            disabled={!precisionUp}
           />
           Précision (pyannote)
         </label>
         <label
-          className={`engine-option${d.apiStatus?.openaiReady ? "" : " is-muted"}`}
-          title="Secours cloud uniquement"
+          className={`engine-option${openaiUp ? "" : " is-muted"}`}
+          title={
+            precisionUp
+              ? "Secours cloud"
+              : "Moteur actif tant que le sidecar précision est off"
+          }
         >
           <input
             type="radio"
             name="engine"
             checked={d.engine === "openai"}
             onChange={() => d.setEngine("openai" as Engine)}
-            disabled={!d.apiStatus?.openaiReady}
+            disabled={!openaiUp}
           />
-          Secours OpenAI
+          {precisionUp ? "Secours OpenAI" : "OpenAI (actif)"}
         </label>
       </fieldset>
     );
@@ -99,8 +107,12 @@ export function DiarizeApp({ surface }: Props) {
             </h1>
             <p className="lede">
               {isMobile
-                ? "Importez un export Plaud (MP3 ou WAV) ou enregistrez au micro. Pipeline pyannote + Whisper large-v3."
-                : "Glissez un export Plaud Note (MP3 / WAV). Pipeline pyannote + Whisper large-v3 — tours courts, chevauchements, voix faibles."}
+                ? precisionUp
+                  ? "Importez un export Plaud (MP3 ou WAV) ou enregistrez au micro. Pipeline pyannote + Whisper large-v3."
+                  : "Importez un export Plaud (MP3 ou WAV) ou enregistrez au micro. OpenAI tant que le sidecar précision n’est pas joignable."
+                : precisionUp
+                  ? "Glissez un export Plaud Note (MP3 / WAV). Pipeline pyannote + Whisper large-v3 — tours courts, chevauchements, voix faibles."
+                  : "Glissez un export Plaud Note (MP3 / WAV). OpenAI actif — pyannote dès que le sidecar GPU répond."}
             </p>
           </div>
 
@@ -188,13 +200,36 @@ export function DiarizeApp({ surface }: Props) {
                 {d.statusMsg}
               </p>
             ) : null}
-            {d.engine === "precision" &&
-            d.apiStatus &&
-            !d.apiStatus.precisionReady ? (
-              <p className="status-line status-warn" role="status">
-                Sidecar précision non joignable. Lancez-le avec HF_TOKEN (et GPU
-                si possible), puis rechargez.
-              </p>
+            {d.apiStatus && !d.apiStatus.precisionReady ? (
+              <div className="setup-banner" role="status">
+                <p className="status-line status-warn">
+                  {d.apiStatus.setupHint ||
+                    (d.apiStatus.precisionConfigured
+                      ? "Sidecar précision configuré mais non joignable."
+                      : "Précision non configurée sur cette app cloud.")}
+                </p>
+                <ol className="setup-steps">
+                  <li>
+                    Machine GPU (RunPod, PC local, VPS) : lancer{" "}
+                    <code>precision-sidecar</code> avec <code>HF_TOKEN</code> +
+                    ffmpeg.
+                  </li>
+                  <li>
+                    Exposer une URL HTTPS publique (tunnel Cloudflare / ngrok).
+                  </li>
+                  <li>
+                    Dans Cursor Secrets, valeur de{" "}
+                    <code>DIARIZE_PRECISION_URL</code> = cette URL — puis
+                    recharger.
+                  </li>
+                </ol>
+                {openaiUp ? (
+                  <p className="setup-fallback">
+                    En attendant, <strong>OpenAI</strong> est sélectionné
+                    automatiquement.
+                  </p>
+                ) : null}
+              </div>
             ) : null}
           </div>
         </section>
@@ -221,8 +256,14 @@ export function DiarizeApp({ surface }: Props) {
             : [
                 d.apiStatus.precisionReady
                   ? "précision pyannote prête"
-                  : "précision off",
-                d.apiStatus.openaiReady ? "secours OpenAI prêt" : null,
+                  : d.apiStatus.precisionConfigured
+                    ? "précision configurée · non joignable"
+                    : "précision off",
+                d.apiStatus.openaiReady
+                  ? d.apiStatus.precisionReady
+                    ? "secours OpenAI prêt"
+                    : "OpenAI actif"
+                  : null,
                 `build ${d.apiStatus.buildId ?? "—"}`,
               ]
                 .filter(Boolean)

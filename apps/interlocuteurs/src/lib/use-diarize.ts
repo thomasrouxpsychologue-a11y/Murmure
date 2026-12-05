@@ -4,32 +4,32 @@ import { useCallback, useEffect, useState } from "react";
 import {
   displayTitleFromFileName,
   isAppleWebKit,
-  materializeAudioFile,
   snapshotPickedAudioFile,
 } from "./audio-file";
 import {
+  GATEWAY_MAX_BYTES,
   isLikelyCompressedAudio,
-  prepareClientWhisperParts,
-  shouldClientSplit,
   UPLOAD_MAX_BYTES,
   WHISPER_MAX_BYTES,
 } from "./client-audio-chunk";
 import { renameSpeaker } from "./diarization-build";
 import type { DiarizationResult } from "./diarization-types";
+import { diarizePartsParallel, ensureGatewayParts } from "./diarize-chunks";
 import { diarizationToMarkdown } from "./export-diarization";
-import { readJsonResponse } from "./http-json";
 import { validatePlaudAudioFile } from "./plaud-audio";
 
 export type ApiStatus = {
   diarizeReady?: boolean;
   whisperReady?: boolean;
+  precisionConfigured?: boolean;
   precisionReady?: boolean;
   openaiReady?: boolean;
+  setupHint?: string | null;
   buildId?: string;
   primaryEngine?: string;
 };
 
-/** Primary = pyannote sidecar; openai is explicit fallback only. */
+/** Prefer pyannote when up; OpenAI until the sidecar is reachable. */
 export type Engine = "precision" | "openai";
 
 export function useDiarize(defaultEngine: Engine = "precision") {
@@ -40,6 +40,7 @@ export function useDiarize(defaultEngine: Engine = "precision") {
   const [meta, setMeta] = useState<string | null>(null);
   const [apiStatus, setApiStatus] = useState<ApiStatus | null>(null);
   const [engine, setEngine] = useState<Engine>(defaultEngine);
+  const [engineTouched, setEngineTouched] = useState(false);
   const [showMd, setShowMd] = useState(false);
   const [markdown, setMarkdown] = useState("");
 
@@ -48,13 +49,25 @@ export function useDiarize(defaultEngine: Engine = "precision") {
       .then((r) => r.json())
       .then((d: ApiStatus) => {
         setApiStatus(d);
-        // Keep precision as primary; only auto-switch UI if precision is down
-        // and the user has not already chosen openai.
-        if (!d.precisionReady && d.openaiReady) {
-          // leave engine as-is; surfaces warn when precision is required
+        if (engineTouched) return;
+        if (d.precisionReady) {
+          setEngine("precision");
+        } else if (d.openaiReady) {
+          setEngine("openai");
         }
       })
-      .catch(() => setApiStatus({ diarizeReady: false, precisionReady: false }));
+      .catch(() =>
+        setApiStatus({
+          diarizeReady: false,
+          precisionConfigured: false,
+          precisionReady: false,
+        }),
+      );
+  }, [engineTouched]);
+
+  const chooseEngine = useCallback((next: Engine) => {
+    setEngineTouched(true);
+    setEngine(next);
   }, []);
 
   const runDiarize = useCallback(
@@ -91,100 +104,77 @@ export function useDiarize(defaultEngine: Engine = "precision") {
         setTitle(entryTitle);
         setStatusMsg(
           check.plaudLikely
-            ? `Export Plaud détecté (${check.label}) — préparation…`
-            : `${check.label} — ${check.tip}`,
+            ? `Export Plaud détecté (${check.label}) — découpage…`
+            : `${check.label} — découpage sous limite passerelle…`,
         );
 
         const compressed = isLikelyCompressedAudio(
           snapped.name,
           snapped.type || "",
         );
+        // Safari + huge compressed: Web Audio decode OOMs — ask for WAV.
         if (isAppleWebKit() && compressed && snapped.size > WHISPER_MAX_BYTES) {
           throw new Error(
-            `Sur Safari, les fichiers compressés de plus de ${Math.round(WHISPER_MAX_BYTES / (1024 * 1024))} Mo provoquent un plantage. Exportez en WAV ou un MP3 plus léger.`,
+            `Sur Safari, les fichiers compressés de plus de ${Math.round(WHISPER_MAX_BYTES / (1024 * 1024))} Mo provoquent un plantage. Exportez en WAV 16 kHz mono, ou un MP3 plus léger.`,
           );
         }
 
         if (engine === "precision" && apiStatus && !apiStatus.precisionReady) {
           throw new Error(
-            "Pipeline précision indisponible. Démarrez le sidecar pyannote (DIARIZE_PRECISION_URL + HF_TOKEN / GPU) — voir la doc.",
+            apiStatus.setupHint ||
+              (apiStatus.precisionConfigured
+                ? "Sidecar précision non joignable. Démarrez la machine GPU (HF_TOKEN, ffmpeg) puis rechargez."
+                : "Précision non configurée. Ajoutez DIARIZE_PRECISION_URL (sidecar GPU public) dans les secrets Cursor, ou utilisez Secours OpenAI."),
           );
         }
 
-        setStatusMsg("Préparation de l’audio…");
-        let parts: File[] = [];
-        const split = await shouldClientSplit(snapped);
-        if (split && !(isAppleWebKit() && compressed)) {
-          const prepared = await prepareClientWhisperParts(
-            snapped,
-            snapped.name,
-          );
-          parts = prepared.parts;
-        } else {
-          parts = [await materializeAudioFile(snapped, snapped.name)];
+        // Always cut under GATEWAY_MAX — every Plaud / micro / drop.
+        setStatusMsg("Découpage en parties courtes (anti-413)…");
+        let parts: File[];
+        try {
+          parts = await ensureGatewayParts(snapped, snapped.name);
+        } catch (splitErr) {
+          // Last resort: if already tiny, send as-is; else surface error.
+          if (snapped.size <= GATEWAY_MAX_BYTES) {
+            parts = [snapped];
+          } else {
+            throw splitErr instanceof Error
+              ? splitErr
+              : new Error("Découpage impossible.");
+          }
         }
 
         for (const p of parts) {
-          if (p.size > WHISPER_MAX_BYTES) {
+          if (p.size > GATEWAY_MAX_BYTES) {
             throw new Error(
-              "Une partie dépasse la limite (25 Mo). Réessayez en WAV découpé.",
+              `Une partie dépasse encore ~${Math.round(GATEWAY_MAX_BYTES / (1024 * 1024))} Mo. Exportez en WAV 16 kHz mono.`,
             );
           }
         }
 
-        const engineLabel =
-          engine === "precision"
-            ? "pyannote + Whisper (précision)"
-            : "OpenAI (secours)";
-        setStatusMsg(
-          parts.length > 1
-            ? `Diarisation (${parts.length} parties, ${engineLabel})…`
-            : `Diarisation précise (${engineLabel})…`,
-        );
+        const { result: built, markdown: md, method, precision } =
+          await diarizePartsParallel({
+            parts,
+            title: entryTitle,
+            engine,
+            onProgress: setStatusMsg,
+          });
 
-        const form = new FormData();
-        form.append("title", entryTitle);
-        form.append("createdAt", new Date().toISOString());
-        form.append("engine", engine);
-        for (const p of parts) {
-          form.append("audio", p, p.name || "audio.wav");
-        }
-
-        const res = await fetch("/api/diarize-audio", {
-          method: "POST",
-          body: form,
-          cache: "no-store",
-        });
-        const data = await readJsonResponse<{
-          markdown?: string;
-          result?: DiarizationResult;
-          error?: string;
-          turns?: number;
-          segments?: number;
-          overlaps?: number;
-          shortTurns?: number;
-          method?: string;
-          precision?: boolean;
-        }>(res, "Diarisation impossible");
-
-        if (!res.ok) {
-          throw new Error(data.error || "Diarisation impossible.");
-        }
-        if (!data.result?.segments?.length) {
-          throw new Error("Diarisation vide.");
-        }
-
-        setResult(data.result);
-        setMarkdown(data.markdown?.trim() || "");
-        setTitle(data.result.title || entryTitle);
+        setResult(built);
+        setMarkdown(md.trim() || "");
+        setTitle(built.title || entryTitle);
         setMeta(
           [
-            data.turns != null ? `${data.turns} tours` : null,
-            data.segments != null ? `${data.segments} segments` : null,
-            data.overlaps ? `${data.overlaps} chevauchements` : null,
-            data.shortTurns ? `${data.shortTurns} tours courts` : null,
-            data.method || null,
-            data.precision ? "précision pyannote" : "secours OpenAI",
+            `${built.segments.length} segments`,
+            parts.length > 1 ? `${parts.length} parties` : null,
+            built.segments.filter((s) => s.overlap).length
+              ? `${built.segments.filter((s) => s.overlap).length} chevauchements`
+              : null,
+            built.segments.filter((s) => s.shortTurn).length
+              ? `${built.segments.filter((s) => s.shortTurn).length} tours courts`
+              : null,
+            method || null,
+            precision ? "précision pyannote" : "OpenAI",
           ]
             .filter(Boolean)
             .join(" · "),
@@ -221,7 +211,7 @@ export function useDiarize(defaultEngine: Engine = "precision") {
     meta,
     apiStatus,
     engine,
-    setEngine,
+    setEngine: chooseEngine,
     showMd,
     setShowMd,
     markdown,

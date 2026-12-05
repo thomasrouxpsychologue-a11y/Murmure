@@ -24,6 +24,12 @@ export async function readJsonResponse<T>(
       );
     }
 
+    if (res.status === 413) {
+      throw new Error(
+        "Fichier trop lourd pour un seul envoi (413). Nouvel essai avec découpage…",
+      );
+    }
+
     const gateway =
       res.status === 502 ||
       res.status === 503 ||
