@@ -66,6 +66,14 @@ export function isRiffWaveHeader(bytes: ArrayBuffer | Uint8Array): boolean {
   );
 }
 
+/** ID3 or MPEG frame sync — Plaud MP3 shares often lack a MIME type. */
+export function isMpegAudioHeader(bytes: ArrayBuffer | Uint8Array): boolean {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (u8.length < 3) return false;
+  if (u8[0] === 0x49 && u8[1] === 0x44 && u8[2] === 0x33) return true;
+  return u8[0] === 0xff && (u8[1]! & 0xe0) === 0xe0;
+}
+
 export async function blobLooksLikeWav(blob: Blob): Promise<boolean> {
   try {
     const head = await blob.slice(0, 12).arrayBuffer();
@@ -210,6 +218,15 @@ export async function materializeAudioFile(
     if (isRiffWaveHeader(copy)) {
       original = /\.wa(?:v|ve)$/i.test(original) ? original : `${original}.wav`;
       return makeFile([copy], "audio.wav", "audio/wav");
+    }
+    // Force .mp3 when payload is MPEG/ID3 (Plaud MP3 via iOS share).
+    if (isMpegAudioHeader(copy)) {
+      original = /\.mp3$/i.test(original) ? original : `${original}.mp3`;
+      return makeFile([copy], "audio.mp3", "audio/mpeg");
+    }
+    // .wave → treat as wav for Whisper / sidecar
+    if (/\.wave$/i.test(original)) {
+      original = original.replace(/\.wave$/i, ".wav");
     }
     const name = safeAudioFileName(original, blob.type);
     const type = mimeForAudio(original, blob.type);

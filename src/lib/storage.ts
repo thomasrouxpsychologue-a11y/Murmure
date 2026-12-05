@@ -95,7 +95,11 @@ export function searchEntries(entries: DiaryEntry[], query: string): DiaryEntry[
   const q = query.trim().toLowerCase();
   if (!q) return entries;
   return entries.filter((e) => {
-    const hay = `${e.title}\n${e.transcript}\n${e.summary ?? ""}`.toLowerCase();
+    const diarizeHay = e.diarization
+      ? e.diarization.segments.map((s) => s.text).join("\n")
+      : (e.diarizationMd ?? "");
+    const hay =
+      `${e.title}\n${e.transcript}\n${e.summary ?? ""}\n${diarizeHay}`.toLowerCase();
     return hay.includes(q);
   });
 }

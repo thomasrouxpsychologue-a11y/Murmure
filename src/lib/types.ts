@@ -1,6 +1,8 @@
+import type { DiarizationResult } from "./diarization-types";
 import type { ReportKind } from "./report-templates";
 
 export type { ReportKind };
+export type { DiarizationResult };
 
 export type DiaryEntry = {
   id: string;
@@ -11,6 +13,8 @@ export type DiaryEntry = {
   summary?: string;
   /** Speaker-diarized Markdown ready for .md export. */
   diarizationMd?: string;
+  /** Structured diarization (timeline, rename, JSON/SRT export). */
+  diarization?: DiarizationResult;
   /** Chosen Markdown report model. */
   reportKind?: ReportKind;
   /** Structured compte-rendu Markdown for the chosen model. */
