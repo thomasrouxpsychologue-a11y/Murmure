@@ -17,8 +17,9 @@ type Props = {
 export function DiarizeApp({ surface }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = useState(false);
-  const d = useDiarize("precision");
   const isMobile = surface === "mobile";
+  // Phone: OpenAI-first so import/record works without a GPU sidecar.
+  const d = useDiarize(isMobile ? "openai" : "precision");
 
   function onPick(files: FileList | null) {
     const file = files?.[0];
@@ -28,8 +29,10 @@ export function DiarizeApp({ surface }: Props) {
 
   const precisionUp = Boolean(d.apiStatus?.precisionReady);
   const openaiUp = Boolean(d.apiStatus?.openaiReady);
+  const showEngineChooser = !isMobile || precisionUp;
 
   function engineField() {
+    if (!showEngineChooser) return null;
     return (
       <fieldset className="engine-fieldset" disabled={d.busy}>
         <legend className={isMobile ? "engine-legend" : "sr-only"}>
@@ -111,14 +114,12 @@ export function DiarizeApp({ surface }: Props) {
             <p className="brand">Interlocuteurs</p>
             <h1 className="headline">
               {isMobile
-                ? "Plaud → diarisation précise"
+                ? "Importer ou enregistrer"
                 : "Plaud MP3 / WAV, tour par tour"}
             </h1>
             <p className="lede">
               {isMobile
-                ? precisionUp
-                  ? "Importez un export Plaud (MP3 ou WAV) ou enregistrez au micro. Pipeline pyannote + Whisper large-v3."
-                  : "Importez un export Plaud (MP3 ou WAV) ou enregistrez au micro. OpenAI tant que le sidecar précision n’est pas joignable."
+                ? "Un tap : Plaud (MP3/WAV) depuis Fichiers, ou micro. Diarisation OpenAI — prêt sans GPU."
                 : precisionUp
                   ? "Glissez un export Plaud Note (MP3 / WAV). Pipeline pyannote + Whisper large-v3 — tours courts, chevauchements, voix faibles."
                   : "Glissez un export Plaud Note (MP3 / WAV). OpenAI actif — pyannote dès que le sidecar GPU répond."}
@@ -209,7 +210,7 @@ export function DiarizeApp({ surface }: Props) {
                 {d.statusMsg}
               </p>
             ) : null}
-            {d.apiStatus && !d.apiStatus.precisionReady ? (
+            {d.apiStatus && !d.apiStatus.precisionReady && !isMobile ? (
               <div className="setup-banner" role="status">
                 <p className="status-line status-warn">
                   {d.apiStatus.setupHint ||
@@ -239,6 +240,11 @@ export function DiarizeApp({ surface }: Props) {
                   </p>
                 ) : null}
               </div>
+            ) : null}
+            {isMobile && openaiUp && !precisionUp ? (
+              <p className="phone-ready" role="status">
+                Prêt sur téléphone — OpenAI · pas besoin de sidecar.
+              </p>
             ) : null}
           </div>
         </section>
@@ -279,6 +285,12 @@ export function DiarizeApp({ surface }: Props) {
                 .filter(Boolean)
                 .join(" · ")}
         </p>
+        {isMobile ? (
+          <p className="install-tip">
+            Astuce iPhone : Partager → <strong>Sur l’écran d’accueil</strong>{" "}
+            pour ouvrir Interlocuteurs comme une app (démarre sur /mobile).
+          </p>
+        ) : null}
       </main>
     </div>
   );

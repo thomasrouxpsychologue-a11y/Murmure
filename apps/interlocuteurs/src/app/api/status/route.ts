@@ -7,7 +7,7 @@ import {
 
 export const runtime = "nodejs";
 
-const BUILD_ID = "interlocuteurs-murmure-link-2026-12-05g";
+const BUILD_ID = "interlocuteurs-phone-onetap-2026-12-05h";
 
 async function probePrecision(): Promise<boolean> {
   if (!hasPrecisionBackend()) return false;

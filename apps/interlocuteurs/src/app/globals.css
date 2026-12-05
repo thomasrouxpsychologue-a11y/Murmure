@@ -587,6 +587,20 @@ textarea {
   color: var(--paper);
 }
 
+.phone-ready {
+  margin: 0.75rem 0 0;
+  font-size: 0.9rem;
+  color: rgba(125, 184, 138, 0.95);
+}
+
+.install-tip {
+  margin: 0.85rem 0 0;
+  max-width: 36ch;
+  font-size: 0.82rem;
+  line-height: 1.4;
+  color: rgba(243, 239, 228, 0.55);
+}
+
 /* Launch chooser */
 .main-chooser {
   width: min(720px, calc(100% - 2rem));

@@ -6,7 +6,7 @@ export function GET() {
       name: "Interlocuteurs",
       short_name: "Interlocuteurs",
       description:
-        "Diarisation audio précise (pyannote) — téléphone ou ordinateur",
+        "Diarisation Plaud sur téléphone — import ou micro, puis journal Murmure",
       start_url: "/mobile",
       display: "standalone",
       orientation: "portrait-primary",
