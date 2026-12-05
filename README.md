@@ -14,6 +14,7 @@ Application web mobile-first (UI française) pour **importer** un audio (Plaud N
 - Persistance **IndexedDB** dans le navigateur (v1 — pas de sync multi-appareil)
 - Export JSON local du journal (onglet Compte)
 - App dédiée **Interlocuteurs** (`apps/interlocuteurs`) — diarisation seule ; pipeline **principal** pyannote + Whisper ; surfaces `/mobile` (PWA) et `/desktop`
+- Lien produit : Interlocuteurs → **Enregistrer dans Murmure** (journal IndexedDB) ; Murmure → lien vers `interlocuteurs.apps.grok.bot`
 
 ## Démarrage local
 

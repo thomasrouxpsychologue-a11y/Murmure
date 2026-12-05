@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useRef, useState } from "react";
+import { murmureAppUrl } from "../lib/murmure-link";
 import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
 import { useDiarize, type Engine } from "../lib/use-diarize";
 import { AudioRecorder } from "./AudioRecorder";
@@ -92,6 +93,14 @@ export function DiarizeApp({ surface }: Props) {
           >
             {isMobile ? "Version bureau" : "Version téléphone"}
           </Link>
+          <a
+            href={murmureAppUrl()}
+            className="nav-switch nav-sister"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Journal Murmure
+          </a>
         </nav>
 
         <section
@@ -247,6 +256,7 @@ export function DiarizeApp({ surface }: Props) {
             onMarkdownChange={d.setMarkdown}
             onNewAudio={() => inputRef.current?.click()}
             compact={isMobile}
+            surface={surface}
           />
         ) : null}
 

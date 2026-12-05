@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import { murmureAppUrl } from "../lib/murmure-link";
 import type { ApiStatus } from "../lib/use-diarize";
 
 /**
@@ -51,6 +52,16 @@ export function LaunchChooser() {
               </span>
             </Link>
           </div>
+
+          <p className="lede sister-lede">
+            Après diarisation,{" "}
+            <strong>Enregistrer dans Murmure</strong> envoie la séance dans le
+            journal{" "}
+            <a href={murmureAppUrl()} target="_blank" rel="noopener noreferrer">
+              murmure.apps.grok.bot
+            </a>
+            .
+          </p>
 
           <p className="build-chip" role="status">
             {apiStatus == null

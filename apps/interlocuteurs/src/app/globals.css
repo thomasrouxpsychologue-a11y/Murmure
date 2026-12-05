@@ -570,8 +570,21 @@ textarea {
   text-underline-offset: 3px;
 }
 
+.nav-switch.nav-sister {
+  margin-left: 0.75rem;
+}
+
 .nav-current {
   color: rgba(243, 239, 228, 0.78);
+}
+
+.sister-lede {
+  margin-top: 0.35rem;
+  max-width: 40ch;
+}
+
+.sister-lede a {
+  color: var(--paper);
 }
 
 /* Launch chooser */
