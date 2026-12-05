@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useRef, useState } from "react";
+import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
 import { useDiarize, type Engine } from "../lib/use-diarize";
 import { AudioRecorder } from "./AudioRecorder";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
@@ -92,12 +93,14 @@ export function DiarizeApp({ surface }: Props) {
           <div className="hero-copy">
             <p className="brand">Interlocuteurs</p>
             <h1 className="headline">
-              {isMobile ? "Enregistrez, puis diarisez" : "Qui parle, tour par tour"}
+              {isMobile
+                ? "Plaud → diarisation précise"
+                : "Plaud MP3 / WAV, tour par tour"}
             </h1>
             <p className="lede">
               {isMobile
-                ? "Micro ou fichier. Pipeline précision pyannote + Whisper — même backend que le bureau."
-                : "Glissez un entretien. Pipeline précision pyannote + Whisper (chevauchements, tours courts, confiance)."}
+                ? "Importez un export Plaud (MP3 ou WAV) ou enregistrez au micro. Pipeline pyannote + Whisper large-v3."
+                : "Glissez un export Plaud Note (MP3 / WAV). Pipeline pyannote + Whisper large-v3 — tours courts, chevauchements, voix faibles."}
             </p>
           </div>
 
@@ -131,12 +134,15 @@ export function DiarizeApp({ surface }: Props) {
             }
           >
             <p className="drop-title">
-              {isMobile ? "Audio de séance" : "Importer un audio"}
+              {isMobile ? "Export Plaud ou micro" : "Import Plaud (MP3 / WAV)"}
             </p>
             <p className="drop-hint">
               {isMobile
-                ? "Enregistrez au micro, ou importez un fichier (mp3, m4a, wav, webm…)."
-                : "Glissez-déposez un fichier, ou choisissez-en un (mp3, m4a, wav…)."}
+                ? "Choisissez un MP3 ou WAV Plaud depuis Fichiers, ou enregistrez au micro. Les exports sans type MIME (iOS) sont détectés automatiquement."
+                : "Glissez-déposez un MP3 ou WAV exporté depuis Plaud Note Pro. Les fichiers .wave / sans extension / octet-stream sont acceptés s’ils sont valides."}
+            </p>
+            <p className="plaud-badge" role="note">
+              Plaud · MP3 &amp; WAV en priorité
             </p>
 
             {engineField()}
@@ -158,14 +164,14 @@ export function DiarizeApp({ surface }: Props) {
                 {d.busy
                   ? "Diarisation…"
                   : isMobile
-                    ? "Importer un fichier"
-                    : "Choisir un fichier"}
+                    ? "Importer MP3 / WAV Plaud"
+                    : "Choisir MP3 ou WAV Plaud"}
               </button>
               <input
                 ref={inputRef}
                 className="file-input"
                 type="file"
-                accept="audio/*,.mp3,.m4a,.wav,.ogg,.flac,.aac,.webm,.mp4"
+                accept={PLAUD_FILE_ACCEPT}
                 onChange={(e) => {
                   onPick(e.target.files);
                   e.target.value = "";

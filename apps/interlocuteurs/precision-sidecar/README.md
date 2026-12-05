@@ -1,62 +1,67 @@
-# Precision diarization sidecar (pyannote + Whisper) — **primary engine**
+# Precision diarization sidecar — Plaud / clinical (primary)
 
-Local HTTP service. Interlocuteurs defaults to this path (`engine=precision`).
+pyannote + faster-whisper **large-v3**, tuned for **Plaud Note MP3/WAV** mono interview audio.
 
-## Requirements (read carefully)
+## Requirements
 
-1. **Hugging Face token** `HF_TOKEN`
-   - Create a token at https://huggingface.co/settings/tokens
-   - Accept the user conditions for:
-     - https://huggingface.co/pyannote/speaker-diarization-3.1
-     - https://huggingface.co/pyannote/segmentation-3.0
-2. **GPU (CUDA) strongly recommended** for clinical / interview-length audio.
-   - CPU works with `DIARIZE_DEVICE=cpu` and a smaller `WHISPER_MODEL` (`medium` / `small`) but is slow.
-3. **Disk** — first run downloads ~5–10 Go of models into the HF / torch cache.
-4. **RAM** — ≥8 Go free recommended; 16 Go+ comfortable with `large-v3`.
+| Need | Detail |
+|------|--------|
+| `HF_TOKEN` | Accept gated `pyannote/speaker-diarization-3.1` + `pyannote/segmentation-3.0` |
+| **ffmpeg** | Required — remux/normalize Plaud MP3/WAV → mono 16 kHz PCM |
+| GPU | **Strongly recommended** (CUDA) |
+| Disk / RAM | ~5–10 Go models ; ≥8 Go RAM libre |
 
-## Pipeline
+## Plaud profile (default)
 
-1. **pyannote/speaker-diarization-3.1** — who speaks when (overlap-aware)
-2. **faster-whisper** — French ASR with word timestamps
-3. **Alignment** — words → speaker intervals (WhisperX-style)
+`DIARIZE_PROFILE=plaud` enables:
 
-Short turns and overlaps are preserved for the Interlocuteurs timeline.
+1. **ffmpeg** normalize: mono, 16 kHz, PCM s16le, mild highpass + loudnorm (quiet speakers)
+2. **pyannote** with `min_speakers=1` / `max_speakers=4` (or fixed `DIARIZE_NUM_SPEAKERS=2` for dyade)
+3. **Whisper large-v3** with sensitive VAD, beam 8, temperature 0 — short turns preserved
 
-## Setup (venv)
+## Setup
 
 ```bash
+# system
+sudo apt-get install -y ffmpeg   # or brew install ffmpeg
+
 cd apps/interlocuteurs/precision-sidecar
-python3 -m venv .venv
-source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
 export HF_TOKEN=hf_...
 export WHISPER_MODEL=large-v3
 export DIARIZE_DEVICE=auto
+export DIARIZE_PROFILE=plaud
+# Thérapeute / patient :
+# export DIARIZE_NUM_SPEAKERS=2
 uvicorn server:app --host 127.0.0.1 --port 8090
 ```
 
-## Setup (Docker + NVIDIA)
+Docker GPU:
 
 ```bash
 export HF_TOKEN=hf_...
 docker compose up
 ```
 
-## Wire the Next app
+## Test a Plaud file
 
 ```bash
-export DIARIZE_PRECISION_URL=http://127.0.0.1:8090
-cd apps/interlocuteurs && npm run dev
+curl -sS -X POST http://127.0.0.1:8090/diarize \
+  -F "audio=@/chemin/export-plaud.wav;type=audio/wav" | jq '.method, (.segments|length), .detail'
 ```
 
-Phone and desktop UIs both use this URL.
+Same for `.mp3`. Expect `method: pyannote-whisperx` and `mono16k=1` in `detail`.
 
-## API
+## Env
 
-- `GET /health` → `{ ok, device, hf_token, heuristic_fallback }`
-- `POST /diarize` multipart `audio` → `{ method, segments[{speaker,text,start,end,confidence?}] }`
-
-## Dev-only heuristic
-
-`ALLOW_HEURISTIC_FALLBACK=1` enables a coarse VAD path if pyannote fails — **not** for clinical use.
+| Variable | Default | Role |
+|----------|---------|------|
+| `HF_TOKEN` | — | pyannote gated |
+| `WHISPER_MODEL` | `large-v3` | ASR |
+| `DIARIZE_DEVICE` | `auto` | cuda / cpu |
+| `DIARIZE_PROFILE` | `plaud` | clinical VAD / beam |
+| `DIARIZE_MIN_SPEAKERS` | `1` | pyannote bound |
+| `DIARIZE_MAX_SPEAKERS` | `4` | pyannote bound |
+| `DIARIZE_NUM_SPEAKERS` | unset | fixed count (overrides min/max) |

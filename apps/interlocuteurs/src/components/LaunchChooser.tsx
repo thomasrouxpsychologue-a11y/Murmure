@@ -26,8 +26,9 @@ export function LaunchChooser() {
           <p className="brand">Interlocuteurs</p>
           <h1 className="headline">Diarisation précise</h1>
           <p className="lede">
-            Pipeline principal : <strong>pyannote + Whisper</strong> (sidecar
-            local). Choisissez la surface adaptée — même backend de précision.
+            Optimisé pour les exports <strong>Plaud Note (MP3 / WAV)</strong>.
+            Pipeline principal : <strong>pyannote + Whisper large-v3</strong>.
+            Choisissez la surface — même backend ultra-précis.
           </p>
 
           <div className="chooser-cards">
@@ -35,16 +36,16 @@ export function LaunchChooser() {
               <span className="chooser-kicker">Téléphone</span>
               <span className="chooser-title">Mobile / PWA</span>
               <span className="chooser-copy">
-                Enregistrer ou importer, relecture tactile, export. Idéal en
-                séance ou sur le terrain.
+                Importer un MP3/WAV Plaud depuis Fichiers, ou enregistrer au
+                micro. Relecture tactile et export.
               </span>
             </Link>
             <Link href="/desktop" className="chooser-card chooser-desktop">
               <span className="chooser-kicker">Ordinateur</span>
               <span className="chooser-title">Bureau</span>
               <span className="chooser-copy">
-                Glisser-déposer, frise large, renommage et exports JSON / SRT /
-                Markdown.
+                Glisser-déposer un export Plaud, frise large, renommage et
+                exports JSON / SRT / Markdown.
               </span>
             </Link>
           </div>

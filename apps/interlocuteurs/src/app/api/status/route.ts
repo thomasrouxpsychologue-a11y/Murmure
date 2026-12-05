@@ -7,7 +7,7 @@ import {
 
 export const runtime = "nodejs";
 
-const BUILD_ID = "interlocuteurs-precision-primary-2026-12-05b";
+const BUILD_ID = "interlocuteurs-plaud-precision-2026-12-05c";
 
 async function probePrecision(): Promise<boolean> {
   if (!hasPrecisionBackend()) return false;

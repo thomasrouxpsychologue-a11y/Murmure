@@ -11,8 +11,14 @@ Env:
   HF_TOKEN              Hugging Face token (required for pyannote models)
   WHISPER_MODEL         default: large-v3 (use medium / small on CPU)
   DIARIZE_DEVICE        cuda | cpu | auto (default auto)
+  DIARIZE_PROFILE       plaud (default) | generic — clinical mono tuning
+  DIARIZE_MIN_SPEAKERS  default 1
+  DIARIZE_MAX_SPEAKERS  default 4 (dyad + occasional 3rd)
+  DIARIZE_NUM_SPEAKERS  optional fixed count (e.g. 2 for thérapeute/patient)
   HOST / PORT           bind address (default 127.0.0.1:8090)
   ALLOW_HEURISTIC_FALLBACK  if 1, serve a coarse VAD+energy fallback without models
+
+Plaud exports (MP3/WAV) are remuxed to mono 16 kHz PCM via ffmpeg before inference.
 
 Returns JSON:
   { "method": "pyannote-whisperx", "segments": [ {speaker, text, start, end, confidence} ] }
@@ -21,6 +27,8 @@ Returns JSON:
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import tempfile
 import traceback
 from typing import Any
@@ -29,7 +37,7 @@ import numpy as np
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="Interlocuteurs precision diarization", version="1.0.0")
+app = FastAPI(title="Interlocuteurs precision diarization", version="1.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -98,19 +106,118 @@ def _write_temp_audio(data: bytes, suffix: str) -> str:
     return path
 
 
+def _profile() -> str:
+    return (os.environ.get("DIARIZE_PROFILE") or "plaud").strip().lower()
+
+
+def _ffmpeg_bin() -> str | None:
+    return shutil.which("ffmpeg")
+
+
+def _normalize_plaud_mono16k(src_path: str) -> str:
+    """
+    Remux/resample Plaud MP3/WAV (and quirks) → mono 16 kHz PCM WAV.
+    Required for stable pyannote + Whisper on clinical mono recordings.
+    """
+    ffmpeg = _ffmpeg_bin()
+    if not ffmpeg:
+        raise RuntimeError(
+            "ffmpeg absent — installez ffmpeg pour normaliser les exports Plaud "
+            "(MP3/WAV → mono 16 kHz). Ex. apt install ffmpeg"
+        )
+    fd, out_path = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    # -ac 1 mono · -ar 16000 · PCM s16le · mild highpass for room rumble
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        src_path,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        "-af",
+        "highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=11",
+        out_path,
+    ]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as err:
+        try:
+            os.remove(out_path)
+        except OSError:
+            pass
+        detail = (err.stderr or err.stdout or str(err)).strip()[:400]
+        raise RuntimeError(
+            "ffmpeg n’a pas pu lire/convertir ce fichier. "
+            "Réexportez en MP3 ou WAV PCM depuis Plaud, ou remuxez manuellement. "
+            f"Détail: {detail}"
+        ) from err
+    if not os.path.getsize(out_path):
+        raise RuntimeError("ffmpeg a produit un WAV vide — fichier Plaud illisible.")
+    return out_path
+
+
+def _speaker_bounds() -> dict[str, int]:
+    """Interview / clinical defaults: 1–4 speakers; optional fixed count."""
+    out: dict[str, int] = {}
+    num = (os.environ.get("DIARIZE_NUM_SPEAKERS") or "").strip()
+    if num.isdigit() and int(num) >= 1:
+        out["num_speakers"] = int(num)
+        return out
+    mn = (os.environ.get("DIARIZE_MIN_SPEAKERS") or "1").strip()
+    mx = (os.environ.get("DIARIZE_MAX_SPEAKERS") or "4").strip()
+    if mn.isdigit():
+        out["min_speakers"] = max(1, int(mn))
+    if mx.isdigit():
+        out["max_speakers"] = max(out.get("min_speakers", 1), int(mx))
+    return out
+
+
 def _diarize_annotation(path: str):
     pipeline = _load_pipeline()
-    return pipeline(path)
+    kwargs = _speaker_bounds()
+    # Plaud clinical mono: slightly more sensitive clustering for quiet speakers
+    # is handled via speaker count bounds + normalized loudness; pyannote 3.1
+    # accepts min/max/num_speakers on call.
+    return pipeline(path, **kwargs)
 
 
 def _transcribe_words(path: str) -> list[dict[str, Any]]:
     model = _load_whisper()
+    plaud = _profile() == "plaud"
+    # Quiet speakers / short turns (therapy, interview): more sensitive VAD,
+    # higher beam, no temperature sampling.
+    vad_parameters = (
+        {
+            "threshold": 0.35,
+            "min_silence_duration_ms": 280,
+            "speech_pad_ms": 240,
+            "min_speech_duration_ms": 120,
+        }
+        if plaud
+        else None
+    )
     segments, _info = model.transcribe(
         path,
         language="fr",
         word_timestamps=True,
         vad_filter=True,
-        beam_size=5,
+        vad_parameters=vad_parameters,
+        beam_size=8 if plaud else 5,
+        best_of=5 if plaud else 3,
+        temperature=0.0,
+        condition_on_previous_text=True,
+        # Reduce hallucinations on long quiet stretches
+        no_speech_threshold=0.5 if plaud else 0.6,
+        compression_ratio_threshold=2.4,
     )
     words: list[dict[str, Any]] = []
     for seg in segments:
@@ -343,14 +450,22 @@ def _heuristic_diarize(path: str) -> list[dict[str, Any]]:
 
 
 def run_precision_pipeline(path: str) -> dict[str, Any]:
+    norm_path: str | None = None
     try:
-        annotation = _diarize_annotation(path)
-        words = _transcribe_words(path)
+        # Always normalize Plaud/clinical audio to mono 16 kHz PCM.
+        norm_path = _normalize_plaud_mono16k(path)
+        work = norm_path
+        annotation = _diarize_annotation(work)
+        words = _transcribe_words(work)
         segments = _align_words_to_speakers(annotation, words)
+        bounds = _speaker_bounds()
         return {
             "method": "pyannote-whisperx",
             "segments": segments,
-            "detail": f"device={_device or _pick_device()}",
+            "detail": (
+                f"device={_device or _pick_device()};profile={_profile()};"
+                f"mono16k=1;bounds={bounds}"
+            ),
         }
     except Exception as primary_err:
         allow = os.environ.get("ALLOW_HEURISTIC_FALLBACK", "").strip() in (
@@ -360,12 +475,19 @@ def run_precision_pipeline(path: str) -> dict[str, Any]:
         )
         if not allow:
             raise primary_err
-        segments = _heuristic_diarize(path)
+        work = norm_path or path
+        segments = _heuristic_diarize(work)
         return {
             "method": "heuristic-fallback",
             "segments": segments,
             "detail": f"fallback after: {primary_err}",
         }
+    finally:
+        if norm_path:
+            try:
+                os.remove(norm_path)
+            except OSError:
+                pass
 
 
 @app.get("/health")
@@ -373,9 +495,13 @@ def health():
     return {
         "ok": True,
         "device": _pick_device(),
+        "profile": _profile(),
+        "ffmpeg": bool(_ffmpeg_bin()),
+        "whisper_model": (os.environ.get("WHISPER_MODEL") or "large-v3").strip(),
         "hf_token": bool(
             (os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_TOKEN") or "").strip()
         ),
+        "speaker_bounds": _speaker_bounds(),
         "heuristic_fallback": os.environ.get("ALLOW_HEURISTIC_FALLBACK", "").strip()
         in ("1", "true", "yes"),
     }
@@ -387,7 +513,20 @@ async def diarize(audio: UploadFile = File(...)):
     if not raw:
         raise HTTPException(status_code=400, detail="Fichier audio vide.")
     name = audio.filename or "audio.wav"
-    suffix = os.path.splitext(name)[1] or ".wav"
+    # Plaud quirk: .wave → .wav; missing ext → sniff
+    lower = name.lower()
+    if lower.endswith(".wave"):
+        suffix = ".wav"
+    elif "." in os.path.basename(name):
+        suffix = os.path.splitext(name)[1]
+    elif len(raw) >= 12 and raw[0:4] == b"RIFF" and raw[8:12] == b"WAVE":
+        suffix = ".wav"
+    elif len(raw) >= 3 and (
+        raw[0:3] == b"ID3" or (raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0)
+    ):
+        suffix = ".mp3"
+    else:
+        suffix = ".wav"
     path = _write_temp_audio(raw, suffix)
     try:
         try:

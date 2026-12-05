@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   displayTitleFromFileName,
-  isAcceptableAudioPick,
   isAppleWebKit,
   materializeAudioFile,
   snapshotPickedAudioFile,
@@ -19,6 +18,7 @@ import { renameSpeaker } from "./diarization-build";
 import type { DiarizationResult } from "./diarization-types";
 import { diarizationToMarkdown } from "./export-diarization";
 import { readJsonResponse } from "./http-json";
+import { validatePlaudAudioFile } from "./plaud-audio";
 
 export type ApiStatus = {
   diarizeReady?: boolean;
@@ -73,8 +73,14 @@ export function useDiarize(defaultEngine: Engine = "precision") {
             `Fichier trop volumineux (max ~${Math.round(UPLOAD_MAX_BYTES / (1024 * 1024))} Mo).`,
           );
         }
-        if (!isAcceptableAudioPick(file) && !/\.(webm|ogg|m4a|mp4|wav|mp3)$/i.test(file.name || "")) {
-          throw new Error("Choisissez un fichier audio (mp3, m4a, wav, webm…).");
+
+        const check = await validatePlaudAudioFile(file);
+        if (!check.ok) {
+          throw new Error(
+            check.detail
+              ? `${check.error} ${check.detail}`
+              : check.error,
+          );
         }
 
         const snapped = await snapshotPickedAudioFile(file);
@@ -83,6 +89,11 @@ export function useDiarize(defaultEngine: Engine = "precision") {
           displayTitleFromFileName(snapped.name) ||
           "Diarisation";
         setTitle(entryTitle);
+        setStatusMsg(
+          check.plaudLikely
+            ? `Export Plaud détecté (${check.label}) — préparation…`
+            : `${check.label} — ${check.tip}`,
+        );
 
         const compressed = isLikelyCompressedAudio(
           snapped.name,
