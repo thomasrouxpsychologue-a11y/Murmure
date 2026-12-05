@@ -509,6 +509,42 @@ textarea {
   color: var(--warn);
 }
 
+.setup-banner {
+  margin-top: 0.85rem;
+  padding: 0.85rem 0.95rem;
+  border: 1px solid rgba(212, 162, 90, 0.35);
+  border-radius: 0.75rem;
+  background: rgba(20, 16, 10, 0.45);
+  text-align: left;
+}
+
+.setup-banner .status-line {
+  margin: 0 0 0.55rem;
+}
+
+.setup-steps {
+  margin: 0;
+  padding-left: 1.15rem;
+  font-size: 0.86rem;
+  line-height: 1.45;
+  color: rgba(243, 239, 228, 0.72);
+}
+
+.setup-steps li + li {
+  margin-top: 0.35rem;
+}
+
+.setup-steps code {
+  font-size: 0.8em;
+  color: rgba(243, 239, 228, 0.92);
+}
+
+.setup-fallback {
+  margin: 0.65rem 0 0;
+  font-size: 0.88rem;
+  color: rgba(125, 184, 138, 0.95);
+}
+
 /* Surface switcher */
 .surface-nav {
   display: flex;
@@ -534,8 +570,35 @@ textarea {
   text-underline-offset: 3px;
 }
 
+.nav-switch.nav-sister {
+  margin-left: 0.75rem;
+}
+
 .nav-current {
   color: rgba(243, 239, 228, 0.78);
+}
+
+.sister-lede {
+  margin-top: 0.35rem;
+  max-width: 40ch;
+}
+
+.sister-lede a {
+  color: var(--paper);
+}
+
+.phone-ready {
+  margin: 0.75rem 0 0;
+  font-size: 0.9rem;
+  color: rgba(125, 184, 138, 0.95);
+}
+
+.install-tip {
+  margin: 0.85rem 0 0;
+  max-width: 36ch;
+  font-size: 0.82rem;
+  line-height: 1.4;
+  color: rgba(243, 239, 228, 0.55);
 }
 
 /* Launch chooser */

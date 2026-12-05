@@ -7,7 +7,7 @@ import {
 
 export const runtime = "nodejs";
 
-const BUILD_ID = "interlocuteurs-plaud-precision-2026-12-05c";
+const BUILD_ID = "interlocuteurs-phone-onetap-2026-12-05h";
 
 async function probePrecision(): Promise<boolean> {
   if (!hasPrecisionBackend()) return false;
@@ -29,17 +29,40 @@ async function probePrecision(): Promise<boolean> {
   }
 }
 
+function precisionSetupHint(
+  configured: boolean,
+  ready: boolean,
+): string | null {
+  if (ready) return null;
+  if (!configured) {
+    return (
+      "Précision non configurée : Cursor hosting n’exécute pas le GPU pyannote. " +
+      "Ajoutez DIARIZE_PRECISION_URL (URL publique du sidecar) dans les secrets Cursor. " +
+      "HF_TOKEN + ffmpeg restent sur la machine GPU — pas dans l’app Next."
+    );
+  }
+  return (
+    "Sidecar précision configuré mais non joignable : démarrez le service GPU " +
+    "(HF_TOKEN, ffmpeg) et vérifiez que l’URL est atteignable depuis le cloud " +
+    "(tunnel / HTTPS public)."
+  );
+}
+
 export async function GET() {
   const openaiReady = hasOpenAiKey();
+  const precisionConfigured = hasPrecisionBackend();
   const precisionReady = await probePrecision();
+  const setupHint = precisionSetupHint(precisionConfigured, precisionReady);
   return NextResponse.json(
     {
-      /** Primary readiness = precision sidecar. */
-      diarizeReady: precisionReady,
+      /** Any usable engine (precision preferred when up). */
+      diarizeReady: precisionReady || openaiReady,
       whisperReady: openaiReady,
       openaiReady,
+      precisionConfigured,
       precisionReady,
-      primaryEngine: "pyannote-whisperx",
+      setupHint,
+      primaryEngine: precisionReady ? "pyannote-whisperx" : "openai",
       buildId: BUILD_ID,
       product: "diarize-only",
     },

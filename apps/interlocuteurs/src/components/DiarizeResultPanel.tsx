@@ -1,11 +1,16 @@
 "use client";
 
+import { useState } from "react";
 import type { DiarizationResult } from "../lib/diarization-types";
 import {
   downloadDiarizationJson,
   downloadDiarizationMarkdown,
   downloadDiarizationSrt,
 } from "../lib/export-diarization";
+import {
+  buildMurmureHandoff,
+  sendToMurmureJournal,
+} from "../lib/murmure-link";
 import { DiarizationTimeline } from "./DiarizationTimeline";
 import { SpeakerEditor } from "./SpeakerEditor";
 
@@ -22,6 +27,7 @@ type Props = {
   onNewAudio: () => void;
   /** Compact export row for narrow screens. */
   compact?: boolean;
+  surface?: "mobile" | "desktop";
 };
 
 export function DiarizeResultPanel({
@@ -36,7 +42,40 @@ export function DiarizeResultPanel({
   onMarkdownChange,
   onNewAudio,
   compact,
+  surface,
 }: Props) {
+  const [handoffMsg, setHandoffMsg] = useState<string | null>(null);
+  const [handoffBusy, setHandoffBusy] = useState(false);
+
+  async function onSaveToMurmure() {
+    setHandoffBusy(true);
+    setHandoffMsg(null);
+    try {
+      const payload = buildMurmureHandoff({
+        title,
+        result,
+        markdown,
+        surface,
+      });
+      const mode = await sendToMurmureJournal(payload);
+      setHandoffMsg(
+        mode === "posted"
+          ? "Ouverture de Murmure — la note est envoyée au journal."
+          : mode === "clipboard"
+            ? "Contenu copié — Murmure va importer depuis le presse-papiers."
+            : "Fichier JSON téléchargé — importez-le dans Murmure → Compte.",
+      );
+    } catch (err) {
+      setHandoffMsg(
+        err instanceof Error
+          ? err.message
+          : "Envoi vers Murmure impossible.",
+      );
+    } finally {
+      setHandoffBusy(false);
+    }
+  }
+
   return (
     <section className="result" aria-label="Résultat">
       <div className="result-head">
@@ -48,6 +87,14 @@ export function DiarizeResultPanel({
           <button
             type="button"
             className="solid-btn"
+            disabled={busy || handoffBusy || !result.segments.length}
+            onClick={() => void onSaveToMurmure()}
+          >
+            {handoffBusy ? "Envoi…" : "Enregistrer dans Murmure"}
+          </button>
+          <button
+            type="button"
+            className="ghost-btn"
             onClick={() => downloadDiarizationJson(result)}
           >
             JSON
@@ -76,6 +123,11 @@ export function DiarizeResultPanel({
           </button>
         </div>
       </div>
+      {handoffMsg ? (
+        <p className="status-line" role="status">
+          {handoffMsg}
+        </p>
+      ) : null}
 
       <SpeakerEditor speakers={result.speakers} onRename={onRename} />
       <DiarizationTimeline result={result} />

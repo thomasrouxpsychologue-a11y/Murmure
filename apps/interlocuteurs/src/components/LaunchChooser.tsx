@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import { murmureAppUrl } from "../lib/murmure-link";
 import type { ApiStatus } from "../lib/use-diarize";
 
 /**
@@ -27,8 +28,10 @@ export function LaunchChooser() {
           <h1 className="headline">Diarisation précise</h1>
           <p className="lede">
             Optimisé pour les exports <strong>Plaud Note (MP3 / WAV)</strong>.
-            Pipeline principal : <strong>pyannote + Whisper large-v3</strong>.
-            Choisissez la surface — même backend ultra-précis.
+            {apiStatus?.precisionReady
+              ? " Pipeline principal : pyannote + Whisper large-v3."
+              : " OpenAI tant que le sidecar précision (GPU) n’est pas joignable."}{" "}
+            Choisissez la surface — même backend.
           </p>
 
           <div className="chooser-cards">
@@ -50,12 +53,24 @@ export function LaunchChooser() {
             </Link>
           </div>
 
+          <p className="lede sister-lede">
+            Après diarisation,{" "}
+            <strong>Enregistrer dans Murmure</strong> envoie la séance dans le
+            journal{" "}
+            <a href={murmureAppUrl()} target="_blank" rel="noopener noreferrer">
+              murmure.apps.grok.bot
+            </a>
+            .
+          </p>
+
           <p className="build-chip" role="status">
             {apiStatus == null
               ? "Vérification du pipeline…"
               : apiStatus.precisionReady
                 ? `Pipeline précision prêt · build ${apiStatus.buildId ?? "—"}`
-                : `Pipeline précision off — démarrez le sidecar (HF_TOKEN, GPU conseillé) · build ${apiStatus.buildId ?? "—"}`}
+                : apiStatus.openaiReady
+                  ? `Précision off · OpenAI actif · build ${apiStatus.buildId ?? "—"}`
+                  : `Aucun moteur prêt · build ${apiStatus.buildId ?? "—"}`}
           </p>
         </section>
       </main>

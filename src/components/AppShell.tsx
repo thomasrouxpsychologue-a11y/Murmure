@@ -60,6 +60,14 @@ import type {
 } from "../lib/types";
 import { withScreenWakeLock } from "../lib/wake-lock";
 import { readJsonResponse } from "../lib/http-json";
+import {
+  HANDOFF_READY_TYPE,
+  HANDOFF_TYPE,
+  interlocuteursAppUrl,
+  isInterlocuteursOrigin,
+  parseInterlocuteursHandoff,
+  type InterlocuteursHandoffV1,
+} from "../lib/sister-apps";
 
 type View = "home" | "journal" | "detail" | "compte";
 
@@ -132,6 +140,48 @@ export function AppShell() {
     startTransition(() => setEntries(rows));
   }, []);
 
+  const ingestInterlocuteursHandoff = useCallback(
+    async (handoff: InterlocuteursHandoffV1) => {
+      const now = new Date().toISOString();
+      const entry: DiaryEntry = {
+        id: newId(),
+        createdAt: handoff.createdAt || now,
+        updatedAt: now,
+        title: handoff.title.trim() || "Diarisation Interlocuteurs",
+        transcript: handoff.transcript.trim(),
+        diarizationMd: handoff.diarizationMd.trim() || undefined,
+        diarization:
+          handoff.diarization &&
+          typeof handoff.diarization === "object" &&
+          Array.isArray(
+            (handoff.diarization as DiarizationResult).segments,
+          )
+            ? (handoff.diarization as DiarizationResult)
+            : undefined,
+        source: "upload",
+        demoMode: false,
+      };
+      await withIdbTimeout(() => saveEntry(entry), 4000, "saveInterlocuteurs");
+      await refresh();
+      setActiveId(entry.id);
+      setView("detail");
+      setStatusMsg("Séance Interlocuteurs enregistrée dans le journal.");
+      announceStepDone("Import Interlocuteurs → note créée.");
+      // Drop query so a refresh doesn't re-prompt clipboard.
+      try {
+        const url = new URL(window.location.href);
+        if (url.searchParams.has("from")) {
+          url.searchParams.delete("from");
+          url.searchParams.delete("via");
+          window.history.replaceState({}, "", url.pathname + url.search);
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [refresh],
+  );
+
   useEffect(() => {
     void fetch("/api/status", { cache: "no-store" })
       .then((r) => r.json())
@@ -143,6 +193,67 @@ export function AppShell() {
         }),
       );
   }, []);
+
+  // Receive diarization from Interlocuteurs (postMessage / clipboard / file hint).
+  useEffect(() => {
+    let cancelled = false;
+    const params = new URLSearchParams(window.location.search);
+    const fromInterlocuteurs = params.get("from") === "interlocuteurs";
+    const via = params.get("via");
+
+    const onMessage = (ev: MessageEvent) => {
+      if (!isInterlocuteursOrigin(ev.origin)) return;
+      const parsed = parseInterlocuteursHandoff(ev.data);
+      if (!parsed) return;
+      void ingestInterlocuteursHandoff(parsed);
+    };
+    window.addEventListener("message", onMessage);
+
+    if (fromInterlocuteurs && window.opener) {
+      try {
+        const target = interlocuteursAppUrl();
+        window.opener.postMessage(
+          { type: HANDOFF_READY_TYPE },
+          new URL(target).origin,
+        );
+      } catch {
+        // ignore
+      }
+    }
+
+    if (fromInterlocuteurs && via === "clipboard") {
+      void (async () => {
+        try {
+          const text = await navigator.clipboard.readText();
+          if (cancelled) return;
+          const parsed = parseInterlocuteursHandoff(JSON.parse(text));
+          if (parsed) await ingestInterlocuteursHandoff(parsed);
+          else {
+            setStatusMsg(
+              "Presse-papiers sans handoff Interlocuteurs — importez le JSON dans Compte.",
+            );
+          }
+        } catch {
+          if (!cancelled) {
+            setStatusMsg(
+              "Impossible de lire le presse-papiers — importez le fichier JSON dans Compte.",
+            );
+            setView("compte");
+          }
+        }
+      })();
+    } else if (fromInterlocuteurs && via === "file") {
+      setView("compte");
+      setStatusMsg(
+        "Importez le fichier « …-murmure.json » téléchargé depuis Interlocuteurs.",
+      );
+    }
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener("message", onMessage);
+    };
+  }, [ingestInterlocuteursHandoff]);
 
   const filtered = useMemo(() => searchEntries(entries, query), [entries, query]);
   const active = entries.find((e) => e.id === activeId) ?? null;
@@ -1315,6 +1426,34 @@ export function AppShell() {
     setStatusMsg("Fichier JSON téléchargé.");
   }
 
+  async function importInterlocuteursFile(file: File) {
+    try {
+      const text = await file.text();
+      const json = JSON.parse(text) as unknown;
+      // Accept either a single handoff or a backup wrapping one entry-like object.
+      const handoff =
+        parseInterlocuteursHandoff(json) ||
+        (json &&
+        typeof json === "object" &&
+        (json as { type?: string }).type === HANDOFF_TYPE
+          ? parseInterlocuteursHandoff(json)
+          : null);
+      if (!handoff) {
+        setStatusMsg(
+          "Fichier non reconnu. Attendu : export « Enregistrer dans Murmure » depuis Interlocuteurs.",
+        );
+        return;
+      }
+      await ingestInterlocuteursHandoff(handoff);
+    } catch (err) {
+      setStatusMsg(
+        err instanceof Error
+          ? err.message
+          : "Import Interlocuteurs impossible.",
+      );
+    }
+  }
+
   // Keep the picker mounted during kind "file" (busy) so Safari doesn't
   // flash-unmount the control before raw progress appears.
   const showFileStep =
@@ -1372,6 +1511,26 @@ export function AppShell() {
             <p className="lede">
               1 fichier → 2 texte brut → 3 plan → 4 document → 5 validation.
               Aucun micro. Téléphone ou ordinateur — mêmes étapes.
+            </p>
+            <p className="lede sister-lede">
+              Diarisation Plaud ultra-précise :{" "}
+              <a
+                className="sister-link"
+                href={interlocuteursAppUrl("/mobile")}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Ouvrir Interlocuteurs
+              </a>
+              {" · "}
+              <a
+                className="sister-link"
+                href={interlocuteursAppUrl()}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                interlocuteurs.apps.grok.bot
+              </a>
             </p>
 
             <ImportFlowStatus
@@ -1643,6 +1802,32 @@ export function AppShell() {
             >
               Télécharger le journal (JSON)
             </button>
+            <p className="lede" style={{ marginTop: "1.25rem" }}>
+              Importer une séance diarisée depuis{" "}
+              <a
+                className="sister-link"
+                href={interlocuteursAppUrl()}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Interlocuteurs
+              </a>{" "}
+              (fichier <code>…-murmure.json</code>).
+            </p>
+            <label className="ghost-btn" style={{ display: "inline-block" }}>
+              Importer JSON Interlocuteurs
+              <input
+                type="file"
+                accept="application/json,.json"
+                className="file-input"
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = "";
+                  if (f) void importInterlocuteursFile(f);
+                }}
+              />
+            </label>
             {statusMsg ? <p className="status-line">{statusMsg}</p> : null}
           </div>
         ) : null}

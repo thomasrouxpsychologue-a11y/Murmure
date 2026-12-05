@@ -208,6 +208,21 @@ button {
   line-height: 1.45;
 }
 
+.sister-lede {
+  margin-top: 0.65rem;
+  max-width: 42ch;
+}
+
+.sister-link {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+.sister-link:hover {
+  opacity: 0.85;
+}
+
 .importer {
   margin-top: 1.35rem;
   display: flex;

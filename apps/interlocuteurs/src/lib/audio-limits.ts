@@ -1,25 +1,33 @@
 /**
- * Split whenever the original file exceeds one part.
- * Smaller pieces pass Whisper / gateway more reliably (évite 413).
+ * Short gateway-safe chunks: always under platform body limits,
+ * sized for parallel OpenAI / sidecar diarization (latence minimale).
  */
-export const CHUNK_PART_BYTES = 2 * 1024 * 1024;
-/** Same as part size — always split above one piece. */
+/** Target WAV part size (~1.5 Mo @ 16 kHz mono ≈ ~45–50 s). */
+export const CHUNK_PART_BYTES = Math.floor(1.5 * 1024 * 1024);
+/** Split as soon as the original exceeds one safe part. */
 export const SPLIT_THRESHOLD_BYTES = CHUNK_PART_BYTES;
-/** Whisper absolute max for a single API call. */
+/** Whisper absolute max for a single OpenAI API call. */
 export const WHISPER_MAX_BYTES = 25 * 1024 * 1024;
-/** Smaller retry pieces if a part still fails (413 / trop lourd). */
-export const CHUNK_RETRY_BYTES = 1 * 1024 * 1024;
+/**
+ * Max body for one HTTP POST to the published app gateway (Cursor / edge).
+ * Typical limit ~4.5 Mo — leave headroom for multipart framing.
+ */
+export const GATEWAY_MAX_BYTES = 3 * 1024 * 1024;
+/** Retry after 413: smaller pieces. */
+export const CHUNK_RETRY_BYTES = 768 * 1024;
+/** Parallel diarize requests (wall-clock vs rate limits). */
+export const DIARIZE_PARALLEL = 4;
 /** @deprecated aliases */
 export const WHISPER_CHUNK_BYTES = CHUNK_PART_BYTES;
 export const CLIENT_CHUNK_BYTES = CHUNK_PART_BYTES;
-/** Max accepted on one POST. */
-export const REQUEST_MAX_BYTES = WHISPER_MAX_BYTES;
+/** Max accepted on one POST to /api/diarize-audio (gateway-safe). */
+export const REQUEST_MAX_BYTES = GATEWAY_MAX_BYTES;
 /** Hard limit for the original file (will be split into many parts). */
 export const UPLOAD_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 /**
- * FFmpeg segment length for compressed audio.
- * ~2 Mo @ ~64 kbps mono ≈ 250 s — use 90 s for VBR headroom / gateway.
+ * Wall-clock cap per WAV part after 16 kHz mono remux.
+ * Short parts → more parallel OpenAI calls → lower total latency.
  */
-export const SEGMENT_SECONDS = 90;
-/** @deprecated — never split by duration alone (causait 1,5 Mo → 15 parts). */
+export const SEGMENT_SECONDS = 45;
+/** @deprecated — never split by duration alone. */
 export const LONG_AUDIO_SECONDS = Number.POSITIVE_INFINITY;
