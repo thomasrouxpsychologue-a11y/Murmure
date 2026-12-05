@@ -24,10 +24,16 @@ const sans = localFont({
 });
 
 export const metadata: Metadata = {
-  title: "Interlocuteurs — Diarisation audio",
+  title: "Interlocuteurs — Diarisation précise",
   description:
-    "Importez un audio et obtenez une diarisation précise par interlocuteur, prête à exporter.",
+    "Diarisation pyannote + Whisper : téléphone (PWA) ou ordinateur, même pipeline de précision.",
   applicationName: "Interlocuteurs",
+  manifest: "/manifest.webmanifest",
+  appleWebApp: {
+    capable: true,
+    title: "Interlocuteurs",
+    statusBarStyle: "black-translucent",
+  },
   icons: {
     icon: [
       { url: "/icon.png", type: "image/png" },

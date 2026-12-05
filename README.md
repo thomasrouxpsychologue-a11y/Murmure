@@ -13,7 +13,7 @@ Application web mobile-first (UI française) pour **importer** un audio (Plaud N
 - Liste par jour, détail, recherche dans les transcriptions
 - Persistance **IndexedDB** dans le navigateur (v1 — pas de sync multi-appareil)
 - Export JSON local du journal (onglet Compte)
-- App dédiée **Interlocuteurs** (`apps/interlocuteurs`) — diarisation seule, avec sidecar pyannote optionnel
+- App dédiée **Interlocuteurs** (`apps/interlocuteurs`) — diarisation seule ; pipeline **principal** pyannote + Whisper ; surfaces `/mobile` (PWA) et `/desktop`
 
 ## Démarrage local
 
@@ -30,9 +30,9 @@ Sans `OPENAI_API_KEY`, l’app fonctionne en mode démo et enregistre tout de m�
 
 | Nom | Rôle |
 |-----|------|
-| `OPENAI_API_KEY` | Whisper + résumé + diarisation vocale |
-| `DIARIZE_PRECISION_URL` | (Interlocuteurs) URL du sidecar pyannote local |
-| `HF_TOKEN` | (sidecar) modèles pyannote Hugging Face |
+| `OPENAI_API_KEY` | Whisper + résumé ; secours diarisation si pas de sidecar |
+| `DIARIZE_PRECISION_URL` | Sidecar pyannote (chemin de diarisation principal) |
+| `HF_TOKEN` | Sidecar uniquement — modèles pyannote gated |
 
 Ne jamais committer les secrets. Ils ne sont lus que côté serveur.
 

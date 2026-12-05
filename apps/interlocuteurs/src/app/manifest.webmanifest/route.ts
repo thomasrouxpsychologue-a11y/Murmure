@@ -5,15 +5,39 @@ export function GET() {
     {
       name: "Interlocuteurs",
       short_name: "Interlocuteurs",
-      description: "Diarisation audio précise par interlocuteur",
-      start_url: "/",
+      description:
+        "Diarisation audio précise (pyannote) — téléphone ou ordinateur",
+      start_url: "/mobile",
       display: "standalone",
+      orientation: "portrait-primary",
       background_color: "#152018",
       theme_color: "#152018",
       lang: "fr",
       icons: [
-        { src: "/icon.png", sizes: "512x512", type: "image/png" },
+        { src: "/icon.png", sizes: "512x512", type: "image/png", purpose: "any" },
+        {
+          src: "/icon.png",
+          sizes: "512x512",
+          type: "image/png",
+          purpose: "maskable",
+        },
         { src: "/apple-icon.png", sizes: "180x180", type: "image/png" },
+      ],
+      shortcuts: [
+        {
+          name: "Téléphone",
+          short_name: "Mobile",
+          description: "Enregistrer ou importer sur téléphone",
+          url: "/mobile",
+          icons: [{ src: "/icon.png", sizes: "512x512" }],
+        },
+        {
+          name: "Ordinateur",
+          short_name: "Bureau",
+          description: "Import bureau et frise large",
+          url: "/desktop",
+          icons: [{ src: "/icon.png", sizes: "512x512" }],
+        },
       ],
     },
     {

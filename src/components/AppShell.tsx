@@ -332,6 +332,7 @@ export function AppShell() {
       const form = new FormData();
       form.append("title", title);
       form.append("createdAt", new Date().toISOString());
+      form.append("engine", "precision");
       for (const p of parts) {
         form.append("audio", p, p.name || "audio.wav");
       }

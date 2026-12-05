@@ -1,5 +1,5 @@
-import { DiarizeApp } from "../components/DiarizeApp";
+import { LaunchChooser } from "../components/LaunchChooser";
 
 export default function HomePage() {
-  return <DiarizeApp />;
+  return <LaunchChooser />;
 }

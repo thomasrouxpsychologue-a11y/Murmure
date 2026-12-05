@@ -7,7 +7,7 @@ import {
 
 export const runtime = "nodejs";
 
-const BUILD_ID = "interlocuteurs-precision-2026-12-05a";
+const BUILD_ID = "interlocuteurs-precision-primary-2026-12-05b";
 
 async function probePrecision(): Promise<boolean> {
   if (!hasPrecisionBackend()) return false;
@@ -30,13 +30,16 @@ async function probePrecision(): Promise<boolean> {
 }
 
 export async function GET() {
-  const ready = hasOpenAiKey();
+  const openaiReady = hasOpenAiKey();
   const precisionReady = await probePrecision();
   return NextResponse.json(
     {
-      whisperReady: ready,
-      diarizeReady: ready || precisionReady,
+      /** Primary readiness = precision sidecar. */
+      diarizeReady: precisionReady,
+      whisperReady: openaiReady,
+      openaiReady,
       precisionReady,
+      primaryEngine: "pyannote-whisperx",
       buildId: BUILD_ID,
       product: "diarize-only",
     },
