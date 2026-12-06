@@ -17,6 +17,7 @@ import type {
   RawDiarizedSegment,
 } from "./diarization-types";
 import { turnsToMarkdown } from "./diarize-md";
+import { apiFetch, isAuthSessionError } from "./api-fetch";
 import { prepareClientWhisperParts } from "./client-audio-chunk";
 import { readJsonResponse } from "./http-json";
 import {
@@ -87,13 +88,15 @@ async function postOnePartOnce(opts: {
 
   let res: Response;
   try {
-    res = await fetch("/api/diarize-audio", {
+    // credentials:include + Accept:application/json + redirect:manual
+    // (apiFetch) — private-app HTML login must not poison JSON parses.
+    res = await apiFetch("/api/diarize-audio", {
       method: "POST",
       body: form,
-      cache: "no-store",
-      credentials: "same-origin",
     });
   } catch (err) {
+    // Auth gate / opaque redirect — do not retry as a flaky network blip.
+    if (isAuthSessionError(err)) throw err;
     // Keep TypeError / Load failed so withBackgroundRetries can retry.
     if (isTransientNetworkError(err)) throw err;
     throw err instanceof Error
@@ -136,6 +139,7 @@ async function postOnePart(opts: {
       },
     });
   } catch (err) {
+    if (isAuthSessionError(err)) throw err;
     if (isTransientNetworkError(err)) {
       throw new Error(
         "Connexion interrompue (Safari). Gardez l’écran allumé et réimportez le fichier Plaud.",
