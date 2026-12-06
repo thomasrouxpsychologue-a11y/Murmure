@@ -85,6 +85,7 @@ async function postOnePart(opts: {
     method: "POST",
     body: form,
     cache: "no-store",
+    credentials: "same-origin",
   });
   const data = await readJsonResponse<PartResponse>(
     res,

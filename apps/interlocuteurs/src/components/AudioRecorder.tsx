@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { isAppleWebKit } from "../lib/audio-file";
 
 type Props = {
   disabled?: boolean;
@@ -8,12 +9,16 @@ type Props = {
 };
 
 function pickMime(): string {
-  const candidates = [
-    "audio/webm;codecs=opus",
-    "audio/webm",
-    "audio/mp4",
-    "audio/ogg;codecs=opus",
-  ];
+  const apple = isAppleWebKit();
+  // iOS Safari: only audio/mp4 is reliable; webm is usually unsupported.
+  const candidates = apple
+    ? ["audio/mp4", "audio/aac", "audio/wav"]
+    : [
+        "audio/webm;codecs=opus",
+        "audio/webm",
+        "audio/mp4",
+        "audio/ogg;codecs=opus",
+      ];
   for (const c of candidates) {
     if (
       typeof MediaRecorder !== "undefined" &&
@@ -26,13 +31,17 @@ function pickMime(): string {
 }
 
 function extForMime(mime: string): string {
-  if (mime.includes("mp4")) return "m4a";
+  if (mime.includes("mp4") || mime.includes("aac") || mime.includes("m4a")) {
+    return "m4a";
+  }
   if (mime.includes("ogg")) return "ogg";
+  if (mime.includes("wav")) return "wav";
   return "webm";
 }
 
 /**
  * Mobile-first mic capture → File for the shared diarize pipeline.
+ * iOS: no timeslice (corrupt/empty chunks); collect on stop only.
  */
 export function AudioRecorder({ disabled, onRecorded }: Props) {
   const [supported, setSupported] = useState(false);
@@ -80,19 +89,35 @@ export function AudioRecorder({ disabled, onRecorded }: Props) {
         : new MediaRecorder(stream);
       chunksRef.current = [];
       recorder.ondataavailable = (e) => {
-        if (e.data.size) chunksRef.current.push(e.data);
+        if (e.data && e.data.size > 0) chunksRef.current.push(e.data);
+      };
+      recorder.onerror = () => {
+        setError("Erreur d’enregistrement micro.");
+        stopTracks();
+        setRecording(false);
       };
       recorder.onstop = () => {
-        const type = recorder.mimeType || mime || "audio/webm";
+        const type = recorder.mimeType || mime || "audio/mp4";
         const blob = new Blob(chunksRef.current, { type });
         stopTracks();
+        if (!blob.size) {
+          setError(
+            "Enregistrement vide (Safari). Réessayez, ou importez un MP3/WAV Plaud.",
+          );
+          return;
+        }
         const name = `enregistrement_${new Date()
           .toISOString()
           .replace(/[:.]/g, "-")}.${extForMime(type)}`;
         onRecorded(new File([blob], name, { type }));
       };
       mediaRef.current = recorder;
-      recorder.start(1000);
+      // iOS Safari: timeslice yields empty/corrupt fragments — collect on stop.
+      if (isAppleWebKit()) {
+        recorder.start();
+      } else {
+        recorder.start(1000);
+      }
       startedAtRef.current = Date.now();
       setElapsed(0);
       setRecording(true);
@@ -116,6 +141,14 @@ export function AudioRecorder({ disabled, onRecorded }: Props) {
     }
     const rec = mediaRef.current;
     if (rec && rec.state !== "inactive") {
+      try {
+        // Flush any buffered data before stop (helps non-Apple browsers).
+        if (typeof rec.requestData === "function" && rec.state === "recording") {
+          rec.requestData();
+        }
+      } catch {
+        /* ignore */
+      }
       rec.stop();
     }
     setRecording(false);

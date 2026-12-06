@@ -10,7 +10,6 @@ import {
   GATEWAY_MAX_BYTES,
   isLikelyCompressedAudio,
   UPLOAD_MAX_BYTES,
-  WHISPER_MAX_BYTES,
 } from "./client-audio-chunk";
 import { renameSpeaker } from "./diarization-build";
 import type { DiarizationResult } from "./diarization-types";
@@ -45,14 +44,21 @@ export function useDiarize(defaultEngine: Engine = "precision") {
   const [markdown, setMarkdown] = useState("");
 
   useEffect(() => {
-    void fetch("/api/status", { cache: "no-store" })
-      .then((r) => r.json())
+    void fetch("/api/status", { cache: "no-store", credentials: "same-origin" })
+      .then(async (r) => {
+        const ct = r.headers.get("content-type") || "";
+        if (!r.ok || !/json/i.test(ct)) {
+          throw new Error("status-not-json");
+        }
+        return r.json() as Promise<ApiStatus>;
+      })
       .then((d: ApiStatus) => {
         setApiStatus(d);
         if (engineTouched) return;
+        // Keep OpenAI as default when precision is down (phone path).
         if (d.precisionReady) {
           setEngine("precision");
-        } else if (d.openaiReady) {
+        } else if (d.openaiReady || defaultEngine === "openai") {
           setEngine("openai");
         }
       })
@@ -61,9 +67,12 @@ export function useDiarize(defaultEngine: Engine = "precision") {
           diarizeReady: false,
           precisionConfigured: false,
           precisionReady: false,
+          openaiReady: defaultEngine === "openai",
+          setupHint:
+            "Session Cursor requise — rouvrez l’app depuis Cursor (téléphone inclus).",
         }),
       );
-  }, [engineTouched]);
+  }, [engineTouched, defaultEngine]);
 
   const chooseEngine = useCallback((next: Engine) => {
     setEngineTouched(true);
@@ -71,7 +80,10 @@ export function useDiarize(defaultEngine: Engine = "precision") {
   }, []);
 
   const runDiarize = useCallback(
-    async (file: File, opts?: { titleHint?: string }) => {
+    async (
+      file: File,
+      opts?: { titleHint?: string; alreadySnapshotted?: boolean },
+    ) => {
       setBusy(true);
       setStatusMsg(null);
       setResult(null);
@@ -87,7 +99,12 @@ export function useDiarize(defaultEngine: Engine = "precision") {
           );
         }
 
-        const check = await validatePlaudAudioFile(file);
+        // Prefer a byte copy already taken before `<input value="">` (iOS Safari).
+        const snapped = opts?.alreadySnapshotted
+          ? file
+          : await snapshotPickedAudioFile(file);
+
+        const check = await validatePlaudAudioFile(snapped);
         if (!check.ok) {
           throw new Error(
             check.detail
@@ -96,7 +113,6 @@ export function useDiarize(defaultEngine: Engine = "precision") {
           );
         }
 
-        const snapped = await snapshotPickedAudioFile(file);
         const entryTitle =
           opts?.titleHint ||
           displayTitleFromFileName(snapped.name) ||
@@ -112,10 +128,11 @@ export function useDiarize(defaultEngine: Engine = "precision") {
           snapped.name,
           snapped.type || "",
         );
-        // Safari + huge compressed: Web Audio decode OOMs — ask for WAV.
-        if (isAppleWebKit() && compressed && snapped.size > WHISPER_MAX_BYTES) {
+        // Safari cannot safely Web-Audio-split large compressed files.
+        // Under gateway: send whole file to OpenAI. Above: ask for WAV.
+        if (isAppleWebKit() && compressed && snapped.size > GATEWAY_MAX_BYTES) {
           throw new Error(
-            `Sur Safari, les fichiers compressés de plus de ${Math.round(WHISPER_MAX_BYTES / (1024 * 1024))} Mo provoquent un plantage. Exportez en WAV 16 kHz mono, ou un MP3 plus léger.`,
+            `Sur Safari / iPhone, les MP3/M4A de plus de ~${Math.round(GATEWAY_MAX_BYTES / (1024 * 1024))} Mo ne peuvent pas être découpés sans plantage. Exportez en WAV 16 kHz mono depuis Plaud, ou un MP3 plus léger.`,
           );
         }
 
@@ -129,18 +146,31 @@ export function useDiarize(defaultEngine: Engine = "precision") {
         }
 
         // Always cut under GATEWAY_MAX — every Plaud / micro / drop.
+        // Exception: Apple WebKit + compressed ≤ gateway → skip Web Audio
+        // decode (iOS OOMs / fails on MediaRecorder m4a & large Plaud MP3).
+        // OpenAI accepts the container directly in one POST.
         setStatusMsg("Découpage en parties courtes (anti-413)…");
         let parts: File[];
-        try {
-          parts = await ensureGatewayParts(snapped, snapped.name);
-        } catch (splitErr) {
-          // Last resort: if already tiny, send as-is; else surface error.
-          if (snapped.size <= GATEWAY_MAX_BYTES) {
-            parts = [snapped];
-          } else {
-            throw splitErr instanceof Error
-              ? splitErr
-              : new Error("Découpage impossible.");
+        const safariSkipWebAudio =
+          isAppleWebKit() &&
+          compressed &&
+          snapped.size <= GATEWAY_MAX_BYTES;
+
+        if (safariSkipWebAudio) {
+          parts = [snapped];
+          setStatusMsg("Envoi OpenAI (Safari — sans découpage Web Audio)…");
+        } else {
+          try {
+            parts = await ensureGatewayParts(snapped, snapped.name);
+          } catch (splitErr) {
+            // Last resort: if already under gateway, send as-is; else surface error.
+            if (snapped.size <= GATEWAY_MAX_BYTES) {
+              parts = [snapped];
+            } else {
+              throw splitErr instanceof Error
+                ? splitErr
+                : new Error("Découpage impossible.");
+            }
           }
         }
 
@@ -202,6 +232,11 @@ export function useDiarize(defaultEngine: Engine = "precision") {
     });
   }
 
+  const reportError = useCallback((message: string) => {
+    setBusy(false);
+    setStatusMsg(message);
+  }, []);
+
   return {
     busy,
     statusMsg,
@@ -218,5 +253,6 @@ export function useDiarize(defaultEngine: Engine = "precision") {
     setMarkdown,
     runDiarize,
     onRename,
+    reportError,
   };
 }
