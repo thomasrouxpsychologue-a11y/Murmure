@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { requireIdentity } from "../../../../cursor/identity";
 import { hasOpenAiKey } from "../../../lib/openai";
 import {
   hasPrecisionBackend,
@@ -10,7 +11,7 @@ import {
 
 export const runtime = "nodejs";
 
-const BUILD_ID = "interlocuteurs-mobile-phone-audit-2026-12-06d";
+const BUILD_ID = "interlocuteurs-mobile-phone-audit-2026-12-06e";
 
 async function probePrecision(): Promise<boolean> {
   if (!hasPrecisionBackend()) return false;
@@ -53,7 +54,27 @@ function precisionSetupHint(
   );
 }
 
-export async function GET() {
+export async function GET(request: Request) {
+  const identity = await requireIdentity(request);
+  if (identity instanceof Response) {
+    const body = await identity.text();
+    let payload: { error?: string; reason?: string } = {
+      error: identity.status === 403 ? "forbidden" : "unauthorized",
+    };
+    try {
+      payload = { ...payload, ...(JSON.parse(body) as object) };
+    } catch {
+      /* keep defaults */
+    }
+    return NextResponse.json(payload, {
+      status: identity.status || 401,
+      headers: {
+        "cache-control": "private, no-store",
+        "content-type": "application/json",
+      },
+    });
+  }
+
   const openaiReady = hasOpenAiKey();
   const precisionUrlSet = precisionUrlConfigured();
   const precisionTokenSet = precisionTokenConfigured();

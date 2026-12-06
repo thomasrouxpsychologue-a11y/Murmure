@@ -279,11 +279,31 @@ export function DiarizeApp({ surface }: Props) {
               </div>
             ) : null}
             {d.statusMsg ? (
-              <p className="status-line" role="status">
+              <p
+                className={`status-line${d.authSessionLost ? " status-warn" : ""}`}
+                role="status"
+              >
                 {d.statusMsg}
               </p>
             ) : null}
-            {d.apiStatus && !canImport ? (
+            {d.authSessionLost ? (
+              <div className="auth-reconnect" role="alert">
+                <p className="auth-reconnect-copy">
+                  L’app privée a renvoyé une page de connexion au lieu de JSON.
+                  Rouvrez Interlocuteurs depuis Cursor (Safari ou écran
+                  d’accueil), puis l’import reprendra tout seul.
+                </p>
+                <button
+                  type="button"
+                  className="solid-btn auth-reconnect-btn"
+                  disabled={d.busy}
+                  onClick={() => d.reconnectSession()}
+                >
+                  Rouvrir la session Cursor
+                </button>
+              </div>
+            ) : null}
+            {d.apiStatus && !canImport && !d.authSessionLost ? (
               <p className="status-line status-warn" role="status">
                 {isMobile
                   ? d.apiStatus.setupHint ||

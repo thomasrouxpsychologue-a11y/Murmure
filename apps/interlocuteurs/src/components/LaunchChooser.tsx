@@ -2,6 +2,8 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import { apiFetch } from "../lib/api-fetch";
+import { readJsonResponse } from "../lib/http-json";
 import { MURMURE_LIVE_URL } from "../lib/murmure-link";
 import type { ApiStatus } from "../lib/use-diarize";
 
@@ -13,22 +15,20 @@ export function LaunchChooser() {
   const [apiStatus, setApiStatus] = useState<ApiStatus | null>(null);
 
   useEffect(() => {
-    void fetch("/api/status", { cache: "no-store", credentials: "same-origin" })
-      .then(async (r) => {
-        const ct = r.headers.get("content-type") || "";
-        if (!r.ok || !/json/i.test(ct)) {
-          throw new Error("status-not-json");
-        }
-        return r.json() as Promise<ApiStatus>;
-      })
-      .then((d: ApiStatus) => setApiStatus(d))
-      .catch(() =>
+    void (async () => {
+      try {
+        const r = await apiFetch("/api/status");
+        const d = await readJsonResponse<ApiStatus>(r, "Statut indisponible");
+        if (!r.ok) throw new Error("status-not-ok");
+        setApiStatus(d);
+      } catch {
         setApiStatus({
           openaiReady: false,
           setupHint:
             "Session Cursor requise — rouvrez l’app depuis Cursor (téléphone inclus).",
-        }),
-      );
+        });
+      }
+    })();
   }, []);
 
   return (

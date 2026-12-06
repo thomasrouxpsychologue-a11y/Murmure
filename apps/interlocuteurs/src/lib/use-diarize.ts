@@ -1,6 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  apiFetch,
+  AuthSessionError,
+  isAuthSessionError,
+  reopenPrivateAppSession,
+} from "./api-fetch";
 import {
   displayTitleFromFileName,
   isAppleWebKit,
@@ -15,6 +21,7 @@ import { renameSpeaker } from "./diarization-build";
 import type { DiarizationResult } from "./diarization-types";
 import { diarizePartsParallel, ensureGatewayParts } from "./diarize-chunks";
 import { diarizationToMarkdown } from "./export-diarization";
+import { readJsonResponse } from "./http-json";
 import { validatePlaudAudioFile } from "./plaud-audio";
 
 export type ApiStatus = {
@@ -40,6 +47,24 @@ export type UseDiarizeOptions = {
   lockOpenAi?: boolean;
 };
 
+const SESSION_LOST_STATUS: ApiStatus = {
+  diarizeReady: false,
+  precisionConfigured: false,
+  precisionReady: false,
+  precisionUrlSet: false,
+  precisionTokenSet: false,
+  // Do not fake OpenAI ready — phone must not enable import without a real status.
+  openaiReady: false,
+  setupHint:
+    "Session Cursor requise — rouvrez l’app depuis Cursor (téléphone inclus).",
+  precisionSetupHint: null,
+};
+
+type RunDiarizeFn = (
+  file: File,
+  optsRun?: { titleHint?: string; alreadySnapshotted?: boolean },
+) => Promise<void>;
+
 export function useDiarize(
   defaultEngine: Engine = "openai",
   opts: UseDiarizeOptions = {},
@@ -57,45 +82,89 @@ export function useDiarize(
   const [engineTouched, setEngineTouched] = useState(false);
   const [showMd, setShowMd] = useState(false);
   const [markdown, setMarkdown] = useState("");
+  const [authSessionLost, setAuthSessionLost] = useState(false);
+  const pendingRetryRef = useRef<File | null>(null);
+  const retryingRef = useRef(false);
+  const busyRef = useRef(false);
+  const runDiarizeRef = useRef<RunDiarizeFn | null>(null);
+
+  busyRef.current = busy;
+
+  const applyStatus = useCallback(
+    (d: ApiStatus) => {
+      setApiStatus(d);
+      setAuthSessionLost(false);
+      if (lockOpenAi) {
+        setEngine("openai");
+        return;
+      }
+      if (engineTouched) return;
+      // Desktop: prefer pyannote when ready; OpenAI until secrets exist.
+      if (d.precisionReady) {
+        setEngine("precision");
+      } else if (d.openaiReady || defaultEngine === "openai") {
+        setEngine("openai");
+      }
+    },
+    [defaultEngine, engineTouched, lockOpenAi],
+  );
+
+  const refreshStatus = useCallback(async (): Promise<boolean> => {
+    try {
+      const r = await apiFetch("/api/status");
+      const d = await readJsonResponse<ApiStatus>(r, "Statut indisponible");
+      if (!r.ok) {
+        throw new Error(d.setupHint || "Statut indisponible");
+      }
+      applyStatus(d);
+      return true;
+    } catch (err) {
+      if (isAuthSessionError(err)) {
+        setAuthSessionLost(true);
+        setApiStatus(SESSION_LOST_STATUS);
+        return false;
+      }
+      setApiStatus(SESSION_LOST_STATUS);
+      return false;
+    }
+  }, [applyStatus]);
 
   useEffect(() => {
-    void fetch("/api/status", { cache: "no-store", credentials: "same-origin" })
-      .then(async (r) => {
-        const ct = r.headers.get("content-type") || "";
-        if (!r.ok || !/json/i.test(ct)) {
-          throw new Error("status-not-json");
+    void refreshStatus();
+  }, [refreshStatus]);
+
+  // After Cursor re-auth (or PWA resume), re-probe status and auto-retry import.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    const onResume = () => {
+      if (document.visibilityState === "hidden") return;
+      void (async () => {
+        const ok = await refreshStatus();
+        if (!ok || retryingRef.current || busyRef.current) return;
+        const pending = pendingRetryRef.current;
+        const run = runDiarizeRef.current;
+        if (!pending || !run) return;
+        retryingRef.current = true;
+        pendingRetryRef.current = null;
+        setStatusMsg("Session rétablie — reprise de l’import…");
+        try {
+          await run(pending, { alreadySnapshotted: true });
+        } finally {
+          retryingRef.current = false;
         }
-        return r.json() as Promise<ApiStatus>;
-      })
-      .then((d: ApiStatus) => {
-        setApiStatus(d);
-        if (lockOpenAi) {
-          setEngine("openai");
-          return;
-        }
-        if (engineTouched) return;
-        // Desktop: prefer pyannote when ready; OpenAI until secrets exist.
-        if (d.precisionReady) {
-          setEngine("precision");
-        } else if (d.openaiReady || defaultEngine === "openai") {
-          setEngine("openai");
-        }
-      })
-      .catch(() =>
-        setApiStatus({
-          diarizeReady: false,
-          precisionConfigured: false,
-          precisionReady: false,
-          precisionUrlSet: false,
-          precisionTokenSet: false,
-          // Do not fake OpenAI ready — phone must not enable import without a real status.
-          openaiReady: false,
-          setupHint:
-            "Session Cursor requise — rouvrez l’app depuis Cursor (téléphone inclus).",
-          precisionSetupHint: null,
-        }),
-      );
-  }, [engineTouched, defaultEngine, lockOpenAi]);
+      })();
+    };
+
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("focus", onResume);
+    window.addEventListener("pageshow", onResume);
+    return () => {
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("focus", onResume);
+      window.removeEventListener("pageshow", onResume);
+    };
+  }, [refreshStatus]);
 
   const chooseEngine = useCallback(
     (next: Engine) => {
@@ -109,11 +178,8 @@ export function useDiarize(
     [lockOpenAi],
   );
 
-  const runDiarize = useCallback(
-    async (
-      file: File,
-      optsRun?: { titleHint?: string; alreadySnapshotted?: boolean },
-    ) => {
+  const runDiarize = useCallback<RunDiarizeFn>(
+    async (file, optsRun) => {
       setBusy(true);
       setStatusMsg(null);
       setResult(null);
@@ -121,6 +187,7 @@ export function useDiarize(
       setMeta(null);
       setShowMd(false);
 
+      let snapped: File | null = null;
       try {
         if (!file.size) throw new Error("Fichier audio vide.");
         if (file.size > UPLOAD_MAX_BYTES) {
@@ -130,7 +197,7 @@ export function useDiarize(
         }
 
         // Prefer a byte copy already taken before `<input value="">` (iOS Safari).
-        const snapped = optsRun?.alreadySnapshotted
+        snapped = optsRun?.alreadySnapshotted
           ? file
           : await snapshotPickedAudioFile(file);
 
@@ -212,6 +279,8 @@ export function useDiarize(
             onProgress: setStatusMsg,
           });
 
+        pendingRetryRef.current = null;
+        setAuthSessionLost(false);
         setResult(built);
         setMarkdown(md.trim() || "");
         setTitle(built.title || entryTitle);
@@ -235,17 +304,32 @@ export function useDiarize(
           "Narration prête — enregistrez le texte pour l’étape 2.",
         );
       } catch (err) {
-        const raw = err instanceof Error ? err.message : "Diarisation impossible.";
-        const msg = /failed to fetch|load failed|networkerror|TypeError/i.test(raw)
-          ? "Connexion interrompue (Safari). Gardez l’écran allumé et réimportez le fichier Plaud."
-          : raw;
-        setStatusMsg(msg);
+        if (isAuthSessionError(err)) {
+          setAuthSessionLost(true);
+          if (snapped) pendingRetryRef.current = snapped;
+          setStatusMsg(
+            err instanceof Error
+              ? err.message
+              : new AuthSessionError().message,
+          );
+        } else {
+          const raw =
+            err instanceof Error ? err.message : "Diarisation impossible.";
+          const msg = /failed to fetch|load failed|networkerror|TypeError/i.test(
+            raw,
+          )
+            ? "Connexion interrompue (Safari). Gardez l’écran allumé et réimportez le fichier Plaud."
+            : raw;
+          setStatusMsg(msg);
+        }
       } finally {
         setBusy(false);
       }
     },
     [apiStatus, engine, lockOpenAi],
   );
+
+  runDiarizeRef.current = runDiarize;
 
   function onRename(speakerId: string, label: string) {
     setResult((prev) => {
@@ -258,7 +342,15 @@ export function useDiarize(
 
   const reportError = useCallback((message: string) => {
     setBusy(false);
+    if (isAuthSessionError(new Error(message))) {
+      setAuthSessionLost(true);
+    }
     setStatusMsg(message);
+  }, []);
+
+  const reconnectSession = useCallback(() => {
+    setStatusMsg("Rechargement pour renouer la session Cursor…");
+    reopenPrivateAppSession();
   }, []);
 
   return {
@@ -278,5 +370,8 @@ export function useDiarize(
     runDiarize,
     onRename,
     reportError,
+    authSessionLost,
+    reconnectSession,
+    refreshStatus,
   };
 }

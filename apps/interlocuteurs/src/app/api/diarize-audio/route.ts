@@ -87,7 +87,26 @@ async function diarizeWithPrecision(
 export async function POST(request: Request) {
   try {
     const identity = await requireIdentity(request);
-    if (identity instanceof Response) return identity;
+    // Platform may still inject HTML before we run; when we do run without a
+    // viewer, always answer JSON 401/403 (never an HTML error document).
+    if (identity instanceof Response) {
+      const body = await identity.text();
+      let payload: { error?: string; reason?: string } = {
+        error: identity.status === 403 ? "forbidden" : "unauthorized",
+      };
+      try {
+        payload = { ...payload, ...(JSON.parse(body) as object) };
+      } catch {
+        /* keep defaults */
+      }
+      return NextResponse.json(payload, {
+        status: identity.status || 401,
+        headers: {
+          "cache-control": "private, no-store",
+          "content-type": "application/json",
+        },
+      });
+    }
 
     // Long Plaud exports → many gateway-sized parts (parallel ×4).
     // 180/min keeps a ~1–2 h session under the cap without false 429s.

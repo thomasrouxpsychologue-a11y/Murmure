@@ -278,9 +278,26 @@ const PART = Math.floor(1.5 * 1024 * 1024);
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-mobile-phone-audit-2026-12-06d/);
+  assert.match(status, /interlocuteurs-mobile-phone-audit-2026-12-06e/);
   assert.match(status, /setupHint = openaiReady/);
   console.log("ok status build + OpenAI-only setupHint");
+}
+
+{
+  // Private-app fetch must send cookies + Accept JSON + refuse HTML auth gates
+  const apiFetchSrc = readFileSync(join(root, "src/lib/api-fetch.ts"), "utf8");
+  assert.match(apiFetchSrc, /credentials:\s*"include"/);
+  assert.match(apiFetchSrc, /Accept/);
+  assert.match(apiFetchSrc, /redirect:\s*init\.redirect\s*\?\?\s*"manual"/);
+  assert.match(apiFetchSrc, /AuthSessionError/);
+  const chunks = readFileSync(join(root, "src/lib/diarize-chunks.ts"), "utf8");
+  assert.match(chunks, /apiFetch/);
+  assert.doesNotMatch(chunks, /credentials:\s*"same-origin"/);
+  const use = readFileSync(join(root, "src/lib/use-diarize.ts"), "utf8");
+  assert.match(use, /authSessionLost/);
+  assert.match(use, /reconnectSession/);
+  assert.match(use, /pageshow/);
+  console.log("ok private-app apiFetch + reconnect UX");
 }
 
 console.log("\nAll smoke-byte-chunk checks passed.");
