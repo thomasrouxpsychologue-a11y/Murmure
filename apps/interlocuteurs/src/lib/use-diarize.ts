@@ -28,10 +28,10 @@ export type ApiStatus = {
   primaryEngine?: string;
 };
 
-/** Prefer pyannote when up; OpenAI until the sidecar is reachable. */
+/** Published cloud path uses OpenAI. */
 export type Engine = "precision" | "openai";
 
-export function useDiarize(defaultEngine: Engine = "precision") {
+export function useDiarize(defaultEngine: Engine = "openai") {
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [title, setTitle] = useState("Diarisation");
@@ -136,15 +136,6 @@ export function useDiarize(defaultEngine: Engine = "precision") {
           );
         }
 
-        if (engine === "precision" && apiStatus && !apiStatus.precisionReady) {
-          throw new Error(
-            apiStatus.setupHint ||
-              (apiStatus.precisionConfigured
-                ? "Sidecar précision non joignable. Démarrez la machine GPU (HF_TOKEN, ffmpeg) puis rechargez."
-                : "Précision non configurée. Ajoutez DIARIZE_PRECISION_URL + DIARIZE_PRECISION_TOKEN dans les secrets Cursor, ou utilisez Secours OpenAI."),
-          );
-        }
-
         // Always cut under GATEWAY_MAX — every Plaud import / drop.
         // Exception: Apple WebKit + compressed ≤ gateway → skip Web Audio
         // decode (iOS OOMs / fails on MediaRecorder m4a & large Plaud MP3).
@@ -204,13 +195,13 @@ export function useDiarize(defaultEngine: Engine = "precision") {
               ? `${built.segments.filter((s) => s.shortTurn).length} tours courts`
               : null,
             method || null,
-            precision ? "précision pyannote" : "OpenAI",
+            precision ? "précision" : "OpenAI",
           ]
             .filter(Boolean)
             .join(" · "),
         );
         setStatusMsg(
-          "Diarisation prête — renommez les interlocuteurs, puis exportez.",
+          "Narration prête — enregistrez le texte pour l’étape 2.",
         );
       } catch (err) {
         setStatusMsg(
@@ -220,7 +211,7 @@ export function useDiarize(defaultEngine: Engine = "precision") {
         setBusy(false);
       }
     },
-    [apiStatus, engine],
+    [engine],
   );
 
   function onRename(speakerId: string, label: string) {

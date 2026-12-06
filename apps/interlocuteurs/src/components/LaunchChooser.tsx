@@ -2,12 +2,12 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { murmureAppUrl } from "../lib/murmure-link";
+import { MURMURE_LIVE_URL } from "../lib/murmure-link";
 import type { ApiStatus } from "../lib/use-diarize";
 
 /**
  * Root entry: choose phone vs desktop surface.
- * Both hit the same Plaud → diarize → narration pipeline.
+ * Published path: Plaud import → OpenAI diarize → narration → étape 2.
  */
 export function LaunchChooser() {
   const [apiStatus, setApiStatus] = useState<ApiStatus | null>(null);
@@ -16,7 +16,7 @@ export function LaunchChooser() {
     void fetch("/api/status", { cache: "no-store" })
       .then((r) => r.json())
       .then((d: ApiStatus) => setApiStatus(d))
-      .catch(() => setApiStatus({ precisionReady: false }));
+      .catch(() => setApiStatus({ openaiReady: false }));
   }, []);
 
   return (
@@ -28,11 +28,8 @@ export function LaunchChooser() {
           <h1 className="headline">Étape 1 · Plaud → texte</h1>
           <p className="lede">
             Importez un export <strong>Plaud Note (MP3 / WAV)</strong>, obtenez
-            une narration diarisée, puis enregistrez le texte pour l’étape 2
-            (Murmure).
-            {apiStatus?.precisionReady
-              ? " Pipeline : pyannote + Whisper large-v3."
-              : " OpenAI tant que le sidecar précision (GPU) n’est pas joignable."}
+            une narration diarisée (OpenAI), puis enregistrez le texte pour
+            l’étape 2 (Murmure).
           </p>
 
           <div className="chooser-cards">
@@ -58,7 +55,7 @@ export function LaunchChooser() {
             Après diarisation,{" "}
             <strong>Enregistrer le texte pour l’étape 2</strong> envoie la
             narration vers{" "}
-            <a href={murmureAppUrl()} target="_blank" rel="noopener noreferrer">
+            <a href={MURMURE_LIVE_URL} target="_blank" rel="noopener noreferrer">
               murmure.apps.grok.bot
             </a>
             .
@@ -67,11 +64,9 @@ export function LaunchChooser() {
           <p className="build-chip" role="status">
             {apiStatus == null
               ? "Vérification du pipeline…"
-              : apiStatus.precisionReady
-                ? `Pipeline précision prêt · build ${apiStatus.buildId ?? "—"}`
-                : apiStatus.openaiReady
-                  ? `Précision off · OpenAI actif · build ${apiStatus.buildId ?? "—"}`
-                  : `Aucun moteur prêt · build ${apiStatus.buildId ?? "—"}`}
+              : apiStatus.openaiReady
+                ? `OpenAI actif · build ${apiStatus.buildId ?? "—"}`
+                : `OpenAI off · build ${apiStatus.buildId ?? "—"}`}
           </p>
         </section>
       </main>

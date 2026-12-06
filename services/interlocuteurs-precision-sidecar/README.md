@@ -9,7 +9,9 @@ pyannote + faster-whisper **large-v3**, tuned for **Plaud Note MP3/WAV** mono in
 - Header `Authorization: Bearer <token>`, or
 - Header `X-Diarize-Token: <token>`
 
-The Next app (`apps/interlocuteurs`) must use the **same** value via Cursor secret `DIARIZE_PRECISION_TOKEN`. Without the token, the sidecar returns `401` / `503`.
+Optional advanced setup: the Next app can call this sidecar if both
+`DIARIZE_PRECISION_URL` and `DIARIZE_PRECISION_TOKEN` are set (same token).
+The **published** Cursor app ships OpenAI-only and does **not** include this folder.
 
 ## Requirements
 
@@ -35,7 +37,7 @@ The Next app (`apps/interlocuteurs`) must use the **same** value via Cursor secr
 # system
 sudo apt-get install -y ffmpeg   # or brew install ffmpeg
 
-cd apps/interlocuteurs/precision-sidecar
+cd services/interlocuteurs-precision-sidecar
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
