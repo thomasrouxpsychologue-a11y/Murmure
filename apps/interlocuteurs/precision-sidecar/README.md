@@ -2,11 +2,21 @@
 
 pyannote + faster-whisper **large-v3**, tuned for **Plaud Note MP3/WAV** mono interview audio.
 
+## Auth (required)
+
+`GET /health` and `POST /diarize` require the shared secret `DIARIZE_PRECISION_TOKEN`:
+
+- Header `Authorization: Bearer <token>`, or
+- Header `X-Diarize-Token: <token>`
+
+The Next app (`apps/interlocuteurs`) must use the **same** value via Cursor secret `DIARIZE_PRECISION_TOKEN`. Without the token, the sidecar returns `401` / `503`.
+
 ## Requirements
 
 | Need | Detail |
 |------|--------|
 | `HF_TOKEN` | Accept gated `pyannote/speaker-diarization-3.1` + `pyannote/segmentation-3.0` |
+| `DIARIZE_PRECISION_TOKEN` | Shared secret with the Next app (required) |
 | **ffmpeg** | Required — remux/normalize Plaud MP3/WAV → mono 16 kHz PCM |
 | GPU | **Strongly recommended** (CUDA) |
 | Disk / RAM | ~5–10 Go models ; ≥8 Go RAM libre |
@@ -30,25 +40,39 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
 export HF_TOKEN=hf_...
+export DIARIZE_PRECISION_TOKEN='generate-a-long-random-secret'
 export WHISPER_MODEL=large-v3
 export DIARIZE_DEVICE=auto
 export DIARIZE_PROFILE=plaud
 # Thérapeute / patient :
 # export DIARIZE_NUM_SPEAKERS=2
+# Bind loopback by default (public exposure only via tunnel + token)
 uvicorn server:app --host 127.0.0.1 --port 8090
 ```
 
-Docker GPU:
+Docker GPU (host port **loopback only**):
 
 ```bash
 export HF_TOKEN=hf_...
+export DIARIZE_PRECISION_TOKEN='generate-a-long-random-secret'
 docker compose up
+```
+
+CORS is **off** by default (server-to-server). To allow specific browser origins only:
+
+```bash
+export DIARIZE_CORS_ORIGINS=https://interlocuteurs.apps.grok.bot
 ```
 
 ## Test a Plaud file
 
 ```bash
+TOKEN="$DIARIZE_PRECISION_TOKEN"
+curl -sS http://127.0.0.1:8090/health \
+  -H "Authorization: Bearer $TOKEN"
+
 curl -sS -X POST http://127.0.0.1:8090/diarize \
+  -H "Authorization: Bearer $TOKEN" \
   -F "audio=@/chemin/export-plaud.wav;type=audio/wav" | jq '.method, (.segments|length), .detail'
 ```
 
@@ -59,9 +83,12 @@ Same for `.mp3`. Expect `method: pyannote-whisperx` and `mono16k=1` in `detail`.
 | Variable | Default | Role |
 |----------|---------|------|
 | `HF_TOKEN` | — | pyannote gated |
+| `DIARIZE_PRECISION_TOKEN` | — | **required** shared secret |
 | `WHISPER_MODEL` | `large-v3` | ASR |
 | `DIARIZE_DEVICE` | `auto` | cuda / cpu |
 | `DIARIZE_PROFILE` | `plaud` | clinical VAD / beam |
 | `DIARIZE_MIN_SPEAKERS` | `1` | pyannote bound |
 | `DIARIZE_MAX_SPEAKERS` | `4` | pyannote bound |
 | `DIARIZE_NUM_SPEAKERS` | unset | fixed count (overrides min/max) |
+| `DIARIZE_CORS_ORIGINS` | empty | optional comma-separated origins |
+| `HOST` | `127.0.0.1` | bind (Docker compose uses loopback host publish) |

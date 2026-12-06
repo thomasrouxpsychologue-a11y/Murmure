@@ -9,12 +9,14 @@ Pipeline (WhisperX-style):
 
 Env:
   HF_TOKEN              Hugging Face token (required for pyannote models)
+  DIARIZE_PRECISION_TOKEN  shared secret (required) — Bearer / X-Diarize-Token
   WHISPER_MODEL         default: large-v3 (use medium / small on CPU)
   DIARIZE_DEVICE        cuda | cpu | auto (default auto)
   DIARIZE_PROFILE       plaud (default) | generic — clinical mono tuning
   DIARIZE_MIN_SPEAKERS  default 1
   DIARIZE_MAX_SPEAKERS  default 4 (dyad + occasional 3rd)
   DIARIZE_NUM_SPEAKERS  optional fixed count (e.g. 2 for thérapeute/patient)
+  DIARIZE_CORS_ORIGINS  comma-separated browser origins (default: none — server-to-server only)
   HOST / PORT           bind address (default 127.0.0.1:8090)
   ALLOW_HEURISTIC_FALLBACK  if 1, serve a coarse VAD+energy fallback without models
 
@@ -27,6 +29,7 @@ Returns JSON:
 from __future__ import annotations
 
 import os
+import secrets as secrets_mod
 import shutil
 import subprocess
 import tempfile
@@ -34,16 +37,48 @@ import traceback
 from typing import Any
 
 import numpy as np
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="Interlocuteurs precision diarization", version="1.1.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app = FastAPI(title="Interlocuteurs precision diarization", version="1.2.0")
+
+_cors_origins = [
+    o.strip()
+    for o in (os.environ.get("DIARIZE_CORS_ORIGINS") or "").split(",")
+    if o.strip()
+]
+if _cors_origins:
+    # Browser callers are optional; the Next app calls this sidecar server-side.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Authorization", "X-Diarize-Token", "Content-Type"],
+    )
+
+
+def _expected_token() -> str:
+    return (os.environ.get("DIARIZE_PRECISION_TOKEN") or "").strip()
+
+
+def require_precision_token(
+    authorization: str | None = Header(default=None),
+    x_diarize_token: str | None = Header(default=None, alias="X-Diarize-Token"),
+) -> None:
+    """Reject unauthenticated /health and /diarize (shared secret with the Next app)."""
+    expected = _expected_token()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="DIARIZE_PRECISION_TOKEN non configuré sur le sidecar.",
+        )
+    provided = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        provided = authorization[7:].strip()
+    elif x_diarize_token:
+        provided = x_diarize_token.strip()
+    if not provided or not secrets_mod.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized")
 
 _pipeline = None
 _whisper = None
@@ -490,7 +525,7 @@ def run_precision_pipeline(path: str) -> dict[str, Any]:
                 pass
 
 
-@app.get("/health")
+@app.get("/health", dependencies=[Depends(require_precision_token)])
 def health():
     return {
         "ok": True,
@@ -501,13 +536,14 @@ def health():
         "hf_token": bool(
             (os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_TOKEN") or "").strip()
         ),
+        "auth": True,
         "speaker_bounds": _speaker_bounds(),
         "heuristic_fallback": os.environ.get("ALLOW_HEURISTIC_FALLBACK", "").strip()
         in ("1", "true", "yes"),
     }
 
 
-@app.post("/diarize")
+@app.post("/diarize", dependencies=[Depends(require_precision_token)])
 async def diarize(audio: UploadFile = File(...)):
     raw = await audio.read()
     if not raw:

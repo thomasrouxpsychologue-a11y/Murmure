@@ -141,7 +141,7 @@ export function useDiarize(defaultEngine: Engine = "precision") {
             apiStatus.setupHint ||
               (apiStatus.precisionConfigured
                 ? "Sidecar précision non joignable. Démarrez la machine GPU (HF_TOKEN, ffmpeg) puis rechargez."
-                : "Précision non configurée. Ajoutez DIARIZE_PRECISION_URL (sidecar GPU public) dans les secrets Cursor, ou utilisez Secours OpenAI."),
+                : "Précision non configurée. Ajoutez DIARIZE_PRECISION_URL + DIARIZE_PRECISION_TOKEN dans les secrets Cursor, ou utilisez Secours OpenAI."),
           );
         }
 

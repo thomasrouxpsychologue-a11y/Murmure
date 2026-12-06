@@ -231,16 +231,16 @@ export function DiarizeApp({ surface }: Props) {
                 </p>
                 <ol className="setup-steps">
                   <li>
-                    Machine GPU (RunPod, PC local, VPS) : lancer{" "}
-                    <code>precision-sidecar</code> avec <code>HF_TOKEN</code> +
-                    ffmpeg.
+                    Machine GPU : lancer <code>precision-sidecar</code> avec{" "}
+                    <code>HF_TOKEN</code>, <code>DIARIZE_PRECISION_TOKEN</code>{" "}
+                    + ffmpeg.
                   </li>
                   <li>
-                    Exposer une URL HTTPS publique (tunnel Cloudflare / ngrok).
+                    Exposer une URL HTTPS (tunnel) — le token reste obligatoire.
                   </li>
                   <li>
-                    Dans Cursor Secrets, valeur de{" "}
-                    <code>DIARIZE_PRECISION_URL</code> = cette URL — puis
+                    Secrets Cursor : <code>DIARIZE_PRECISION_URL</code> +{" "}
+                    <code>DIARIZE_PRECISION_TOKEN</code> (même valeur) — puis
                     recharger.
                   </li>
                 </ol>

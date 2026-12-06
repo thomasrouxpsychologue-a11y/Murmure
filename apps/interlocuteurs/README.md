@@ -12,6 +12,7 @@
 | GPU | **Fortement recommandé** (CUDA). CPU possible mais lent sur séances longues |
 | Disque | ~5–10 Go de modèles au premier lancement |
 | `DIARIZE_PRECISION_URL` | URL du sidecar vue depuis Next (ex. `http://127.0.0.1:8090`) |
+| `DIARIZE_PRECISION_TOKEN` | Secret partagé avec le sidecar (`Authorization: Bearer …`) |
 
 OpenAI `gpt-4o-transcribe-diarize` est le **moteur actif** tant que le sidecar précision n’est pas joignable ; pyannote redevient le défaut dès que `/health` répond.
 
@@ -41,16 +42,18 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
 export HF_TOKEN=hf_...
+export DIARIZE_PRECISION_TOKEN='generate-a-long-random-secret'
 export WHISPER_MODEL=large-v3   # medium/small si CPU
 export DIARIZE_DEVICE=auto      # cuda | cpu | auto
 uvicorn server:app --host 127.0.0.1 --port 8090
 ```
 
-Ou Docker (GPU) :
+Ou Docker (GPU) — port hôte en **127.0.0.1** uniquement :
 
 ```bash
 cd apps/interlocuteurs/precision-sidecar
 export HF_TOKEN=hf_...
+export DIARIZE_PRECISION_TOKEN='generate-a-long-random-secret'
 docker compose up
 ```
 
@@ -60,6 +63,7 @@ docker compose up
 cd apps/interlocuteurs
 npm install
 export DIARIZE_PRECISION_URL=http://127.0.0.1:8090
+export DIARIZE_PRECISION_TOKEN='même-secret-que-le-sidecar'
 # optionnel secours :
 # export OPENAI_API_KEY=sk-...
 npm run dev
@@ -72,7 +76,9 @@ Sur téléphone (même Wi‑Fi) : `http://<ip-du-pc>:3010/mobile` — ou install
 ## Publish (Cursor)
 
 1. Publier `apps/interlocuteurs` (app privée / équipe).
-2. Lier le secret `DIARIZE_PRECISION_URL` → URL **HTTPS publique** du sidecar GPU (RunPod, PC + Cloudflare Tunnel / ngrok, VPS CUDA).
+2. Lier les secrets Cursor :
+   - `DIARIZE_PRECISION_URL` → URL **HTTPS** du sidecar GPU (tunnel / VPS)
+   - `DIARIZE_PRECISION_TOKEN` → **même** secret que sur la machine sidecar
 3. `OPENAI_API_KEY` déjà lié → diarisation utilisable immédiatement en mode OpenAI.
 4. `HF_TOKEN` reste **uniquement** côté sidecar (ne **jamais** le binder dans l’app Next publiée).
 
@@ -80,11 +86,12 @@ Sur téléphone (même Wi‑Fi) : `http://<ip-du-pc>:3010/mobile` — ou install
 
 | Élément | Où le saisir | Notes |
 |---------|--------------|-------|
-| URL du sidecar GPU | Secret Cursor `DIARIZE_PRECISION_URL` | Doit répondre `GET /health` depuis internet |
+| URL du sidecar GPU | Secret Cursor `DIARIZE_PRECISION_URL` | `GET /health` avec Bearer token |
+| Token partagé | Secret Cursor **et** env sidecar `DIARIZE_PRECISION_TOKEN` | Même valeur des deux côtés |
 | `HF_TOKEN` | **Machine sidecar seulement** | Accepter les modèles pyannote gated ; pas dans Cursor app secrets |
 | ffmpeg + CUDA | Machine sidecar | Voir `precision-sidecar/README.md` |
 
-Sans URL joignable, l’app cloud reste sur OpenAI — c’est le comportement attendu.
+Sans URL + token joignables, l’app cloud reste sur OpenAI — c’est le comportement attendu.
 
 ## Extraction Project dédié
 

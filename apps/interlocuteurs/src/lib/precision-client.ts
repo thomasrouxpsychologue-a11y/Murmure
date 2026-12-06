@@ -1,6 +1,6 @@
 /**
- * Optional local pyannote / WhisperX-style precision backend.
- * Set DIARIZE_PRECISION_URL (e.g. http://127.0.0.1:8090) to enable.
+ * Optional pyannote / WhisperX-style precision backend.
+ * Requires DIARIZE_PRECISION_URL + DIARIZE_PRECISION_TOKEN (shared secret).
  */
 
 import type { RawDiarizedSegment } from "./diarization-types";
@@ -9,8 +9,22 @@ export function precisionBackendUrl(): string {
   return (process.env.DIARIZE_PRECISION_URL || "").trim().replace(/\/$/, "");
 }
 
+export function precisionBackendToken(): string {
+  return (process.env.DIARIZE_PRECISION_TOKEN || "").trim();
+}
+
+/** URL + shared secret must both be set before the Next app calls the sidecar. */
 export function hasPrecisionBackend(): boolean {
-  return Boolean(precisionBackendUrl());
+  return Boolean(precisionBackendUrl() && precisionBackendToken());
+}
+
+/** Authorization headers for /health and /diarize. */
+export function precisionAuthHeaders(): HeadersInit {
+  const token = precisionBackendToken();
+  if (!token) return {};
+  return {
+    Authorization: `Bearer ${token}`,
+  };
 }
 
 export type PrecisionDiarizeResponse = {
@@ -20,15 +34,19 @@ export type PrecisionDiarizeResponse = {
 };
 
 /**
- * Forward audio bytes to the local precision sidecar.
+ * Forward audio bytes to the precision sidecar (server-side only).
  * The sidecar runs pyannote speaker-diarization + Whisper alignment.
  */
 export async function precisionDiarizeAudio(
   file: File,
 ): Promise<PrecisionDiarizeResponse> {
   const base = precisionBackendUrl();
+  const token = precisionBackendToken();
   if (!base) {
     throw new Error("DIARIZE_PRECISION_URL manquante");
+  }
+  if (!token) {
+    throw new Error("DIARIZE_PRECISION_TOKEN manquant");
   }
 
   const form = new FormData();
@@ -40,6 +58,7 @@ export async function precisionDiarizeAudio(
   try {
     res = await fetch(`${base}/diarize`, {
       method: "POST",
+      headers: precisionAuthHeaders(),
       body: form,
       signal: ac.signal,
     });
