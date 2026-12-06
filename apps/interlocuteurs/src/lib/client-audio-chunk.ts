@@ -160,12 +160,70 @@ export async function shouldClientSplit(blob: Blob): Promise<boolean> {
 export type ClientChunkResult = {
   parts: File[];
   chunked: boolean;
-  method: "none" | "wav" | "webaudio" | "mp3" | "bytes" | "whole";
+  /**
+   * `server-mp3` = opaque byte slices for server reassembly + ffmpeg
+   * (never OpenAI-bound MPEG frame slices; never phone Web Audio OOM).
+   */
+  method:
+    | "none"
+    | "wav"
+    | "webaudio"
+    | "mp3"
+    | "bytes"
+    | "whole"
+    | "server-mp3";
   /** Absolute start (sec) of each part in the original timeline. */
   partStartsSec: number[];
   /** Overlap seconds between consecutive parts (0 if none). */
   overlapSec: number;
 };
+
+/** Phone / WebKit: never decode large MP3 via Web Audio (OOM). */
+export function preferServerMp3Pipeline(): boolean {
+  if (typeof navigator === "undefined") return true;
+  if (isAppleWebKit()) return true;
+  const ua = navigator.userAgent || "";
+  return /Android|Mobile|iPhone|iPad|iPod/i.test(ua);
+}
+
+/**
+ * Opaque byte slices of the original MP3 for server reassembly.
+ * NOT MPEG-frame-sliced for OpenAI — server concatenates then ffmpeg.
+ */
+function splitOpaqueForServerReassembly(
+  bytes: Uint8Array,
+  partBytes: number,
+  fileName: string,
+): ClientChunkResult {
+  const budget = Math.max(
+    256 * 1024,
+    Math.min(partBytes, GATEWAY_MAX_BYTES - 64 * 1024),
+  );
+  const parts: File[] = [];
+  for (let off = 0; off < bytes.length; off += budget) {
+    const slice = bytes.subarray(off, Math.min(bytes.length, off + budget));
+    const i = parts.length;
+    parts.push(
+      new File(
+        [slice],
+        `mp3-chunk-${String(i).padStart(3, "0")}.bin`,
+        { type: "application/octet-stream" },
+      ),
+    );
+  }
+  if (!parts.length) {
+    parts.push(
+      new File([bytes], fileName || "audio.mp3", { type: "audio/mpeg" }),
+    );
+  }
+  return {
+    parts,
+    chunked: parts.length > 1,
+    method: "server-mp3",
+    partStartsSec: parts.map(() => 0),
+    overlapSec: 0,
+  };
+}
 
 /**
  * Decode compressed audio (mp3/m4a/…) via Web Audio → PCM WAV 16 kHz mono
@@ -273,8 +331,9 @@ async function splitViaWebAudio(
 /**
  * Découpe dès que le fichier dépasse une part.
  * WAV PCM → découpe RIFF (avec overlap).
- * MP3/M4A/… → Web Audio → WAV 16 kHz mono (jamais de découpe brute MP3).
- * Si décodage impossible et fichier ≤ passerelle → envoi entier (ffmpeg serveur).
+ * MP3/M4A (téléphone) → envoi entier ou chunks opaques → ffmpeg serveur
+ *   (jamais Web Audio OOM, jamais découpe MPEG pour OpenAI).
+ * Desktop MP3: Web Audio → WAV si possible, sinon même pipeline serveur.
  */
 export async function prepareClientWhisperParts(
   blob: Blob,
@@ -295,6 +354,54 @@ export async function prepareClientWhisperParts(
       : new File([blob], name || "audio.wav", {
           type: type || "application/octet-stream",
         });
+
+  let sniffedExt = "";
+  try {
+    const head = await blob.slice(0, 16).arrayBuffer();
+    sniffedExt = sniffAudioExt(head);
+  } catch {
+    sniffedExt = "";
+  }
+  const looksMp3 =
+    sniffedExt === "mp3" ||
+    /\.(mp3|mpeg)$/i.test(name) ||
+    /mpeg|mp3/i.test(type);
+  const compressed = isLikelyCompressedAudio(name, type) || looksMp3;
+  const looksWav =
+    !compressed &&
+    (sniffedExt === "wav" ||
+      /\.wa(?:v|ve)$/i.test(name) ||
+      /wav|wave/i.test(type) ||
+      (await blobLooksLikeWav(blob)));
+
+  const gatewayBudget = GATEWAY_MAX_BYTES - 64 * 1024;
+
+  // MP3 / compressed on phone (or always for MP3): server ffmpeg pipeline.
+  // Skip early "return raw under partBytes" so we still tag method correctly
+  // and never rely on client-only convert.
+  if (looksMp3 || (compressed && preferServerMp3Pipeline())) {
+    const mp3Name = /\.mp3$/i.test(name)
+      ? name
+      : looksMp3
+        ? `${name.replace(/\.[^.]+$/, "") || "audio"}.mp3`
+        : name;
+    const mp3File = (): File =>
+      new File([blob], mp3Name || "audio.mp3", {
+        type: looksMp3 ? "audio/mpeg" : type || "application/octet-stream",
+      });
+
+    if (blob.size <= gatewayBudget) {
+      return {
+        parts: [mp3File()],
+        chunked: false,
+        method: "whole",
+        partStartsSec: [0],
+        overlapSec: 0,
+      };
+    }
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    return splitOpaqueForServerReassembly(bytes, partBytes, mp3Name);
+  }
 
   if (blob.size <= partBytes && !force) {
     return {
@@ -327,13 +434,6 @@ export async function prepareClientWhisperParts(
     };
   }
 
-  const compressed = isLikelyCompressedAudio(name, type);
-  const looksWav =
-    !compressed &&
-    (/\.wa(?:v|ve)$/i.test(name) ||
-      /wav|wave/i.test(type) ||
-      (await blobLooksLikeWav(blob)));
-
   if (looksWav) {
     const split = await splitWavBlobToFiles(blob, partBytes, overlapSec);
     return {
@@ -345,29 +445,16 @@ export async function prepareClientWhisperParts(
     };
   }
 
-  let sniffedExt = "";
-  try {
-    const head = await blob.slice(0, 16).arrayBuffer();
-    sniffedExt = sniffAudioExt(head);
-  } catch {
-    sniffedExt = "";
-  }
-  const looksMp3 =
-    sniffedExt === "mp3" ||
-    /\.(mp3|mpeg)$/i.test(name) ||
-    /mpeg|mp3/i.test(type);
   const unsplittable =
-    looksMp3 ||
     isUnsplittableContainer(name, type) ||
     (Boolean(sniffedExt) && sniffedExt !== "wav");
 
-  // Compressed (incl. MP3): always decode → PCM WAV. Never MPEG frame-slice.
+  // Desktop compressed: try Web Audio → WAV; fallback server whole / opaque.
   if (unsplittable || compressed) {
     try {
       return await splitViaWebAudio(blob, partBytes, overlapSec);
     } catch (decodeErr) {
-      // Under gateway: ship whole file — server ffmpeg → PCM before OpenAI.
-      if (blob.size <= GATEWAY_MAX_BYTES) {
+      if (blob.size <= gatewayBudget) {
         return {
           parts: [asFile()],
           chunked: false,
@@ -376,39 +463,51 @@ export async function prepareClientWhisperParts(
           overlapSec: 0,
         };
       }
-      const tip =
-        looksMp3 || sniffedExt === "mp3"
-          ? "Impossible de décoder ce MP3 sur cet appareil (mémoire). Exportez en WAV mono 16 kHz depuis Plaud, puis réimportez."
-          : decodeErr instanceof Error
-            ? decodeErr.message
-            : "Impossible de découper ce fichier compressé. Exportez en WAV mono 16 kHz depuis Plaud.";
-      throw new Error(tip);
+      try {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        return splitOpaqueForServerReassembly(bytes, partBytes, name);
+      } catch {
+        const tip =
+          looksMp3 || sniffedExt === "mp3"
+            ? "Impossible de préparer ce MP3. Réessayez, ou exportez en WAV mono 16 kHz depuis Plaud."
+            : decodeErr instanceof Error
+              ? decodeErr.message
+              : "Impossible de découper ce fichier compressé. Exportez en WAV mono 16 kHz depuis Plaud.";
+        throw new Error(tip);
+      }
     }
   }
 
-  // Fallback (unknown type): try Web Audio, then keep-whole / WAV helpers.
+  // Fallback (unknown type): try Web Audio, then keep-whole / opaque server.
   try {
     return await splitViaWebAudio(blob, partBytes, overlapSec);
   } catch {
     const split = await splitAudioBlobWithoutWebAudio(blob, partBytes, name);
+    if (split.method === "mp3") {
+      // Never upload MPEG frame-slices to OpenAI.
+      if (blob.size <= gatewayBudget) {
+        return {
+          parts: split.parts,
+          chunked: false,
+          method: "whole",
+          partStartsSec: [0],
+          overlapSec: 0,
+        };
+      }
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      return splitOpaqueForServerReassembly(bytes, partBytes, name);
+    }
     if (
       split.method === "whole" &&
       split.parts[0] &&
       split.parts[0].size > GATEWAY_MAX_BYTES
     ) {
-      throw new Error(
-        "Impossible de découper ce fichier sous la limite passerelle. Exportez en WAV mono 16 kHz depuis Plaud.",
-      );
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      return splitOpaqueForServerReassembly(bytes, partBytes, name);
     }
     if (!split.parts.length) {
       throw new Error(
         "Impossible de découper cet audio. Réessayez avec WAV ou MP3 Plaud.",
-      );
-    }
-    // MP3 frame-split must never reach OpenAI — convert method note only if wav.
-    if (split.method === "mp3") {
-      throw new Error(
-        "Découpage MP3 brut désactivé (qualité). Exportez en WAV mono 16 kHz, ou réessayez : le décodage local a échoué.",
       );
     }
     return {
@@ -421,10 +520,7 @@ export async function prepareClientWhisperParts(
   }
 }
 
-/** @deprecated — Safari used to prefer byte/frame split; now always decode→WAV. */
+/** @deprecated — phone now uses server MP3 pipeline, not byte/frame split. */
 export function preferByteSplit(): boolean {
-  if (isAppleWebKit()) return true;
-  if (typeof navigator === "undefined") return false;
-  const ua = navigator.userAgent || "";
-  return /Android|Mobile|iPhone|iPad|iPod/i.test(ua);
+  return preferServerMp3Pipeline();
 }

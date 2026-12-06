@@ -263,20 +263,20 @@ const PART = Math.floor(2.5 * 1024 * 1024);
 }
 
 {
-  // use-diarize must always ensureGatewayParts (no whole-file Safari path)
+  // use-diarize must always ensureGatewayParts; MP3 → server ffmpeg
   const use = readFileSync(join(root, "src/lib/use-diarize.ts"), "utf8");
   assert.match(use, /ensureGatewayParts/);
   assert.doesNotMatch(use, /safariServer/);
-  assert.match(use, /Never upload the whole Plaud file/);
-  console.log("ok use-diarize always client-chunks");
+  assert.match(use, /MP3 → envoi serveur|server ffmpeg|ffmpeg → WAV/i);
+  console.log("ok use-diarize MP3 server ffmpeg path");
 }
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-mobile-mp3-quality-2026-12-06j/);
+  assert.match(status, /interlocuteurs-mobile-mp3-must-work-2026-12-06k/);
   assert.match(status, /setupHint = openaiReady/);
   assert.match(status, /ffmpegReady/);
-  console.log("ok status build …06j + OpenAI-only setupHint + ffmpeg");
+  console.log("ok status build …06k + OpenAI-only setupHint + ffmpeg");
 }
 
 {

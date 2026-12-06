@@ -250,11 +250,11 @@ export async function whisperTranscribeDiarized(
       }
       if (lookedLikeMp3) {
         throw new Error(
-          "OpenAI n’a pas pu lire ce MP3. Réexportez en WAV mono 16 kHz depuis Plaud (évite la découpe MPEG), puis réimportez.",
+          `OpenAI n’a pas pu lire ce MP3 après ffmpeg. Réexportez en WAV mono 16 kHz depuis Plaud. Détail OpenAI : ${clipped || "format invalide"}`,
         );
       }
       throw new Error(
-        "Ce fichier ne semble pas être un audio lisible. Importez un WAV, MP3, M4A, AAC, ALAC, FLAC, OGG, CAF ou WEBM.",
+        `Ce fichier ne semble pas être un audio lisible. Importez un WAV, MP3, M4A, AAC, ALAC, FLAC, OGG, CAF ou WEBM. Détail : ${clipped || "format invalide"}`,
       );
     }
     throw new Error(

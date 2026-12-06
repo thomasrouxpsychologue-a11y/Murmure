@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
-import { materializeAudioFile } from "../../../lib/audio-file";
+import {
+  isMpegAudioHeader,
+  materializeAudioFile,
+  sniffAudioExt,
+} from "../../../lib/audio-file";
 import { buildDiarizationResult, resultToTurns } from "../../../lib/diarization-build";
 import { turnsToMarkdown } from "../../../lib/diarize-md";
 import type { RawDiarizedSegment } from "../../../lib/diarization-types";
@@ -14,6 +18,14 @@ import {
   rateLimit,
   whisperTranscribeDiarized,
 } from "../../../lib/openai";
+import {
+  clearStagedAudio,
+  diarizeCompressedAudioBuffer,
+  readStagedAudio,
+  stageAudioChunk,
+  sweepStaleStages,
+} from "../../../lib/server-mp3-pipeline";
+import { needsOpenAiNormalize } from "../../../lib/ffmpeg-normalize";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -24,9 +36,30 @@ const MAX_AUDIO_PARTS = 40;
 
 function jsonError(error: string, status: number, detail?: string) {
   return NextResponse.json(
-    { error, ...(detail ? { detail: detail.slice(0, 300) } : {}) },
+    { error, ...(detail ? { detail: detail.slice(0, 400) } : {}) },
     { status, headers: { "cache-control": "private, no-store" } },
   );
+}
+
+function looksCompressedNeedServerPipeline(
+  bytes: Uint8Array,
+  name: string,
+  mime: string,
+): boolean {
+  if (!bytes.length) return false;
+  // Already target PCM → client WAV path.
+  if (!needsOpenAiNormalize(bytes, name, mime)) return false;
+  const sniffed = sniffAudioExt(bytes);
+  if (sniffed === "mp3" || isMpegAudioHeader(bytes)) return true;
+  if (/\.(mp3|mpeg|m4a|mp4|aac|flac|ogg|opus|webm|caf)$/i.test(name)) {
+    return true;
+  }
+  if (/mpeg|mp3|mp4|m4a|aac|flac|ogg|opus|webm|caf/i.test(mime)) return true;
+  // Non-target WAV (stereo / 44.1) still goes through normalize inside whisper;
+  // keep the simple per-file path for those.
+  if (sniffed === "wav") return false;
+  // Unknown non-PCM → prefer full server normalize+split.
+  return true;
 }
 
 async function diarizeWithOpenAi(
@@ -83,6 +116,9 @@ async function diarizeWithPrecision(
 /**
  * Voice diarization → structured segments + Markdown.
  * Mobile path: OpenAI. Desktop: precision when configured, else OpenAI fallback.
+ *
+ * MP3: phase=stage|run uploads opaque chunks for server reassembly + ffmpeg
+ * (never raw MPEG frame-slices to OpenAI).
  */
 export async function POST(request: Request) {
   try {
@@ -141,6 +177,116 @@ export async function POST(request: Request) {
         ? engineRaw
         : "openai";
 
+    const phaseRaw =
+      typeof form.get("phase") === "string"
+        ? String(form.get("phase")).trim().toLowerCase()
+        : "";
+    const phase =
+      phaseRaw === "stage" || phaseRaw === "run" ? phaseRaw : "";
+    const uploadId =
+      typeof form.get("uploadId") === "string"
+        ? String(form.get("uploadId")).trim()
+        : "";
+    const chunkIndex = Number(
+      typeof form.get("chunkIndex") === "string"
+        ? form.get("chunkIndex")
+        : NaN,
+    );
+    const chunkTotal = Number(
+      typeof form.get("chunkTotal") === "string"
+        ? form.get("chunkTotal")
+        : NaN,
+    );
+
+    // —— Staged MP3 upload (opaque byte chunks → server ffmpeg) ——
+    if (phase === "stage" || phase === "run") {
+      if (!uploadId) {
+        return jsonError("uploadId manquant pour l’envoi MP3 fragmenté.", 400);
+      }
+      void sweepStaleStages();
+
+      const rawFiles = form
+        .getAll("audio")
+        .filter((x) => x instanceof Blob) as Blob[];
+      if (rawFiles[0] && rawFiles[0].size) {
+        if (rawFiles[0].size > maxAudioBytes()) {
+          return jsonError(
+            `Partie trop volumineuse pour la passerelle (max ${Math.round(maxAudioBytes() / (1024 * 1024))} Mo).`,
+            413,
+          );
+        }
+        const buf = new Uint8Array(await rawFiles[0].arrayBuffer());
+        try {
+          await stageAudioChunk({
+            uploadId,
+            chunkIndex: Number.isFinite(chunkIndex) ? chunkIndex : 0,
+            chunkTotal: Number.isFinite(chunkTotal) ? chunkTotal : 1,
+            bytes: buf,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Échec staging MP3.";
+          return jsonError(msg, 400, msg);
+        }
+      } else if (phase === "stage") {
+        return jsonError("Morceau audio manquant.", 400);
+      }
+
+      if (phase === "stage") {
+        return NextResponse.json(
+          {
+            ok: true,
+            phase: "stage",
+            uploadId,
+            chunkIndex,
+            chunkTotal,
+          },
+          { headers: { "cache-control": "private, no-store" } },
+        );
+      }
+
+      // phase=run → reassemble + ffmpeg + split + OpenAI
+      if (!hasOpenAiKey()) {
+        await clearStagedAudio(uploadId);
+        return jsonError(
+          "OPENAI_API_KEY manquante — diarisation OpenAI indisponible.",
+          503,
+        );
+      }
+      try {
+        const staged = await readStagedAudio(uploadId);
+        const out = await diarizeCompressedAudioBuffer({
+          bytes: staged.bytes,
+          filename: "audio.mp3",
+          mime: "audio/mpeg",
+          title,
+          createdAt,
+        });
+        await clearStagedAudio(uploadId);
+        return NextResponse.json(
+          {
+            markdown: out.markdown,
+            result: out.result,
+            raw: out.raw,
+            demoMode: false,
+            method: out.method,
+            segments: out.result.rawSegmentCount,
+            turns: resultToTurns(out.result).length,
+            overlaps: out.result.segments.filter((s) => s.overlap).length,
+            shortTurns: out.result.segments.filter((s) => s.shortTurn).length,
+            precision: false,
+            durationSec: out.durationSec,
+            serverMp3: true,
+            normalized: out.normalized,
+            parts: out.parts,
+          },
+          { headers: { "cache-control": "private, no-store" } },
+        );
+      } catch (err) {
+        await clearStagedAudio(uploadId);
+        throw err;
+      }
+    }
+
     const rawFiles = form
       .getAll("audio")
       .filter((x) => x instanceof Blob) as Blob[];
@@ -176,6 +322,52 @@ export async function POST(request: Request) {
 
     const wantPrecision = engine === "precision" || engine === "auto";
     const wantOpenAiOnly = engine === "openai";
+
+    // Single compressed upload (typical phone MP3 ≤ gateway): server ffmpeg + split.
+    if (files.length === 1 && (wantOpenAiOnly || engine === "auto")) {
+      const only = files[0]!;
+      const bytes = new Uint8Array(await only.arrayBuffer());
+      if (looksCompressedNeedServerPipeline(bytes, only.name, only.type)) {
+        if (!hasOpenAiKey()) {
+          return jsonError(
+            wantOpenAiOnly
+              ? "OPENAI_API_KEY manquante — diarisation OpenAI indisponible."
+              : "Pipeline précision indisponible et OPENAI_API_KEY manquante.",
+            503,
+          );
+        }
+        // Precision preferred on desktop when configured — fall through below.
+        if (!(wantPrecision && hasPrecisionBackend())) {
+          const out = await diarizeCompressedAudioBuffer({
+            bytes,
+            filename: only.name || "audio.mp3",
+            mime: only.type || "audio/mpeg",
+            title,
+            createdAt,
+          });
+          return NextResponse.json(
+            {
+              markdown: out.markdown,
+              result: out.result,
+              raw: out.raw,
+              demoMode: false,
+              method: out.method,
+              segments: out.result.rawSegmentCount,
+              turns: resultToTurns(out.result).length,
+              overlaps: out.result.segments.filter((s) => s.overlap).length,
+              shortTurns: out.result.segments.filter((s) => s.shortTurn)
+                .length,
+              precision: false,
+              durationSec: out.durationSec,
+              serverMp3: true,
+              normalized: out.normalized,
+              parts: out.parts,
+            },
+            { headers: { "cache-control": "private, no-store" } },
+          );
+        }
+      }
+    }
 
     let raw: RawDiarizedSegment[] = [];
     let method = "gpt-4o-transcribe-diarize";
@@ -264,9 +456,9 @@ export async function POST(request: Request) {
   } catch (err) {
     const detail = err instanceof Error ? err.message : "unknown";
     console.error("diarize-audio failed", detail);
-    // Prefer actionable French messages already thrown by openai.ts / precision.
+    // Prefer actionable French messages already thrown by openai / ffmpeg / pipeline.
     const friendly =
-      /OPENAI_API_KEY|OpenAI|Plaud|429|413|quota|Clé OpenAI|morceau audio|WAV 16 kHz|ffmpeg|audio lisible|M4A|FLAC|MP3/i.test(
+      /OPENAI_API_KEY|OpenAI|Plaud|429|413|quota|Clé OpenAI|morceau audio|WAV 16 kHz|ffmpeg|audio lisible|M4A|FLAC|MP3|upload/i.test(
         detail,
       )
         ? detail

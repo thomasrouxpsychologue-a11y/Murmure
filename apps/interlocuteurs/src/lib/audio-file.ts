@@ -257,10 +257,25 @@ export async function snapshotPickedAudioFile(file: File): Promise<File> {
     throw new Error("Fichier audio vide ou illisible (Safari). Réessayez.");
   }
   const copy = buf.slice(0);
-  const name = file.name?.trim() || "audio";
-  const type =
-    file.type ||
-    (isRiffWaveHeader(copy) ? "audio/wav" : "application/octet-stream");
+  let name = file.name?.trim() || "audio";
+  // iOS Files / share often omit MIME — sniff so MP3 is not treated as opaque
+  // and later mis-routed away from the server ffmpeg path.
+  let type = (file.type || "").split(";")[0]?.trim() || "";
+  if (!type || type === "application/octet-stream") {
+    const sniffed = sniffAudioExt(copy);
+    if (sniffed === "wav") type = "audio/wav";
+    else if (sniffed === "mp3") {
+      type = "audio/mpeg";
+      if (!/\.mp3$/i.test(name)) name = `${name}.mp3`;
+    } else if (sniffed) {
+      type = EXT_MIME[sniffed] || "application/octet-stream";
+      if (!new RegExp(`\\.${sniffed}$`, "i").test(name)) {
+        name = `${name}.${sniffed}`;
+      }
+    } else {
+      type = "application/octet-stream";
+    }
+  }
   return makeFile([copy], name, type);
 }
 
