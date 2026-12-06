@@ -17,16 +17,37 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+let ffmpegBin: string | null | undefined;
 let ffmpegOk: boolean | null = null;
+
+/** Prefer PATH ffmpeg; fall back to bundled ffmpeg-static (published hosts). */
+async function resolveFfmpegBin(): Promise<string | null> {
+  if (ffmpegBin !== undefined) return ffmpegBin;
+  try {
+    await execFileAsync("ffmpeg", ["-version"], { timeout: 5_000 });
+    ffmpegBin = "ffmpeg";
+    return ffmpegBin;
+  } catch {
+    /* try static binary */
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const staticPath = require("ffmpeg-static") as string | null;
+    if (staticPath) {
+      await execFileAsync(staticPath, ["-version"], { timeout: 5_000 });
+      ffmpegBin = staticPath;
+      return ffmpegBin;
+    }
+  } catch {
+    /* absent */
+  }
+  ffmpegBin = null;
+  return null;
+}
 
 export async function hasFfmpeg(): Promise<boolean> {
   if (ffmpegOk != null) return ffmpegOk;
-  try {
-    await execFileAsync("ffmpeg", ["-version"], { timeout: 5_000 });
-    ffmpegOk = true;
-  } catch {
-    ffmpegOk = false;
-  }
+  ffmpegOk = Boolean(await resolveFfmpegBin());
   return ffmpegOk;
 }
 
@@ -126,7 +147,8 @@ export async function normalizeToPcmWav16k(
   bytes: Uint8Array,
   name: string,
 ): Promise<{ bytes: Uint8Array; filename: string; mime: string } | null> {
-  if (!(await hasFfmpeg())) return null;
+  const bin = await resolveFfmpegBin();
+  if (!bin) return null;
 
   const dir = await fs.mkdtemp(join(tmpdir(), "interlocuteurs-norm-"));
   const ext = inputExtFor(bytes, name);
@@ -136,7 +158,7 @@ export async function normalizeToPcmWav16k(
   try {
     await fs.writeFile(inputPath, bytes);
     await execFileAsync(
-      "ffmpeg",
+      bin,
       [
         "-y",
         "-hide_banner",
