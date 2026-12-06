@@ -25,7 +25,10 @@ export type ApiStatus = {
   precisionUrlSet?: boolean;
   precisionTokenSet?: boolean;
   openaiReady?: boolean;
+  /** Phone-safe: OpenAI missing only — never DIARIZE_PRECISION / GPU copy. */
   setupHint?: string | null;
+  /** Desktop sidecar panel only. */
+  precisionSetupHint?: string | null;
   buildId?: string;
   primaryEngine?: string;
 };
@@ -85,9 +88,11 @@ export function useDiarize(
           precisionReady: false,
           precisionUrlSet: false,
           precisionTokenSet: false,
-          openaiReady: defaultEngine === "openai",
+          // Do not fake OpenAI ready — phone must not enable import without a real status.
+          openaiReady: false,
           setupHint:
             "Session Cursor requise — rouvrez l’app depuis Cursor (téléphone inclus).",
+          precisionSetupHint: null,
         }),
       );
   }, [engineTouched, defaultEngine, lockOpenAi]);

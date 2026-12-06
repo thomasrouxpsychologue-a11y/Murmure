@@ -13,10 +13,22 @@ export function LaunchChooser() {
   const [apiStatus, setApiStatus] = useState<ApiStatus | null>(null);
 
   useEffect(() => {
-    void fetch("/api/status", { cache: "no-store" })
-      .then((r) => r.json())
+    void fetch("/api/status", { cache: "no-store", credentials: "same-origin" })
+      .then(async (r) => {
+        const ct = r.headers.get("content-type") || "";
+        if (!r.ok || !/json/i.test(ct)) {
+          throw new Error("status-not-json");
+        }
+        return r.json() as Promise<ApiStatus>;
+      })
       .then((d: ApiStatus) => setApiStatus(d))
-      .catch(() => setApiStatus({ openaiReady: false }));
+      .catch(() =>
+        setApiStatus({
+          openaiReady: false,
+          setupHint:
+            "Session Cursor requise — rouvrez l’app depuis Cursor (téléphone inclus).",
+        }),
+      );
   }, []);
 
   return (

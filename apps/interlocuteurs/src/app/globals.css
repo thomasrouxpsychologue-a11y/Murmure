@@ -42,7 +42,9 @@ textarea {
 .shell {
   position: relative;
   min-height: 100dvh;
-  overflow: hidden;
+  /* Phone must scroll — overflow:hidden clipped the import CTA on short viewports. */
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
 .atmosphere {
