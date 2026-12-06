@@ -240,11 +240,15 @@ export function DiarizeApp({ surface }: Props) {
             ) : null}
 
             <div className="cta-row">
-              <button
-                type="button"
-                className="solid-btn"
-                disabled={d.busy || d.apiStatus == null || !canImport}
-                onClick={() => inputRef.current?.click()}
+              {/*
+                Label→input (not only button.click) — more reliable on iOS Safari
+                when the programmatic picker gesture is lost after async work.
+              */}
+              <label
+                className={`solid-btn file-picker-label${
+                  d.busy || d.apiStatus == null || !canImport ? " is-disabled" : ""
+                }`}
+                aria-disabled={d.busy || d.apiStatus == null || !canImport}
               >
                 {d.busy
                   ? "Diarisation…"
@@ -257,16 +261,17 @@ export function DiarizeApp({ surface }: Props) {
                       : isMobile
                         ? "Importer MP3 / WAV Plaud"
                         : "Choisir MP3 ou WAV Plaud"}
-              </button>
-              <input
-                ref={inputRef}
-                className="file-input"
-                type="file"
-                accept={PLAUD_FILE_ACCEPT}
-                onChange={(e) => {
-                  void onFileInputChange(e.target);
-                }}
-              />
+                <input
+                  ref={inputRef}
+                  className="file-input"
+                  type="file"
+                  accept={PLAUD_FILE_ACCEPT}
+                  disabled={d.busy || d.apiStatus == null || !canImport}
+                  onChange={(e) => {
+                    void onFileInputChange(e.target);
+                  }}
+                />
+              </label>
             </div>
             {d.busy ? (
               <div className="progress-pulse" aria-hidden>

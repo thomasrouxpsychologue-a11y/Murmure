@@ -89,9 +89,13 @@ export async function POST(request: Request) {
     const identity = await requireIdentity(request);
     if (identity instanceof Response) return identity;
 
-    // Sequential per-part uploads for large Plaud files need headroom.
-    if (!rateLimit(`diarize-audio:${identity.sub}`, 60)) {
-      return jsonError("Trop de requêtes. Réessayez dans une minute.", 429);
+    // Long Plaud exports → many gateway-sized parts (parallel ×4).
+    // 180/min keeps a ~1–2 h session under the cap without false 429s.
+    if (!rateLimit(`diarize-audio:${identity.sub}`, 180)) {
+      return jsonError(
+        "Trop de parties audio d’un coup. Attendez une minute, puis réimportez (ou exportez un fichier plus court).",
+        429,
+      );
     }
 
     let form: FormData;
@@ -241,10 +245,13 @@ export async function POST(request: Request) {
   } catch (err) {
     const detail = err instanceof Error ? err.message : "unknown";
     console.error("diarize-audio failed", detail);
-    return jsonError(
-      "Échec de la diarisation vocale. Réessayez avec un autre fichier.",
-      502,
-      detail,
-    );
+    // Prefer actionable French messages already thrown by openai.ts / precision.
+    const friendly =
+      /OPENAI_API_KEY|OpenAI|Plaud|429|413|quota|Clé OpenAI|morceau audio|WAV 16 kHz/i.test(
+        detail,
+      )
+        ? detail
+        : "Échec de la diarisation vocale. Réessayez avec un autre export Plaud (MP3 ou WAV).";
+    return jsonError(friendly, 502, detail);
   }
 }

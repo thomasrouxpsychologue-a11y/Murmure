@@ -235,9 +235,11 @@ export function useDiarize(
           "Narration prête — enregistrez le texte pour l’étape 2.",
         );
       } catch (err) {
-        setStatusMsg(
-          err instanceof Error ? err.message : "Diarisation impossible.",
-        );
+        const raw = err instanceof Error ? err.message : "Diarisation impossible.";
+        const msg = /failed to fetch|load failed|networkerror|TypeError/i.test(raw)
+          ? "Connexion interrompue (Safari). Gardez l’écran allumé et réimportez le fichier Plaud."
+          : raw;
+        setStatusMsg(msg);
       } finally {
         setBusy(false);
       }

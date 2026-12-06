@@ -148,9 +148,16 @@ export type ClientChunkResult = {
   method: "none" | "wav" | "webaudio" | "mp3" | "bytes";
 };
 
-/** Prefer byte/frame split (no decode) — required on Safari / WebKit. */
+/**
+ * Prefer byte/frame split (no decode).
+ * Required on Safari / WebKit; also on phone UA to avoid Web Audio OOM
+ * on long Plaud MP3s (Chrome Android / in-app browsers).
+ */
 function preferByteSplit(): boolean {
-  return isAppleWebKit();
+  if (isAppleWebKit()) return true;
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  return /Android|Mobile|iPhone|iPad|iPod/i.test(ua);
 }
 
 /**

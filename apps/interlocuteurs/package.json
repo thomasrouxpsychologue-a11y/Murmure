@@ -6,7 +6,8 @@
     "dev": "next dev -p 3010",
     "build": "next build",
     "start": "next start -p 3010",
-    "lint": "eslint"
+    "lint": "eslint",
+    "smoke:byte-chunk": "node scripts/smoke-byte-chunk.mjs"
   },
   "dependencies": {
     "next": "15.5.29",

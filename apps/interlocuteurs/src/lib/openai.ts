@@ -114,7 +114,30 @@ export async function whisperTranscribeDiarized(
 
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
-    throw new Error(`Diarize audio error ${res.status}: ${detail.slice(0, 280)}`);
+    const clipped = detail.slice(0, 280);
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(
+        "Clé OpenAI refusée (401/403). Vérifiez OPENAI_API_KEY dans les secrets Cursor.",
+      );
+    }
+    if (res.status === 429) {
+      throw new Error(
+        "OpenAI saturé ou quota atteint (429). Réessayez dans une minute.",
+      );
+    }
+    if (res.status === 413) {
+      throw new Error(
+        "Partie audio trop lourde pour OpenAI (413). Réexportez en WAV 16 kHz mono plus court.",
+      );
+    }
+    if (/invalid.?file|could not be decoded|unsupported|format/i.test(clipped)) {
+      throw new Error(
+        "OpenAI n’a pas pu lire ce morceau audio. Réexportez en MP3 ou WAV PCM depuis Plaud.",
+      );
+    }
+    throw new Error(
+      `Échec diarisation OpenAI (${res.status}). ${clipped || "Réessayez avec un autre export Plaud."}`,
+    );
   }
 
   const data = (await res.json()) as {
