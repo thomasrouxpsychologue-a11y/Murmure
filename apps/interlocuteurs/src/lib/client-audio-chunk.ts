@@ -295,5 +295,14 @@ export async function prepareClientWhisperParts(
     return { parts, chunked: parts.length > 1, method: "wav" };
   }
 
-  return splitViaWebAudio(blob, partBytes);
+  try {
+    return await splitViaWebAudio(blob, partBytes);
+  } catch (err) {
+    // iOS Safari often fails decodeAudioData on MediaRecorder m4a / odd MP3.
+    // If the whole blob still fits one gateway POST, keep it intact for OpenAI.
+    if (blob.size <= GATEWAY_MAX_BYTES) {
+      return { parts: [asFile()], chunked: false, method: "none" };
+    }
+    throw err;
+  }
 }
