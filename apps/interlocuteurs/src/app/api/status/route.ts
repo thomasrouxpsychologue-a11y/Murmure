@@ -2,12 +2,13 @@ import { NextResponse } from "next/server";
 import { hasOpenAiKey } from "../../../lib/openai";
 import {
   hasPrecisionBackend,
+  precisionAuthHeaders,
   precisionBackendUrl,
 } from "../../../lib/precision-client";
 
 export const runtime = "nodejs";
 
-const BUILD_ID = "interlocuteurs-plaud-etape1-2026-12-06a";
+const BUILD_ID = "interlocuteurs-sidecar-auth-2026-12-06a";
 
 async function probePrecision(): Promise<boolean> {
   if (!hasPrecisionBackend()) return false;
@@ -17,6 +18,7 @@ async function probePrecision(): Promise<boolean> {
     const timer = setTimeout(() => ac.abort(), 1500);
     try {
       const res = await fetch(`${base}/health`, {
+        headers: precisionAuthHeaders(),
         signal: ac.signal,
         cache: "no-store",
       });
@@ -37,14 +39,14 @@ function precisionSetupHint(
   if (!configured) {
     return (
       "Précision non configurée : Cursor hosting n’exécute pas le GPU pyannote. " +
-      "Ajoutez DIARIZE_PRECISION_URL (URL publique du sidecar) dans les secrets Cursor. " +
-      "HF_TOKEN + ffmpeg restent sur la machine GPU — pas dans l’app Next."
+      "Ajoutez DIARIZE_PRECISION_URL et DIARIZE_PRECISION_TOKEN (même secret que le sidecar) " +
+      "dans les secrets Cursor. HF_TOKEN + ffmpeg restent sur la machine GPU — pas dans l’app Next."
     );
   }
   return (
     "Sidecar précision configuré mais non joignable : démarrez le service GPU " +
-    "(HF_TOKEN, ffmpeg) et vérifiez que l’URL est atteignable depuis le cloud " +
-    "(tunnel / HTTPS public)."
+    "(HF_TOKEN, DIARIZE_PRECISION_TOKEN, ffmpeg) et vérifiez que l’URL + token " +
+    "correspondent (tunnel / HTTPS public)."
   );
 }
 

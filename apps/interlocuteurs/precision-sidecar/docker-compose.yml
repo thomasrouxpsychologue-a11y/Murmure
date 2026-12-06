@@ -1,30 +1,37 @@
 # Precision diarization sidecar (pyannote + faster-whisper) — Plaud clinical profile.
 # GPU: requires NVIDIA Container Toolkit. For CPU-only, remove the deploy/reservations block
 # and set DIARIZE_DEVICE=cpu (slower; use WHISPER_MODEL=small or medium).
+#
+# Security:
+# - DIARIZE_PRECISION_TOKEN is required on /health and /diarize.
+# - Binds 127.0.0.1 only (host network). Expose publicly via a tunnel; token still required.
+# - CORS off unless DIARIZE_CORS_ORIGINS is set.
 services:
   diarize:
     image: python:3.12-slim
     working_dir: /app
+    network_mode: host
     volumes:
       - ./:/app
       - diarize-cache:/root/.cache
-    ports:
-      - "8090:8090"
     environment:
       HF_TOKEN: ${HF_TOKEN:?set HF_TOKEN}
+      DIARIZE_PRECISION_TOKEN: ${DIARIZE_PRECISION_TOKEN:?set DIARIZE_PRECISION_TOKEN}
       WHISPER_MODEL: ${WHISPER_MODEL:-large-v3}
       DIARIZE_DEVICE: ${DIARIZE_DEVICE:-auto}
       DIARIZE_PROFILE: ${DIARIZE_PROFILE:-plaud}
       DIARIZE_MIN_SPEAKERS: ${DIARIZE_MIN_SPEAKERS:-1}
       DIARIZE_MAX_SPEAKERS: ${DIARIZE_MAX_SPEAKERS:-4}
       # Optional fixed dyad: DIARIZE_NUM_SPEAKERS=2
-      HOST: 0.0.0.0
+      # Optional browser CORS (comma-separated). Leave unset for server-to-server only.
+      DIARIZE_CORS_ORIGINS: ${DIARIZE_CORS_ORIGINS:-}
+      HOST: 127.0.0.1
       PORT: "8090"
       ALLOW_HEURISTIC_FALLBACK: ${ALLOW_HEURISTIC_FALLBACK:-0}
     command: >
       bash -lc "apt-get update -qq && apt-get install -y -qq ffmpeg &&
       pip install -r requirements.txt &&
-      uvicorn server:app --host 0.0.0.0 --port 8090"
+      uvicorn server:app --host 127.0.0.1 --port 8090"
     deploy:
       resources:
         reservations:

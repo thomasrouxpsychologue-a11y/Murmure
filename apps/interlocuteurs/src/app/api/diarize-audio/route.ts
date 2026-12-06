@@ -165,7 +165,7 @@ export async function POST(request: Request) {
       if (!hasPrecisionBackend()) {
         if (engine === "precision") {
           return jsonError(
-            "Précision non configurée : ajoutez DIARIZE_PRECISION_URL (sidecar GPU public) dans les secrets Cursor. HF_TOKEN reste sur la machine sidecar. Ou choisissez OpenAI.",
+            "Précision non configurée : ajoutez DIARIZE_PRECISION_URL et DIARIZE_PRECISION_TOKEN (même secret que le sidecar) dans les secrets Cursor. HF_TOKEN reste sur la machine sidecar. Ou choisissez OpenAI.",
             503,
           );
         }
