@@ -298,11 +298,11 @@ export function useDiarize(
           effectiveEngine === "openai" && engine === "precision"
             ? "Précision non prête — découpage puis OpenAI (secours)…"
             : compressed
-              ? "Décodage → WAV 16 kHz (anti-MP3 brut)…"
+              ? "MP3 → envoi serveur (ffmpeg → WAV)…"
               : "Découpage WAV sous limite passerelle…",
         );
-        // MP3/M4A → decode to PCM WAV first, then chunk (never raw MPEG slices).
-        // Never upload the whole Plaud file hoping for « découpage serveur ».
+        // MP3: whole file or opaque chunks → server ffmpeg (no phone Web Audio).
+        // WAV: client RIFF split as before.
         let gateway: Awaited<ReturnType<typeof ensureGatewayParts>>;
         try {
           gateway = await ensureGatewayParts(snapped, snapped.name);
@@ -311,7 +311,8 @@ export function useDiarize(
             ? splitErr
             : new Error("Découpage impossible.");
         }
-        const { parts, partStartsSec, overlapSec } = gateway;
+        const { parts, partStartsSec, overlapSec, method: prepMethod } =
+          gateway;
 
         for (const p of parts) {
           if (p.size > GATEWAY_MAX_BYTES) {
@@ -338,6 +339,7 @@ export function useDiarize(
             onProgress: setStatusMsg,
             partStartsSec,
             overlapSec,
+            method: prepMethod,
           });
 
         pendingRetryRef.current = null;

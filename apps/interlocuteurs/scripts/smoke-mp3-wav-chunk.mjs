@@ -113,9 +113,13 @@ function planWavChunks(bytes, maxBytes, overlapSec = 2) {
   const client = readFileSync(join(root, "src/lib/client-audio-chunk.ts"), "utf8");
   assert.match(client, /splitViaWebAudio/);
   assert.match(client, /CHUNK_OVERLAP_SECONDS/);
-  assert.match(client, /jamais de découpe brute MP3|Never MPEG frame|decode → PCM WAV/i);
+  assert.match(
+    client,
+    /server-mp3|ffmpeg serveur|Never uploads raw MPEG|opaque byte slices/i,
+  );
   assert.match(client, /partStartsSec/);
-  console.log("ok client decode→WAV + overlap");
+  assert.doesNotMatch(client, /chunkMp3Bytes\(/);
+  console.log("ok client server-mp3 + no frame-slice upload");
 }
 
 {
@@ -149,8 +153,8 @@ function planWavChunks(bytes, maxBytes, overlapSec = 2) {
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-mobile-mp3-quality-2026-12-06j/);
-  console.log("ok build chip …06j");
+  assert.match(status, /interlocuteurs-mobile-mp3-must-work-2026-12-06k/);
+  console.log("ok build chip …06k");
 }
 
 {

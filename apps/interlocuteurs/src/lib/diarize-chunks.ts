@@ -38,15 +38,26 @@ export type GatewayParts = {
   parts: File[];
   partStartsSec: number[];
   overlapSec: number;
+  /** `server-mp3` → opaque chunks reassembled + ffmpeg on the server. */
+  method?:
+    | "none"
+    | "wav"
+    | "webaudio"
+    | "mp3"
+    | "bytes"
+    | "whole"
+    | "server-mp3";
 };
 
 type PartResponse = {
   raw?: RawDiarizedSegment[];
   result?: DiarizationResult;
+  markdown?: string;
   method?: string;
   precision?: boolean;
   durationSec?: number;
   error?: string;
+  serverMp3?: boolean;
 };
 
 function is413(err: unknown): boolean {
@@ -65,9 +76,28 @@ export async function ensureGatewayParts(
     force: blob.size > budget,
     partBytes: budget,
   });
+
+  // Server MP3 pipeline: opaque chunks already sized for the gateway.
+  if (prepared.method === "server-mp3" || prepared.method === "whole") {
+    for (const p of prepared.parts) {
+      if (p.size > GATEWAY_MAX_BYTES) {
+        throw new Error(
+          "Morceau MP3 encore trop lourd pour la passerelle. Réessayez, ou exportez en WAV mono 16 kHz depuis Plaud.",
+        );
+      }
+    }
+    return {
+      parts: prepared.parts,
+      partStartsSec: prepared.partStartsSec,
+      overlapSec: 0,
+      method: prepared.method,
+    };
+  }
+
   const out: File[] = [];
   const starts: number[] = [];
   let overlapSec = prepared.overlapSec;
+  let method: GatewayParts["method"] = prepared.method;
 
   for (let i = 0; i < prepared.parts.length; i++) {
     const p = prepared.parts[i]!;
@@ -81,6 +111,7 @@ export async function ensureGatewayParts(
       force: true,
       partBytes: Math.min(CHUNK_RETRY_BYTES, GATEWAY_MAX_BYTES - 64 * 1024),
     });
+    if (again.method === "server-mp3") method = "server-mp3";
     for (let j = 0; j < again.parts.length; j++) {
       const q = again.parts[j]!;
       if (q.size > GATEWAY_MAX_BYTES) {
@@ -105,6 +136,148 @@ export async function ensureGatewayParts(
     parts,
     partStartsSec: partStartsSec.slice(0, parts.length),
     overlapSec: parts.length > 1 ? overlapSec || CHUNK_OVERLAP_SECONDS : 0,
+    method,
+  };
+}
+
+function newUploadId(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return `mp3_${crypto.randomUUID().replace(/-/g, "")}`;
+  }
+  return `mp3_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Upload opaque MP3 byte chunks for server reassembly + ffmpeg + diarize.
+ * Last request (phase=run) returns the full narration payload.
+ */
+export async function diarizeServerMp3Parts(opts: {
+  parts: File[];
+  title: string;
+  engine: DiarizeEngine;
+  onProgress?: (msg: string) => void;
+}): Promise<{
+  result: DiarizationResult;
+  markdown: string;
+  method: string;
+  precision: boolean;
+}> {
+  const createdAt = new Date().toISOString();
+  const uploadId = newUploadId();
+  const total = opts.parts.length;
+  if (!total) throw new Error("Aucun morceau MP3 à envoyer.");
+
+  opts.onProgress?.(
+    total > 1
+      ? `Envoi MP3 au serveur (${total} morceaux) — conversion ffmpeg…`
+      : "Envoi MP3 — conversion ffmpeg serveur…",
+  );
+
+  let last: PartResponse | null = null;
+  for (let i = 0; i < total; i++) {
+    const part = opts.parts[i]!;
+    const isLast = i === total - 1;
+    opts.onProgress?.(
+      total > 1
+        ? `MP3 ${i + 1}/${total} → serveur${isLast ? " · diarisation…" : "…"}`
+        : "MP3 → serveur · diarisation…",
+    );
+
+    const form = new FormData();
+    form.append("title", opts.title);
+    form.append("createdAt", createdAt);
+    form.append("engine", opts.engine);
+    form.append("phase", isLast ? "run" : "stage");
+    form.append("uploadId", uploadId);
+    form.append("chunkIndex", String(i));
+    form.append("chunkTotal", String(total));
+    form.append("audio", part, part.name || `mp3-chunk-${i}.bin`);
+
+    const data = await withBackgroundRetries(
+      async () => {
+        let res: Response;
+        try {
+          res = await apiFetch("/api/diarize-audio", {
+            method: "POST",
+            body: form,
+          });
+        } catch (err) {
+          if (isAuthSessionError(err)) {
+            if (err instanceof AuthSessionError && err.authorizeUrl) {
+              rememberAuthorizeUrl(err.authorizeUrl);
+            }
+            throw err;
+          }
+          if (isTransientNetworkError(err)) throw err;
+          throw err instanceof Error
+            ? err
+            : new Error("Envoi MP3 impossible (réseau).");
+        }
+        const json = await readJsonResponse<PartResponse & { ok?: boolean }>(
+          res,
+          "Diarisation MP3 impossible",
+        );
+        if (!res.ok) {
+          throw new Error(
+            json.error || `Diarisation MP3 impossible (${res.status})`,
+          );
+        }
+        return json;
+      },
+      {
+        maxAttempts: 5,
+        onWaiting: ({ attempt, hidden }) => {
+          opts.onProgress?.(
+            hidden
+              ? `Écran verrouillé — reprise au déverrouillage (essai ${attempt})…`
+              : `Connexion instable — nouvel essai ${attempt}…`,
+          );
+        },
+      },
+    );
+
+    if (!isLast) continue;
+    last = data;
+  }
+
+  if (!last?.result && !last?.raw?.length) {
+    throw new Error(
+      last?.error ||
+        "Diarisation MP3 vide après conversion serveur. Réessayez ou exportez en WAV depuis Plaud.",
+    );
+  }
+
+  if (last.result && last.markdown) {
+    return {
+      result: last.result,
+      markdown: last.markdown,
+      method: last.method || "gpt-4o-transcribe-diarize",
+      precision: Boolean(last.precision),
+    };
+  }
+
+  // Reconstruct from raw if needed.
+  const raw = last.raw || [];
+  const result = buildDiarizationResult({
+    title: opts.title,
+    createdAt,
+    method: last.method || "gpt-4o-transcribe-diarize",
+    raw,
+  });
+  const turns = resultToTurns(result).map((t) => ({
+    speaker: t.speaker,
+    text: t.text,
+  }));
+  const markdown = turnsToMarkdown({
+    title: opts.title,
+    createdAt,
+    turns,
+  });
+  return {
+    result,
+    markdown,
+    method: result.method,
+    precision: Boolean(last.precision),
   };
 }
 
@@ -288,6 +461,7 @@ async function mapPool<T, R>(
 /**
  * Diarize every chunk in parallel (capped), stitch by absolute timestamps.
  * Overlap zones: later parts drop the first half of the overlap window.
+ * MP3 server pipeline: reassembly + ffmpeg (no client Web Audio).
  */
 export async function diarizePartsParallel(opts: {
   parts: File[];
@@ -296,12 +470,33 @@ export async function diarizePartsParallel(opts: {
   onProgress?: (msg: string) => void;
   partStartsSec?: number[];
   overlapSec?: number;
+  method?: GatewayParts["method"];
 }): Promise<{
   result: DiarizationResult;
   markdown: string;
   method: string;
   precision: boolean;
 }> {
+  // Phone MP3: opaque chunks or whole file → server ffmpeg (never MPEG→OpenAI).
+  if (
+    opts.method === "server-mp3" ||
+    (opts.method === "whole" &&
+      opts.parts.length >= 1 &&
+      opts.parts.some(
+        (p) =>
+          /\.mp3$/i.test(p.name || "") ||
+          /mpeg|mp3/i.test(p.type || "") ||
+          /^mp3-chunk-/i.test(p.name || ""),
+      ))
+  ) {
+    return diarizeServerMp3Parts({
+      parts: opts.parts,
+      title: opts.title,
+      engine: opts.engine,
+      onProgress: opts.onProgress,
+    });
+  }
+
   const createdAt = new Date().toISOString();
   const engineLabel =
     opts.engine === "precision" ? "pyannote" : "OpenAI";
