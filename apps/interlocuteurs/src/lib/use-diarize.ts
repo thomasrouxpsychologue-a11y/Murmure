@@ -124,7 +124,14 @@ export function useDiarize(
         setApiStatus(SESSION_LOST_STATUS);
         return false;
       }
-      setApiStatus(SESSION_LOST_STATUS);
+      // Network / opaque failure — do not pretend OpenAI is ready, but do not
+      // claim a Cursor session loss (that hid the reconnect CTA before).
+      setAuthSessionLost(false);
+      setApiStatus({
+        ...SESSION_LOST_STATUS,
+        setupHint:
+          "Impossible de vérifier OpenAI. Vérifiez la connexion, puis rouvrez l’app depuis Cursor.",
+      });
       return false;
     }
   }, [applyStatus]);

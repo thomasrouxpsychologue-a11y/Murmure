@@ -1,10 +1,22 @@
 /**
  * Safari iOS often aborts in-flight fetches when the tab backgrounds or
  * the screen locks ("Load failed"). Treat those as transient, not fatal.
+ *
+ * Never treat auth / private-app session failures as flaky network — those
+ * need the reconnect CTA, not silent upload retries that burn parts.
  */
 
 export function isTransientNetworkError(err: unknown): boolean {
   if (err == null) return false;
+  if (
+    err instanceof Error &&
+    (err.name === "AuthSessionError" ||
+      /Session Cursor|Réponse HTML inattendue|cookies bloqués|auth_session/i.test(
+        err.message,
+      ))
+  ) {
+    return false;
+  }
   if (typeof DOMException !== "undefined" && err instanceof DOMException) {
     if (err.name === "AbortError" || err.name === "TimeoutError") return true;
   }

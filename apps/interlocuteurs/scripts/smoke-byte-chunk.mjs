@@ -278,7 +278,7 @@ const PART = Math.floor(1.5 * 1024 * 1024);
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-mobile-phone-audit-2026-12-06e/);
+  assert.match(status, /interlocuteurs-mobile-phone-atoz-2026-12-06f/);
   assert.match(status, /setupHint = openaiReady/);
   console.log("ok status build + OpenAI-only setupHint");
 }
@@ -297,7 +297,39 @@ const PART = Math.floor(1.5 * 1024 * 1024);
   assert.match(use, /authSessionLost/);
   assert.match(use, /reconnectSession/);
   assert.match(use, /pageshow/);
-  console.log("ok private-app apiFetch + reconnect UX");
+  const httpJson = readFileSync(join(root, "src/lib/http-json.ts"), "utf8");
+  assert.match(httpJson, /res\.status === 401 \|\| res\.status === 403/);
+  // 401/403 must throw AuthSessionError immediately (no JSON.parse return).
+  assert.match(
+    httpJson,
+    /if \(res\.status === 401 \|\| res\.status === 403\) \{\s*throw new AuthSessionError/,
+  );
+  const transient = readFileSync(
+    join(root, "src/lib/transient-network.ts"),
+    "utf8",
+  );
+  assert.match(transient, /AuthSessionError/);
+  assert.match(transient, /return false/);
+  const mobile = readFileSync(join(root, "src/components/DiarizeApp.tsx"), "utf8");
+  assert.match(mobile, /lockOpenAi:\s*isMobile/);
+  const panel = readFileSync(
+    join(root, "src/components/DiarizeResultPanel.tsx"),
+    "utf8",
+  );
+  assert.match(panel, /Copier le texte/);
+  assert.match(panel, /Enregistrer le texte pour l’étape 2/);
+  const link = readFileSync(join(root, "src/lib/murmure-link.ts"), "utf8");
+  assert.match(link, /https:\/\/murmure\.apps\.grok\.bot/);
+  assert.doesNotMatch(link, /murmure-5075/);
+  console.log("ok private-app apiFetch + reconnect UX + 401→AuthSession");
+}
+
+{
+  // Engine lock: phone never posts engine=precision
+  const use = readFileSync(join(root, "src/lib/use-diarize.ts"), "utf8");
+  assert.match(use, /lockOpenAi \? "openai" : engine/);
+  assert.match(use, /effectiveEngine: Engine = lockOpenAi \? "openai"/);
+  console.log("ok mobile OpenAI engine lock");
 }
 
 console.log("\nAll smoke-byte-chunk checks passed.");

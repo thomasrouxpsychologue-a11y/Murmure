@@ -11,7 +11,7 @@ import {
 
 export const runtime = "nodejs";
 
-const BUILD_ID = "interlocuteurs-mobile-phone-audit-2026-12-06e";
+const BUILD_ID = "interlocuteurs-mobile-phone-atoz-2026-12-06f";
 
 async function probePrecision(): Promise<boolean> {
   if (!hasPrecisionBackend()) return false;
