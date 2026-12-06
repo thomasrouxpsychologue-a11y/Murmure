@@ -15,6 +15,10 @@ function looksLikeHtml(contentType: string, rawBody: string): boolean {
 /**
  * Parse a JSON API body. Private Cursor gates often return login HTML (200/302)
  * when the session cookie is missing — never let that reach JSON.parse callers.
+ *
+ * App routes also answer JSON 401/403 when requireIdentity fails. Treat those
+ * as AuthSessionError so the phone reconnect CTA + auto-retry fire — never as
+ * a silent "unauthorized" / OpenAI-off false negative.
  */
 export async function readJsonResponse<T>(
   res: Response,
@@ -24,14 +28,9 @@ export async function readJsonResponse<T>(
   const rawBody = await res.text();
 
   if (res.status === 401 || res.status === 403) {
-    // Prefer JSON `{ error }` when the app itself answered; else auth gate.
-    try {
-      return JSON.parse(rawBody) as T;
-    } catch {
-      throw new AuthSessionError(
-        "Session Cursor expirée — rouvrez l’app depuis Cursor puis réessayez.",
-      );
-    }
+    throw new AuthSessionError(
+      "Session Cursor expirée — rouvrez l’app depuis Cursor puis réessayez.",
+    );
   }
 
   if (looksLikeHtml(contentType, rawBody)) {
