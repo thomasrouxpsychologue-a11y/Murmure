@@ -380,8 +380,73 @@ textarea {
   opacity: 0.45;
 }
 
+.engine-option.is-later {
+  opacity: 0.88;
+}
+
+.engine-later {
+  font-size: 0.78em;
+  color: rgba(212, 162, 90, 0.95);
+}
+
 .engine-option input {
   accent-color: var(--copper);
+}
+
+.precision-config {
+  margin: 0 0 1rem;
+  padding: 0.85rem 0.95rem;
+  border: 1px solid rgba(243, 239, 228, 0.16);
+  border-radius: 0.85rem;
+  background: rgba(8, 14, 11, 0.35);
+  text-align: left;
+  display: grid;
+  gap: 0.65rem;
+}
+
+.precision-config-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1rem;
+  color: rgba(243, 239, 228, 0.88);
+}
+
+.precision-field {
+  display: grid;
+  gap: 0.28rem;
+  font-size: 0.82rem;
+  color: rgba(243, 239, 228, 0.7);
+}
+
+.precision-field input {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  padding: 0.5rem 0.7rem;
+  background: rgba(243, 239, 228, 0.04);
+  color: rgba(243, 239, 228, 0.55);
+  cursor: default;
+}
+
+.precision-field input::placeholder {
+  color: rgba(243, 239, 228, 0.38);
+}
+
+.precision-field-hint {
+  font-size: 0.75rem;
+  color: rgba(243, 239, 228, 0.5);
+}
+
+.precision-config-note {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: rgba(243, 239, 228, 0.58);
+}
+
+.precision-config-note code {
+  font-size: 0.85em;
+  color: rgba(243, 239, 228, 0.88);
 }
 
 .speaker-editor {

@@ -7,7 +7,7 @@ import type { ApiStatus } from "../lib/use-diarize";
 
 /**
  * Root entry: choose phone vs desktop surface.
- * Published path: Plaud import → OpenAI diarize → narration → étape 2.
+ * Phone = OpenAI only. Desktop = pyannote path visible, OpenAI until secrets.
  */
 export function LaunchChooser() {
   const [apiStatus, setApiStatus] = useState<ApiStatus | null>(null);
@@ -28,25 +28,25 @@ export function LaunchChooser() {
           <h1 className="headline">Étape 1 · Plaud → texte</h1>
           <p className="lede">
             Importez un export <strong>Plaud Note (MP3 / WAV)</strong>, obtenez
-            une narration diarisée (OpenAI), puis enregistrez le texte pour
-            l’étape 2 (Murmure).
+            une narration diarisée, puis enregistrez le texte pour l’étape 2
+            (Murmure).
           </p>
 
           <div className="chooser-cards">
             <Link href="/mobile" className="chooser-card chooser-mobile">
               <span className="chooser-kicker">Téléphone</span>
-              <span className="chooser-title">Mobile / PWA</span>
+              <span className="chooser-title">OpenAI seul</span>
               <span className="chooser-copy">
-                Importer un MP3/WAV Plaud depuis Fichiers, lire la narration,
-                enregistrer pour l’étape 2.
+                Import Plaud → diarisation OpenAI → narration → enregistrer pour
+                l’étape 2. Sans sidecar ni réglages GPU.
               </span>
             </Link>
             <Link href="/desktop" className="chooser-card chooser-desktop">
               <span className="chooser-kicker">Ordinateur</span>
-              <span className="chooser-title">Bureau</span>
+              <span className="chooser-title">Précision + OpenAI</span>
               <span className="chooser-copy">
-                Glisser-déposer un export Plaud, renommer les locuteurs,
-                enregistrer le texte pour Murmure.
+                Chemin pyannote visible (URL + token à lier plus tard). OpenAI
+                en secours tant que les secrets n’existent pas.
               </span>
             </Link>
           </div>
@@ -64,9 +64,13 @@ export function LaunchChooser() {
           <p className="build-chip" role="status">
             {apiStatus == null
               ? "Vérification du pipeline…"
-              : apiStatus.openaiReady
-                ? `OpenAI actif · build ${apiStatus.buildId ?? "—"}`
-                : `OpenAI off · build ${apiStatus.buildId ?? "—"}`}
+              : [
+                  apiStatus.precisionReady
+                    ? "précision prête"
+                    : "précision · desktop à configurer",
+                  apiStatus.openaiReady ? "OpenAI actif" : "OpenAI off",
+                  `build ${apiStatus.buildId ?? "—"}`,
+                ].join(" · ")}
           </p>
         </section>
       </main>

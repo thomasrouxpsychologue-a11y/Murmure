@@ -9,9 +9,11 @@ pyannote + faster-whisper **large-v3**, tuned for **Plaud Note MP3/WAV** mono in
 - Header `Authorization: Bearer <token>`, or
 - Header `X-Diarize-Token: <token>`
 
-Optional advanced setup: the Next app can call this sidecar if both
-`DIARIZE_PRECISION_URL` and `DIARIZE_PRECISION_TOKEN` are set (same token).
-The **published** Cursor app ships OpenAI-only and does **not** include this folder.
+Optional desktop setup: `/desktop` shows the pyannote path immediately. The Next
+app calls this sidecar when both `DIARIZE_PRECISION_URL` and
+`DIARIZE_PRECISION_TOKEN` are set (same token). Until then, OpenAI remains the
+fallback. This folder is **not** included in the published app package.
+Phone (`/mobile`) stays OpenAI-only with no sidecar UI.
 
 ## Requirements
 
