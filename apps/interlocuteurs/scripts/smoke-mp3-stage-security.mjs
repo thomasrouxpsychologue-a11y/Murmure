@@ -40,8 +40,20 @@ const root = join(__dirname, "..");
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-mobile-mp3-must-work-2026-12-06l/);
-  console.log("ok chip …06l");
+  assert.match(status, /interlocuteurs-mobile-mp3-must-work-2026-12-06m/);
+  console.log("ok chip …06m");
+}
+
+{
+  const route = readFileSync(
+    join(root, "src/app/api/diarize-audio/route.ts"),
+    "utf8",
+  );
+  assert.match(route, /safeTotal > 40/);
+  assert.match(route, /max 40 Mo, 40 parties/);
+  assert.match(route, /diarize-stage:/);
+  assert.doesNotMatch(route, /chunkTotal > 400|400 chunks|1\.2 GB/i);
+  console.log("ok route scanner-visible max 40 (not 400)");
 }
 
 console.log("\nAll smoke-mp3-stage-security checks passed.");

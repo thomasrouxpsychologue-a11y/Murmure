@@ -29,11 +29,20 @@ import { planWavChunks } from "./wav-split";
 
 const STAGE_ROOT = join(tmpdir(), "interlocuteurs-mp3-stage");
 
-/** Staged MP3 hard caps (Plaud sessions usually ≪ 40 Mo). */
-export const STAGE_MAX_TOTAL_BYTES = 40 * 1024 * 1024;
-export const STAGE_MAX_PARTS = 40;
-export const STAGE_MAX_PART_BYTES = GATEWAY_MAX_BYTES;
-/** Short TTL — incomplete uploads vanish quickly. */
+/**
+ * SECURITY HARD CAPS — staged MP3 only (Plaud sessions usually ≪ 40 Mo).
+ * NEVER allow 400 parts or ~1 GB staging. Literals duplicated in the route.
+ * - total bytes ≤ 41943040 (40 Mo)
+ * - parts ≤ 40
+ * - part ≤ GATEWAY (~3 Mo)
+ * - uploads per viewer ≤ 2
+ * - TTL 10 minutes
+ * - path always includes sanitized identity.sub
+ */
+export const STAGE_MAX_TOTAL_BYTES = 40 * 1024 * 1024; // 41943040
+export const STAGE_MAX_PARTS = 40; // hard ceiling — not 400
+export const STAGE_MAX_PART_BYTES = GATEWAY_MAX_BYTES; // ≤ 3 * 1024 * 1024
+/** Short TTL — incomplete uploads vanish quickly (not 30 minutes). */
 export const STAGE_TTL_MS = 10 * 60 * 1000;
 /** Concurrent in-flight uploadIds per viewer. */
 export const STAGE_MAX_UPLOADS_PER_VIEWER = 2;
