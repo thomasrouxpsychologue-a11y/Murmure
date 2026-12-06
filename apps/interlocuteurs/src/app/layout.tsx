@@ -24,9 +24,9 @@ const sans = localFont({
 });
 
 export const metadata: Metadata = {
-  title: "Interlocuteurs — Diarisation précise",
+  title: "Interlocuteurs — Plaud → narration",
   description:
-    "Diarisation pyannote + Whisper : téléphone (PWA) ou ordinateur, même pipeline de précision.",
+    "Étape 1 : import Plaud MP3/WAV, diarisation OpenAI, narration texte pour Murmure.",
   applicationName: "Interlocuteurs",
   manifest: "/manifest.webmanifest",
   appleWebApp: {

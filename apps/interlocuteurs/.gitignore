@@ -4,6 +4,3 @@ out
 build
 *.tsbuildinfo
 .env*
-precision-sidecar/.venv/
-precision-sidecar/__pycache__/
-precision-sidecar/*.pyc

@@ -13,8 +13,8 @@ Application web mobile-first (UI française) pour **importer** un audio (Plaud N
 - Liste par jour, détail, recherche dans les transcriptions
 - Persistance **IndexedDB** dans le navigateur (v1 — pas de sync multi-appareil)
 - Export JSON local du journal (onglet Compte)
-- App dédiée **Interlocuteurs** (`apps/interlocuteurs`) — diarisation seule ; pipeline **principal** pyannote + Whisper ; surfaces `/mobile` (PWA) et `/desktop`
-- Lien produit : Interlocuteurs → **Enregistrer dans Murmure** (journal IndexedDB) ; Murmure → lien vers `interlocuteurs.apps.grok.bot`
+- App dédiée **Interlocuteurs** (`apps/interlocuteurs`) — étape 1 Plaud → diarisation OpenAI → narration → texte pour Murmure ; surfaces `/mobile` (PWA) et `/desktop`
+- Lien produit : Interlocuteurs → **Enregistrer le texte pour l’étape 2** ; Murmure → lien vers `interlocuteurs.apps.grok.bot`
 
 ## Démarrage local
 
@@ -31,9 +31,7 @@ Sans `OPENAI_API_KEY`, l’app fonctionne en mode démo et enregistre tout de m�
 
 | Nom | Rôle |
 |-----|------|
-| `OPENAI_API_KEY` | Whisper + résumé ; secours diarisation si pas de sidecar |
-| `DIARIZE_PRECISION_URL` | Sidecar pyannote (chemin de diarisation principal) |
-| `HF_TOKEN` | Sidecar uniquement — modèles pyannote gated |
+| `OPENAI_API_KEY` | Whisper + résumé + diarisation Interlocuteurs |
 
 Ne jamais committer les secrets. Ils ne sont lus que côté serveur.
 
@@ -42,7 +40,8 @@ Ne jamais committer les secrets. Ils ne sont lus que côté serveur.
 - `src/app` — pages et routes API
 - `src/components` — UI (import, journal, détail, frise diarisation)
 - `src/lib` — IndexedDB, helpers OpenAI, diarisation structurée, types
-- `apps/interlocuteurs` — app diarisation dédiée + `precision-sidecar/`
+- `apps/interlocuteurs` — app diarisation dédiée (OpenAI ; package publié sans sidecar)
+- `services/interlocuteurs-precision-sidecar` — sidecar GPU optionnel (hors publish)
 - `cursor/identity.ts` — identité viewer (apps privées / équipe)
 
 ## Licence

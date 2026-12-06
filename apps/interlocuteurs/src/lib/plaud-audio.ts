@@ -171,7 +171,7 @@ export async function validatePlaudAudioFile(
       kind: "mp3",
       label: "MP3 (export Plaud)",
       plaudLikely,
-      tip: "MP3 accepté — le sidecar normalise en mono 16 kHz avant pyannote.",
+      tip: "MP3 accepté — format Plaud recommandé avec le WAV.",
     };
   }
 
@@ -182,7 +182,7 @@ export async function validatePlaudAudioFile(
       kind: "other",
       label: mime || "audio",
       plaudLikely: false,
-      tip: "Pour Plaud, préférez MP3 ou WAV. Autres formats : le sidecar tentera un remux ffmpeg.",
+      tip: "Pour Plaud, préférez MP3 ou WAV PCM.",
     };
   }
 

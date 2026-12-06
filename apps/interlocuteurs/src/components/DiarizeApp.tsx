@@ -3,9 +3,9 @@
 import Link from "next/link";
 import { useRef, useState } from "react";
 import { snapshotPickedAudioFile } from "../lib/audio-file";
-import { murmureAppUrl } from "../lib/murmure-link";
+import { MURMURE_LIVE_URL } from "../lib/murmure-link";
 import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
-import { useDiarize, type Engine } from "../lib/use-diarize";
+import { useDiarize } from "../lib/use-diarize";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
 
 export type DiarizeSurface = "mobile" | "desktop";
@@ -18,8 +18,8 @@ export function DiarizeApp({ surface }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = useState(false);
   const isMobile = surface === "mobile";
-  // Phone: OpenAI-first so Plaud import works without a GPU sidecar.
-  const d = useDiarize(isMobile ? "openai" : "precision");
+  // Published path: OpenAI only (no GPU sidecar in the app package).
+  const d = useDiarize("openai");
 
   function onPick(files: FileList | null) {
     const file = files?.[0];
@@ -48,54 +48,7 @@ export function DiarizeApp({ surface }: Props) {
     }
   }
 
-  const precisionUp = Boolean(d.apiStatus?.precisionReady);
   const openaiUp = Boolean(d.apiStatus?.openaiReady);
-  const showEngineChooser = !isMobile || precisionUp;
-
-  function engineField() {
-    if (!showEngineChooser) return null;
-    return (
-      <fieldset className="engine-fieldset" disabled={d.busy}>
-        <legend className={isMobile ? "engine-legend" : "sr-only"}>
-          Moteur
-        </legend>
-        <label
-          className={`engine-option${precisionUp ? "" : " is-muted"}`}
-          title={
-            precisionUp
-              ? "pyannote + Whisper — précision maximale"
-              : "Indisponible tant que le sidecar GPU n’est pas joignable"
-          }
-        >
-          <input
-            type="radio"
-            name="engine"
-            checked={d.engine === "precision"}
-            onChange={() => d.setEngine("precision")}
-            disabled={!precisionUp}
-          />
-          Précision (pyannote)
-        </label>
-        <label
-          className={`engine-option${openaiUp ? "" : " is-muted"}`}
-          title={
-            precisionUp
-              ? "Secours cloud"
-              : "Moteur actif tant que le sidecar précision est off"
-          }
-        >
-          <input
-            type="radio"
-            name="engine"
-            checked={d.engine === "openai"}
-            onChange={() => d.setEngine("openai" as Engine)}
-            disabled={!openaiUp}
-          />
-          {precisionUp ? "Secours OpenAI" : "OpenAI (actif)"}
-        </label>
-      </fieldset>
-    );
-  }
 
   return (
     <div className={`shell shell-${surface}`}>
@@ -118,7 +71,7 @@ export function DiarizeApp({ surface }: Props) {
             {isMobile ? "Version bureau" : "Version téléphone"}
           </Link>
           <a
-            href={murmureAppUrl()}
+            href={MURMURE_LIVE_URL}
             className="nav-switch nav-sister"
             target="_blank"
             rel="noopener noreferrer"
@@ -140,10 +93,8 @@ export function DiarizeApp({ surface }: Props) {
             </h1>
             <p className="lede">
               {isMobile
-                ? "Importez un MP3 ou WAV Plaud depuis Fichiers. Diarisation précise, texte seul — puis enregistrez pour l’étape 2."
-                : precisionUp
-                  ? "Glissez un export Plaud Note (MP3 / WAV). Diarisation pyannote + Whisper — narration texte seule, prête pour Murmure."
-                  : "Glissez un export Plaud Note (MP3 / WAV). OpenAI actif jusqu’au sidecar GPU — narration texte seule pour l’étape 2."}
+                ? "Importez un MP3 ou WAV Plaud depuis Fichiers. Diarisation OpenAI, texte seul — puis enregistrez pour l’étape 2."
+                : "Glissez un export Plaud Note (MP3 / WAV). Diarisation OpenAI — narration texte seule, prête pour Murmure."}
             </p>
           </div>
 
@@ -186,20 +137,20 @@ export function DiarizeApp({ surface }: Props) {
               Étape 1 · Plaud → texte
             </p>
 
-            {engineField()}
-
             <div className="cta-row">
               <button
                 type="button"
                 className="solid-btn"
-                disabled={d.busy}
+                disabled={d.busy || !openaiUp}
                 onClick={() => inputRef.current?.click()}
               >
                 {d.busy
                   ? "Diarisation…"
-                  : isMobile
-                    ? "Importer MP3 / WAV Plaud"
-                    : "Choisir MP3 ou WAV Plaud"}
+                  : !openaiUp
+                    ? "OpenAI indisponible"
+                    : isMobile
+                      ? "Importer MP3 / WAV Plaud"
+                      : "Choisir MP3 ou WAV Plaud"}
               </button>
               <input
                 ref={inputRef}
@@ -221,40 +172,15 @@ export function DiarizeApp({ surface }: Props) {
                 {d.statusMsg}
               </p>
             ) : null}
-            {d.apiStatus && !d.apiStatus.precisionReady && !isMobile ? (
-              <div className="setup-banner" role="status">
-                <p className="status-line status-warn">
-                  {d.apiStatus.setupHint ||
-                    (d.apiStatus.precisionConfigured
-                      ? "Sidecar précision configuré mais non joignable."
-                      : "Précision non configurée sur cette app cloud.")}
-                </p>
-                <ol className="setup-steps">
-                  <li>
-                    Machine GPU : lancer <code>precision-sidecar</code> avec{" "}
-                    <code>HF_TOKEN</code>, <code>DIARIZE_PRECISION_TOKEN</code>{" "}
-                    + ffmpeg.
-                  </li>
-                  <li>
-                    Exposer une URL HTTPS (tunnel) — le token reste obligatoire.
-                  </li>
-                  <li>
-                    Secrets Cursor : <code>DIARIZE_PRECISION_URL</code> +{" "}
-                    <code>DIARIZE_PRECISION_TOKEN</code> (même valeur) — puis
-                    recharger.
-                  </li>
-                </ol>
-                {openaiUp ? (
-                  <p className="setup-fallback">
-                    En attendant, <strong>OpenAI</strong> est sélectionné
-                    automatiquement.
-                  </p>
-                ) : null}
-              </div>
+            {d.apiStatus && !openaiUp ? (
+              <p className="status-line status-warn" role="status">
+                {d.apiStatus.setupHint ||
+                  "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor."}
+              </p>
             ) : null}
-            {isMobile && openaiUp && !precisionUp ? (
+            {isMobile && openaiUp ? (
               <p className="phone-ready" role="status">
-                Prêt sur téléphone — OpenAI · pas besoin de sidecar.
+                Prêt sur téléphone — OpenAI · import Plaud.
               </p>
             ) : null}
           </div>
@@ -281,16 +207,7 @@ export function DiarizeApp({ surface }: Props) {
           {d.apiStatus == null
             ? "Vérification du mode…"
             : [
-                d.apiStatus.precisionReady
-                  ? "précision pyannote prête"
-                  : d.apiStatus.precisionConfigured
-                    ? "précision configurée · non joignable"
-                    : "précision off",
-                d.apiStatus.openaiReady
-                  ? d.apiStatus.precisionReady
-                    ? "secours OpenAI prêt"
-                    : "OpenAI actif"
-                  : null,
+                d.apiStatus.openaiReady ? "OpenAI actif" : "OpenAI off",
                 `build ${d.apiStatus.buildId ?? "—"}`,
               ]
                 .filter(Boolean)
