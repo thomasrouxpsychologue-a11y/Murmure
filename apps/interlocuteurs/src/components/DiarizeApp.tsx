@@ -51,7 +51,9 @@ export function DiarizeApp({ surface }: Props) {
   const precisionUp = Boolean(d.apiStatus?.precisionReady);
   const openaiUp = Boolean(d.apiStatus?.openaiReady);
   // Phone is OpenAI-locked: never unlock import via a precision status bit.
-  const canImport = isMobile ? openaiUp : openaiUp || precisionUp;
+  // Also block while the private Cursor session is lost (HTML gate).
+  const canImport =
+    !d.authSessionLost && (isMobile ? openaiUp : openaiUp || precisionUp);
 
   return (
     <div className={`shell shell-${surface}`}>
@@ -290,8 +292,9 @@ export function DiarizeApp({ surface }: Props) {
               <div className="auth-reconnect" role="alert">
                 <p className="auth-reconnect-copy">
                   L’app privée a renvoyé une page de connexion au lieu de JSON.
-                  Rouvrez Interlocuteurs depuis Cursor (Safari ou écran
-                  d’accueil), puis l’import reprendra tout seul.
+                  Appuyez ci-dessous pour passer par la connexion Cursor, puis
+                  vous reviendrez sur /mobile — l’import reprendra tout seul si un
+                  fichier était en attente.
                 </p>
                 <button
                   type="button"
@@ -313,7 +316,7 @@ export function DiarizeApp({ surface }: Props) {
                     "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor."}
               </p>
             ) : null}
-            {isMobile && openaiUp ? (
+            {isMobile && openaiUp && !d.authSessionLost ? (
               <p className="phone-ready" role="status">
                 Prêt sur téléphone — OpenAI · import Plaud · narration texte.
               </p>
@@ -366,8 +369,9 @@ export function DiarizeApp({ surface }: Props) {
         </p>
         {isMobile ? (
           <p className="install-tip">
-            Astuce iPhone : Partager → <strong>Sur l’écran d’accueil</strong>{" "}
-            pour ouvrir Interlocuteurs comme une app (démarre sur /mobile).
+            iPhone : ouvrez toujours Interlocuteurs <strong>depuis Cursor</strong>{" "}
+            (pas un vieux favori). L’icône écran d’accueil peut perdre la session
+            privée — en cas d’erreur HTML, « Rouvrir la session Cursor ».
           </p>
         ) : null}
       </main>

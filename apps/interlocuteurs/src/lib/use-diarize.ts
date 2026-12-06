@@ -3,8 +3,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   apiFetch,
+  AUTH_SESSION_MESSAGE,
   AuthSessionError,
   isAuthSessionError,
+  rememberAuthorizeUrl,
   reopenPrivateAppSession,
 } from "./api-fetch";
 import {
@@ -109,7 +111,12 @@ export function useDiarize(
     [defaultEngine, engineTouched, lockOpenAi],
   );
 
-  const refreshStatus = useCallback(async (): Promise<boolean> => {
+  /**
+   * Probe /api/status. Returns JSON status on success.
+   * Throws AuthSessionError when the private gate answers HTML/302/401.
+   * Returns null on other network failures (not a session-loss claim).
+   */
+  const refreshStatus = useCallback(async (): Promise<ApiStatus | null> => {
     try {
       const r = await apiFetch("/api/status");
       const d = await readJsonResponse<ApiStatus>(r, "Statut indisponible");
@@ -117,12 +124,19 @@ export function useDiarize(
         throw new Error(d.setupHint || "Statut indisponible");
       }
       applyStatus(d);
-      return true;
+      return d;
     } catch (err) {
       if (isAuthSessionError(err)) {
+        if (err instanceof AuthSessionError && err.authorizeUrl) {
+          rememberAuthorizeUrl(err.authorizeUrl);
+        }
         setAuthSessionLost(true);
         setApiStatus(SESSION_LOST_STATUS);
-        return false;
+        throw err instanceof AuthSessionError
+          ? err
+          : new AuthSessionError(
+              err instanceof Error ? err.message : AUTH_SESSION_MESSAGE,
+            );
       }
       // Network / opaque failure — do not pretend OpenAI is ready, but do not
       // claim a Cursor session loss (that hid the reconnect CTA before).
@@ -132,12 +146,14 @@ export function useDiarize(
         setupHint:
           "Impossible de vérifier OpenAI. Vérifiez la connexion, puis rouvrez l’app depuis Cursor.",
       });
-      return false;
+      return null;
     }
   }, [applyStatus]);
 
   useEffect(() => {
-    void refreshStatus();
+    void refreshStatus().catch(() => {
+      /* auth/network — UI shows reconnect or setup hint */
+    });
   }, [refreshStatus]);
 
   // After Cursor re-auth (or PWA resume), re-probe status and auto-retry import.
@@ -147,8 +163,13 @@ export function useDiarize(
     const onResume = () => {
       if (document.visibilityState === "hidden") return;
       void (async () => {
-        const ok = await refreshStatus();
-        if (!ok || retryingRef.current || busyRef.current) return;
+        let status: ApiStatus | null = null;
+        try {
+          status = await refreshStatus();
+        } catch {
+          return;
+        }
+        if (!status || retryingRef.current || busyRef.current) return;
         const pending = pendingRetryRef.current;
         const run = runDiarizeRef.current;
         if (!pending || !run) return;
@@ -196,6 +217,29 @@ export function useDiarize(
 
       let snapped: File | null = null;
       try {
+        // Block import until /api/status returns real JSON — never trust a stale
+        // "Prêt" shell after the private gate dropped cookies (HTML on POST).
+        setStatusMsg("Vérification de la session Cursor…");
+        const liveStatus = await refreshStatus();
+        if (!liveStatus) {
+          throw new Error(
+            "Impossible de vérifier la session. Vérifiez la connexion, rouvrez depuis Cursor, puis réessayez.",
+          );
+        }
+        if (lockOpenAi && !liveStatus.openaiReady) {
+          throw new Error(
+            liveStatus.setupHint ||
+              "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor.",
+          );
+        }
+        if (!lockOpenAi && !liveStatus.openaiReady && !liveStatus.precisionReady) {
+          throw new Error(
+            liveStatus.setupHint ||
+              liveStatus.precisionSetupHint ||
+              "Aucun moteur prêt (OpenAI ou précision).",
+          );
+        }
+
         if (!file.size) throw new Error("Fichier audio vide.");
         if (file.size > UPLOAD_MAX_BYTES) {
           throw new Error(
@@ -237,12 +281,11 @@ export function useDiarize(
         let effectiveEngine: Engine = lockOpenAi ? "openai" : engine;
         if (
           effectiveEngine === "precision" &&
-          apiStatus &&
-          !apiStatus.precisionReady
+          !liveStatus.precisionReady
         ) {
-          if (!apiStatus.openaiReady) {
+          if (!liveStatus.openaiReady) {
             throw new Error(
-              apiStatus.setupHint ||
+              liveStatus.setupHint ||
                 "Précision non prête et OpenAI indisponible. Liez DIARIZE_PRECISION_URL + DIARIZE_PRECISION_TOKEN, ou OPENAI_API_KEY.",
             );
           }
@@ -276,6 +319,15 @@ export function useDiarize(
               `Une partie dépasse encore ~${Math.round(GATEWAY_MAX_BYTES / (1024 * 1024))} Mo. Réessayez avec un fichier plus court.`,
             );
           }
+        }
+
+        // Files app / backgrounding can drop the private-app cookie during split.
+        setStatusMsg("Session Cursor — dernier contrôle avant envoi…");
+        const beforeUpload = await refreshStatus();
+        if (!beforeUpload) {
+          throw new Error(
+            "Connexion perdue pendant le découpage. Rouvrez depuis Cursor, puis réimportez.",
+          );
         }
 
         const { result: built, markdown: md, method, precision } =
@@ -313,6 +365,9 @@ export function useDiarize(
       } catch (err) {
         if (isAuthSessionError(err)) {
           setAuthSessionLost(true);
+          if (err instanceof AuthSessionError && err.authorizeUrl) {
+            rememberAuthorizeUrl(err.authorizeUrl);
+          }
           if (snapped) pendingRetryRef.current = snapped;
           setStatusMsg(
             err instanceof Error
@@ -333,7 +388,7 @@ export function useDiarize(
         setBusy(false);
       }
     },
-    [apiStatus, engine, lockOpenAi],
+    [engine, lockOpenAi, refreshStatus],
   );
 
   runDiarizeRef.current = runDiarize;
@@ -356,8 +411,8 @@ export function useDiarize(
   }, []);
 
   const reconnectSession = useCallback(() => {
-    setStatusMsg("Rechargement pour renouer la session Cursor…");
-    reopenPrivateAppSession();
+    setStatusMsg("Ouverture de la connexion Cursor…");
+    reopenPrivateAppSession("/mobile");
   }, []);
 
   return {

@@ -17,7 +17,13 @@ import type {
   RawDiarizedSegment,
 } from "./diarization-types";
 import { turnsToMarkdown } from "./diarize-md";
-import { apiFetch, isAuthSessionError } from "./api-fetch";
+import { isAppleWebKit } from "./audio-file";
+import {
+  apiFetch,
+  AuthSessionError,
+  isAuthSessionError,
+  rememberAuthorizeUrl,
+} from "./api-fetch";
 import { prepareClientWhisperParts } from "./client-audio-chunk";
 import { readJsonResponse } from "./http-json";
 import {
@@ -96,7 +102,12 @@ async function postOnePartOnce(opts: {
     });
   } catch (err) {
     // Auth gate / opaque redirect — do not retry as a flaky network blip.
-    if (isAuthSessionError(err)) throw err;
+    if (isAuthSessionError(err)) {
+      if (err instanceof AuthSessionError && err.authorizeUrl) {
+        rememberAuthorizeUrl(err.authorizeUrl);
+      }
+      throw err;
+    }
     // Keep TypeError / Load failed so withBackgroundRetries can retry.
     if (isTransientNetworkError(err)) throw err;
     throw err instanceof Error
@@ -263,9 +274,13 @@ export async function diarizePartsParallel(opts: {
       : `Diarisation (${engineLabel})…`,
   );
 
+  // iPhone Safari: serialize uploads — parallel multipart POSTs are more likely
+  // to hit the private-app HTML/401 gate when the session cookie is fragile.
+  const concurrency = isAppleWebKit() ? 1 : DIARIZE_PARALLEL;
+
   const partResults = await mapPool(
     opts.parts,
-    DIARIZE_PARALLEL,
+    concurrency,
     async (part) =>
       diarizePartWith413Retry({
         part,
