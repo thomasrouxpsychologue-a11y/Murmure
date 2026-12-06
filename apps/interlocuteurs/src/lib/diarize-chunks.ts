@@ -19,6 +19,10 @@ import type {
 import { turnsToMarkdown } from "./diarize-md";
 import { prepareClientWhisperParts } from "./client-audio-chunk";
 import { readJsonResponse } from "./http-json";
+import {
+  isTransientNetworkError,
+  withBackgroundRetries,
+} from "./transient-network";
 
 export type DiarizeEngine = "precision" | "openai";
 
@@ -69,7 +73,7 @@ export async function ensureGatewayParts(
   return out.length ? out : prepared.parts;
 }
 
-async function postOnePart(opts: {
+async function postOnePartOnce(opts: {
   part: File;
   title: string;
   createdAt: string;
@@ -81,20 +85,64 @@ async function postOnePart(opts: {
   form.append("engine", opts.engine);
   form.append("audio", opts.part, opts.part.name || "part.wav");
 
-  const res = await fetch("/api/diarize-audio", {
-    method: "POST",
-    body: form,
-    cache: "no-store",
-    credentials: "same-origin",
-  });
+  let res: Response;
+  try {
+    res = await fetch("/api/diarize-audio", {
+      method: "POST",
+      body: form,
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+  } catch (err) {
+    // Keep TypeError / Load failed so withBackgroundRetries can retry.
+    if (isTransientNetworkError(err)) throw err;
+    throw err instanceof Error
+      ? err
+      : new Error("Envoi audio impossible (réseau).");
+  }
   const data = await readJsonResponse<PartResponse>(
     res,
     "Diarisation impossible",
   );
   if (!res.ok) {
+    if (res.status === 429) {
+      throw new Error(
+        data.error ||
+          "Trop de parties envoyées d’un coup. Attendez une minute puis réessayez.",
+      );
+    }
     throw new Error(data.error || `Diarisation impossible (${res.status})`);
   }
   return data;
+}
+
+/** Post one part with Safari-friendly retries on Load failed / tab background. */
+async function postOnePart(opts: {
+  part: File;
+  title: string;
+  createdAt: string;
+  engine: DiarizeEngine;
+  onWaiting?: (msg: string) => void;
+}): Promise<PartResponse> {
+  try {
+    return await withBackgroundRetries(() => postOnePartOnce(opts), {
+      maxAttempts: 5,
+      onWaiting: ({ attempt, hidden }) => {
+        opts.onWaiting?.(
+          hidden
+            ? `Écran verrouillé — reprise au déverrouillage (essai ${attempt})…`
+            : `Connexion instable — nouvel essai ${attempt}…`,
+        );
+      },
+    });
+  } catch (err) {
+    if (isTransientNetworkError(err)) {
+      throw new Error(
+        "Connexion interrompue (Safari). Gardez l’écran allumé et réimportez le fichier Plaud.",
+      );
+    }
+    throw err;
+  }
 }
 
 async function diarizePartWith413Retry(opts: {
@@ -102,6 +150,7 @@ async function diarizePartWith413Retry(opts: {
   title: string;
   createdAt: string;
   engine: DiarizeEngine;
+  onWaiting?: (msg: string) => void;
 }): Promise<PartResponse> {
   try {
     return await postOnePart(opts);
@@ -113,7 +162,9 @@ async function diarizePartWith413Retry(opts: {
       CHUNK_RETRY_BYTES,
     );
     if (smaller.length <= 1 && smaller[0] && smaller[0].size >= opts.part.size) {
-      throw err instanceof Error ? err : new Error("413 sans découpage possible");
+      throw new Error(
+        "Fichier encore trop lourd après découpage (413). Exportez un WAV 16 kHz mono plus court depuis Plaud.",
+      );
     }
     // Sequential sub-parts (already tiny); merge raw with local offsets.
     const raw: RawDiarizedSegment[] = [];
@@ -127,6 +178,7 @@ async function diarizePartWith413Retry(opts: {
         title: opts.title,
         createdAt: opts.createdAt,
         engine: opts.engine,
+        onWaiting: opts.onWaiting,
       });
       const segs = data.raw?.length
         ? data.raw
@@ -216,6 +268,7 @@ export async function diarizePartsParallel(opts: {
         title: opts.title,
         createdAt,
         engine: opts.engine,
+        onWaiting: opts.onProgress,
       }),
     (done, total) => {
       if (total > 1) {

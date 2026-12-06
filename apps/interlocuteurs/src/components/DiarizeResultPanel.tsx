@@ -10,6 +10,8 @@ import {
 } from "../lib/export-diarization";
 import {
   buildMurmureHandoff,
+  copyTextToClipboard,
+  narrationPlainText,
   sendToMurmureJournal,
 } from "../lib/murmure-link";
 import { DiarizationTimeline } from "./DiarizationTimeline";
@@ -47,10 +49,27 @@ export function DiarizeResultPanel({
 }: Props) {
   const [handoffMsg, setHandoffMsg] = useState<string | null>(null);
   const [handoffBusy, setHandoffBusy] = useState(false);
+  const [copyBusy, setCopyBusy] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
 
   const turns = resultToTurns(result);
   const indexOf = new Map(result.speakers.map((s, i) => [s.id, i]));
+
+  async function onCopyNarration() {
+    setCopyBusy(true);
+    setHandoffMsg(null);
+    try {
+      const text = narrationPlainText({ title, result, markdown });
+      const ok = await copyTextToClipboard(text);
+      setHandoffMsg(
+        ok
+          ? "Narration copiée — collez-la où vous voulez (étape 2 incluse)."
+          : "Copie impossible sur ce navigateur. Utilisez « Éditer le Markdown » puis sélectionnez le texte.",
+      );
+    } finally {
+      setCopyBusy(false);
+    }
+  }
 
   async function onSaveForStep2() {
     setHandoffBusy(true);
@@ -67,7 +86,7 @@ export function DiarizeResultPanel({
         mode === "posted"
           ? "Texte envoyé pour l’étape 2 — ouverture de Murmure."
           : mode === "clipboard"
-            ? "Texte copié — Murmure (étape 2) va l’importer depuis le presse-papiers."
+            ? "Texte copié — ouverture de Murmure (étape 2) pour import presse-papiers."
             : "Fichier JSON téléchargé — importez-le dans Murmure → Compte (étape 2).",
       );
     } catch (err) {
@@ -99,6 +118,14 @@ export function DiarizeResultPanel({
             {handoffBusy
               ? "Enregistrement…"
               : "Enregistrer le texte pour l’étape 2"}
+          </button>
+          <button
+            type="button"
+            className="ghost-btn"
+            disabled={busy || copyBusy || !result.segments.length}
+            onClick={() => void onCopyNarration()}
+          >
+            {copyBusy ? "Copie…" : "Copier le texte"}
           </button>
           <button
             type="button"
