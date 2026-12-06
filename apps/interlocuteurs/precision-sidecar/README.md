@@ -46,7 +46,7 @@ export DIARIZE_DEVICE=auto
 export DIARIZE_PROFILE=plaud
 # Thérapeute / patient :
 # export DIARIZE_NUM_SPEAKERS=2
-# Bind loopback by default (do not expose 0.0.0.0 on the host without a tunnel + token)
+# Bind loopback by default (public exposure only via tunnel + token)
 uvicorn server:app --host 127.0.0.1 --port 8090
 ```
 
