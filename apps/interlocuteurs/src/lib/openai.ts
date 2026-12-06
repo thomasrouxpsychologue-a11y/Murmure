@@ -1,7 +1,18 @@
 import { materializeAudioFile, safeAudioFileName, mimeForAudio } from "./audio-file";
 import { REQUEST_MAX_BYTES } from "./audio-limits";
+import {
+  needsOpenAiNormalize,
+  normalizeToPcmWav16k,
+} from "./ffmpeg-normalize";
 
 const WHISPER_TIMEOUT_MS = 120_000;
+
+const DIARIZE_FIELDS = {
+  model: "gpt-4o-transcribe-diarize",
+  response_format: "diarized_json",
+  chunking_strategy: "auto",
+  language: "fr",
+} as const;
 
 export function sanitizeApiKey(value: string | undefined | null): string {
   if (!value) return "";
@@ -62,96 +73,22 @@ export type DiarizedSegment = {
   confidence?: number;
 };
 
-/**
- * Voice-based speaker diarization via gpt-4o-transcribe-diarize.
- */
-export async function whisperTranscribeDiarized(
-  file: File,
-): Promise<{ text: string; segments: DiarizedSegment[] }> {
-  const key = sanitizeApiKey(process.env.OPENAI_API_KEY);
-  if (!key) {
-    throw new Error("OPENAI_API_KEY missing");
-  }
-
-  const safe = await materializeAudioFile(file, file.name);
-  if (!safe.size) {
-    throw new Error("Fichier audio vide après normalisation.");
-  }
-
-  const name = safeAudioFileName(safe.name, safe.type) || "audio.wav";
-  const type = mimeForAudio(name, safe.type);
-  const bytes = new Uint8Array(await safe.arrayBuffer());
-  const { body, contentType } = buildAudioMultipart(bytes, name, type, {
-    model: "gpt-4o-transcribe-diarize",
-    response_format: "diarized_json",
-    chunking_strategy: "auto",
-    language: "fr",
-  });
-
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), WHISPER_TIMEOUT_MS);
-  let res: Response;
-  try {
-    res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${key}`,
-        "Content-Type": contentType,
-      },
-      body,
-      signal: ac.signal,
-    });
-  } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") {
-      throw new Error("Diarisation vocale timeout.");
-    }
-    throw new Error(
-      `Diarisation réseau: ${err instanceof Error ? err.message : "échec"}`,
-    );
-  } finally {
-    clearTimeout(timer);
-  }
-
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    const clipped = detail.slice(0, 280);
-    if (res.status === 401 || res.status === 403) {
-      throw new Error(
-        "Clé OpenAI refusée (401/403). Vérifiez OPENAI_API_KEY dans les secrets Cursor.",
-      );
-    }
-    if (res.status === 429) {
-      throw new Error(
-        "OpenAI saturé ou quota atteint (429). Réessayez dans une minute.",
-      );
-    }
-    if (res.status === 413) {
-      throw new Error(
-        "Partie audio trop lourde pour OpenAI (413). Réexportez en WAV 16 kHz mono plus court.",
-      );
-    }
-    if (/invalid.?file|could not be decoded|unsupported|format/i.test(clipped)) {
-      throw new Error(
-        "OpenAI n’a pas pu lire ce morceau audio. Réexportez en MP3 ou WAV PCM depuis Plaud.",
-      );
-    }
-    throw new Error(
-      `Échec diarisation OpenAI (${res.status}). ${clipped || "Réessayez avec un autre export Plaud."}`,
-    );
-  }
-
-  const data = (await res.json()) as {
+type DiarizeApiJson = {
+  text?: string;
+  segments?: {
+    speaker?: string;
     text?: string;
-    segments?: {
-      speaker?: string;
-      text?: string;
-      start?: number;
-      end?: number;
-      confidence?: number;
-      avg_logprob?: number;
-    }[];
-  };
+    start?: number;
+    end?: number;
+    confidence?: number;
+    avg_logprob?: number;
+  }[];
+};
 
+function parseDiarizeResponse(data: DiarizeApiJson): {
+  text: string;
+  segments: DiarizedSegment[];
+} {
   const segments: DiarizedSegment[] = (data.segments ?? [])
     .map((s) => {
       let confidence: number | undefined;
@@ -183,6 +120,124 @@ export async function whisperTranscribeDiarized(
       .trim();
 
   return { text, segments };
+}
+
+async function postDiarize(
+  key: string,
+  bytes: Uint8Array,
+  name: string,
+  type: string,
+): Promise<Response> {
+  const { body, contentType } = buildAudioMultipart(bytes, name, type, {
+    ...DIARIZE_FIELDS,
+  });
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), WHISPER_TIMEOUT_MS);
+  try {
+    return await fetch("https://api.openai.com/v1/audio/transcriptions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        "Content-Type": contentType,
+      },
+      body,
+      signal: ac.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new Error("Diarisation vocale timeout.");
+    }
+    throw new Error(
+      `Diarisation réseau: ${err instanceof Error ? err.message : "échec"}`,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Voice-based speaker diarization via gpt-4o-transcribe-diarize.
+ * Normalizes exotic containers (ALAC, FLAC, float WAV…) via ffmpeg first.
+ */
+export async function whisperTranscribeDiarized(
+  file: File,
+): Promise<{ text: string; segments: DiarizedSegment[] }> {
+  const key = sanitizeApiKey(process.env.OPENAI_API_KEY);
+  if (!key) {
+    throw new Error("OPENAI_API_KEY missing");
+  }
+
+  const safe = await materializeAudioFile(file, file.name);
+  if (!safe.size) {
+    throw new Error("Fichier audio vide après normalisation.");
+  }
+
+  let name = safeAudioFileName(safe.name, safe.type) || "audio.wav";
+  let type = mimeForAudio(name, safe.type);
+  let bytes = new Uint8Array(await safe.arrayBuffer());
+  let alreadyNormalized = false;
+
+  // ALAC / FLAC / exotic WAV / M4A / CAF… → PCM WAV mono 16 kHz before OpenAI.
+  if (needsOpenAiNormalize(bytes, name, type)) {
+    const converted = await normalizeToPcmWav16k(bytes, name);
+    if (converted) {
+      bytes = new Uint8Array(converted.bytes);
+      name = converted.filename;
+      type = converted.mime;
+      alreadyNormalized = true;
+    }
+  }
+
+  let res = await postDiarize(key, bytes, name, type);
+
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    const clipped = detail.slice(0, 280);
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(
+        "Clé OpenAI refusée (401/403). Vérifiez OPENAI_API_KEY dans les secrets Cursor.",
+      );
+    }
+    if (res.status === 429) {
+      throw new Error(
+        "OpenAI saturé ou quota atteint (429). Réessayez dans une minute.",
+      );
+    }
+    if (res.status === 413) {
+      throw new Error(
+        "Partie audio trop lourde pour OpenAI (413). Réessayez avec un fichier plus court, ou laissez le découpage local le réduire.",
+      );
+    }
+    if (/invalid.?file|could not be decoded|unsupported|format/i.test(clipped)) {
+      // First pass looked like MP3/PCM but OpenAI disagreed — force ffmpeg once.
+      if (!alreadyNormalized) {
+        try {
+          const converted = await normalizeToPcmWav16k(bytes, name);
+          if (converted) {
+            res = await postDiarize(
+              key,
+              converted.bytes,
+              converted.filename,
+              converted.mime,
+            );
+            if (res.ok) {
+              return parseDiarizeResponse((await res.json()) as DiarizeApiJson);
+            }
+          }
+        } catch {
+          /* fall through */
+        }
+      }
+      throw new Error(
+        "Ce fichier ne semble pas être un audio lisible. Importez un WAV, MP3, M4A, AAC, ALAC, FLAC, OGG, CAF ou WEBM.",
+      );
+    }
+    throw new Error(
+      `Échec diarisation OpenAI (${res.status}). ${clipped || "Réessayez avec un autre fichier audio."}`,
+    );
+  }
+
+  return parseDiarizeResponse((await res.json()) as DiarizeApiJson);
 }
 
 /** Map letter speakers (A, B…) to Locuteur 1, 2… and merge consecutive same speaker. */

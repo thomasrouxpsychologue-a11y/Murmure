@@ -65,7 +65,7 @@ export async function ensureGatewayParts(
     for (const q of again.parts) {
       if (q.size > GATEWAY_MAX_BYTES) {
         throw new Error(
-          "Impossible de découper sous la limite passerelle. Exportez un WAV 16 kHz mono plus court.",
+          "Impossible de découper sous la limite passerelle. Réessayez avec un fichier plus court (WAV/MP3 recommandés pour les très longs enregistrements).",
         );
       }
       out.push(q);
@@ -167,7 +167,7 @@ async function diarizePartWith413Retry(opts: {
     );
     if (smaller.length <= 1 && smaller[0] && smaller[0].size >= opts.part.size) {
       throw new Error(
-        "Fichier encore trop lourd après découpage (413). Exportez un WAV 16 kHz mono plus court depuis Plaud.",
+        "Fichier encore trop lourd après découpage (413). Réessayez avec un export plus court.",
       );
     }
     // Sequential sub-parts (already tiny); merge raw with local offsets.

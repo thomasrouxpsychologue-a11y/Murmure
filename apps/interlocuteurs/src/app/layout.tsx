@@ -26,7 +26,7 @@ const sans = localFont({
 export const metadata: Metadata = {
   title: "Interlocuteurs — Plaud → narration",
   description:
-    "Étape 1 : import Plaud MP3/WAV, diarisation OpenAI, narration texte pour Murmure.",
+    "Étape 1 : import Plaud (WAV, MP3, M4A, ALAC, FLAC…), diarisation OpenAI, narration texte pour Murmure.",
   applicationName: "Interlocuteurs",
   manifest: "/manifest.webmanifest",
   appleWebApp: {

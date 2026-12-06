@@ -9,6 +9,7 @@ const EXT_MIME: Record<string, string> = {
   mpeg: "audio/mpeg",
   mp4: "audio/mp4",
   m4a: "audio/mp4",
+  alac: "audio/mp4",
   wav: "audio/wav",
   wave: "audio/wav",
   ogg: "audio/ogg",
@@ -72,6 +73,83 @@ export function isMpegAudioHeader(bytes: ArrayBuffer | Uint8Array): boolean {
   if (u8.length < 3) return false;
   if (u8[0] === 0x49 && u8[1] === 0x44 && u8[2] === 0x33) return true;
   return u8[0] === 0xff && (u8[1]! & 0xe0) === 0xe0;
+}
+
+/** ISO BMFF (m4a / mp4 / AAC / ALAC) — `....ftyp`. */
+export function isIsoBmffHeader(bytes: ArrayBuffer | Uint8Array): boolean {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  return (
+    u8.length >= 12 &&
+    u8[4] === 0x66 &&
+    u8[5] === 0x74 &&
+    u8[6] === 0x79 &&
+    u8[7] === 0x70
+  );
+}
+
+export function isFlacHeader(bytes: ArrayBuffer | Uint8Array): boolean {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  return (
+    u8.length >= 4 &&
+    u8[0] === 0x66 &&
+    u8[1] === 0x4c &&
+    u8[2] === 0x61 &&
+    u8[3] === 0x43
+  );
+}
+
+export function isOggHeader(bytes: ArrayBuffer | Uint8Array): boolean {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  return (
+    u8.length >= 4 &&
+    u8[0] === 0x4f &&
+    u8[1] === 0x67 &&
+    u8[2] === 0x67 &&
+    u8[3] === 0x53
+  );
+}
+
+export function isCafHeader(bytes: ArrayBuffer | Uint8Array): boolean {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  return (
+    u8.length >= 4 &&
+    u8[0] === 0x63 &&
+    u8[1] === 0x61 &&
+    u8[2] === 0x66 &&
+    u8[3] === 0x66
+  );
+}
+
+/**
+ * Coarse container sniff for iOS (empty MIME) + wrong extensions.
+ * Returns a Whisper-ish extension or "".
+ */
+export function sniffAudioExt(bytes: ArrayBuffer | Uint8Array): string {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (isRiffWaveHeader(u8)) return "wav";
+  if (isMpegAudioHeader(u8)) return "mp3";
+  if (isFlacHeader(u8)) return "flac";
+  if (isOggHeader(u8)) return "ogg";
+  if (isCafHeader(u8)) return "caf";
+  if (isIsoBmffHeader(u8)) return "m4a";
+  // WebM / Matroska EBML
+  if (
+    u8.length >= 4 &&
+    u8[0] === 0x1a &&
+    u8[1] === 0x45 &&
+    u8[2] === 0xdf &&
+    u8[3] === 0xa3
+  ) {
+    return "webm";
+  }
+  return "";
+}
+
+/** Containers that must not be naively byte-sliced (moov/mdat, FLAC frames…). */
+export function isContainerAudioExt(ext: string): boolean {
+  return /^(m4a|mp4|aac|alac|flac|ogg|opus|webm|caf|aiff|aif|amr|3gp)$/i.test(
+    ext,
+  );
 }
 
 export async function blobLooksLikeWav(blob: Blob): Promise<boolean> {
@@ -223,6 +301,12 @@ export async function materializeAudioFile(
     if (isMpegAudioHeader(copy)) {
       original = /\.mp3$/i.test(original) ? original : `${original}.mp3`;
       return makeFile([copy], "audio.mp3", "audio/mpeg");
+    }
+    // Magic sniff for m4a/flac/ogg/caf/webm when iOS omits MIME / extension.
+    const sniffed = sniffAudioExt(copy);
+    if (sniffed) {
+      const type = EXT_MIME[sniffed] ?? "application/octet-stream";
+      return makeFile([copy], `audio.${sniffed}`, type);
     }
     // .wave → treat as wav for Whisper / sidecar
     if (/\.wave$/i.test(original)) {

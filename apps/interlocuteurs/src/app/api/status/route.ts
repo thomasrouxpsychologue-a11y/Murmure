@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
+import { hasFfmpeg } from "../../../lib/ffmpeg-normalize";
 import { hasOpenAiKey } from "../../../lib/openai";
 import {
   hasPrecisionBackend,
@@ -11,7 +12,7 @@ import {
 
 export const runtime = "nodejs";
 
-const BUILD_ID = "interlocuteurs-mobile-phone-atoz-2026-12-06f";
+const BUILD_ID = "interlocuteurs-mobile-formats-2026-12-06g";
 
 async function probePrecision(): Promise<boolean> {
   if (!hasPrecisionBackend()) return false;
@@ -76,6 +77,7 @@ export async function GET(request: Request) {
   }
 
   const openaiReady = hasOpenAiKey();
+  const ffmpegReady = await hasFfmpeg();
   const precisionUrlSet = precisionUrlConfigured();
   const precisionTokenSet = precisionTokenConfigured();
   const precisionConfigured = hasPrecisionBackend();
@@ -90,6 +92,7 @@ export async function GET(request: Request) {
       diarizeReady: precisionReady || openaiReady,
       whisperReady: openaiReady,
       openaiReady,
+      ffmpegReady,
       precisionUrlSet,
       precisionTokenSet,
       precisionConfigured,

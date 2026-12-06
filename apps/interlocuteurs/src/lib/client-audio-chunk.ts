@@ -1,4 +1,9 @@
-import { blobLooksLikeWav, isAppleWebKit } from "./audio-file";
+import {
+  blobLooksLikeWav,
+  isAppleWebKit,
+  isContainerAudioExt,
+  sniffAudioExt,
+} from "./audio-file";
 import {
   CHUNK_PART_BYTES,
   CHUNK_RETRY_BYTES,
@@ -129,12 +134,19 @@ function mixdownResampleTo16k(
   return out;
 }
 
-/** MP3/M4A/ogg/webm/… — Safari must not decode these via Web Audio for large files. */
+/** MP3/M4A/ogg/webm/… — Safari must not decode long MP3 via Web Audio (OOM). */
 export function isLikelyCompressedAudio(name: string, type: string): boolean {
   return (
-    /\.(mp3|mpeg|m4a|mp4|aac|ogg|opus|webm|flac|caf)$/i.test(name) ||
-    /mpeg|mp3|mp4|m4a|aac|ogg|opus|webm|flac|caf/i.test(type)
+    /\.(mp3|mpeg|m4a|mp4|aac|alac|ogg|opus|webm|flac|caf)$/i.test(name) ||
+    /mpeg|mp3|mp4|m4a|aac|alac|ogg|opus|webm|flac|caf/i.test(type)
   );
+}
+
+/** Containers that cannot be frame/byte-split safely (need decode or whole upload). */
+export function isUnsplittableContainer(name: string, type: string): boolean {
+  const ext = (name.match(/\.([a-z0-9]{1,5})$/i)?.[1] || "").toLowerCase();
+  if (isContainerAudioExt(ext)) return true;
+  return /m4a|mp4|aac|alac|flac|ogg|opus|webm|caf/i.test(type);
 }
 
 /** Split whenever the file is larger than one safe piece (~2 Mo). */
@@ -145,7 +157,7 @@ export async function shouldClientSplit(blob: Blob): Promise<boolean> {
 export type ClientChunkResult = {
   parts: File[];
   chunked: boolean;
-  method: "none" | "wav" | "webaudio" | "mp3" | "bytes";
+  method: "none" | "wav" | "webaudio" | "mp3" | "bytes" | "whole";
 };
 
 /**
@@ -186,7 +198,7 @@ async function splitViaWebAudio(
       audio = await ctx.decodeAudioData(raw.slice(0));
     } catch {
       throw new Error(
-        "Impossible de décoder ce MP3/M4A pour le découpage. Réessayez, ou exportez en WAV.",
+        "Impossible de décoder cet audio pour le découpage. Réessayez avec un autre fichier, ou un export plus court.",
       );
     }
 
@@ -258,7 +270,8 @@ async function splitViaWebAudio(
 
 /**
  * Découpe systématiquement dès que le fichier dépasse une part (~2 Mo).
- * WAV → découpe RIFF ; MP3/M4A/… → Web Audio → WAV 16 kHz.
+ * WAV PCM → découpe RIFF ; MP3 → frame split ; M4A/ALAC/FLAC/… → whole if
+ * under gateway, else Web Audio → WAV 16 kHz (never raw byte slices).
  * `force: true` (retry 413) réduit encore la taille de part si besoin.
  */
 export async function prepareClientWhisperParts(
@@ -308,11 +321,36 @@ export async function prepareClientWhisperParts(
     return { parts, chunked: parts.length > 1, method: "wav" };
   }
 
-  // Safari / WebKit: never decode MP3 via Web Audio (OOM). Byte/frame split instead.
-  // Also used as fallback when decodeAudioData fails on desktop.
+  let sniffedExt = "";
+  try {
+    const head = await blob.slice(0, 16).arrayBuffer();
+    sniffedExt = sniffAudioExt(head);
+  } catch {
+    sniffedExt = "";
+  }
+  const unsplittable =
+    isUnsplittableContainer(name, type) ||
+    (Boolean(sniffedExt) && sniffedExt !== "wav" && sniffedExt !== "mp3");
+
+  // Safari: MP3 → MPEG frame split (no Web Audio OOM).
+  // Containers (m4a/ALAC/FLAC…) → never raw-slice; decode→PCM when over budget.
   const useByteSplit = preferByteSplit() || opts?.force === true;
-  if (useByteSplit) {
+  if (useByteSplit && !unsplittable) {
     const split = await splitAudioBlobWithoutWebAudio(blob, partBytes, name);
+    if (
+      split.method === "whole" &&
+      split.parts[0] &&
+      split.parts[0].size > partBytes
+    ) {
+      // Container returned whole but still over budget → must decode.
+      try {
+        return await splitViaWebAudio(blob, partBytes);
+      } catch {
+        throw new Error(
+          "Fichier compressé trop volumineux pour le découpage local. Réessayez avec un export plus court, ou WAV/MP3.",
+        );
+      }
+    }
     return {
       parts: split.parts,
       chunked: split.parts.length > 1,
@@ -320,14 +358,19 @@ export async function prepareClientWhisperParts(
     };
   }
 
+  // Unsplittable over budget (or desktop): Web Audio → PCM WAV parts.
   try {
     return await splitViaWebAudio(blob, partBytes);
   } catch {
-    // iOS / odd MP3: byte split — never upload the whole file hoping for server découpage.
     const split = await splitAudioBlobWithoutWebAudio(blob, partBytes, name);
+    if (split.method === "whole" && split.parts[0] && split.parts[0].size > GATEWAY_MAX_BYTES) {
+      throw new Error(
+        "Impossible de découper ce fichier compressé sous la limite passerelle. Utilisez WAV ou MP3, ou un fichier plus court.",
+      );
+    }
     if (!split.parts.length) {
       throw new Error(
-        "Impossible de découper ce MP3/M4A. Exportez en WAV 16 kHz mono depuis Plaud.",
+        "Impossible de découper cet audio. Réessayez avec WAV, MP3, M4A ou FLAC.",
       );
     }
     return {
