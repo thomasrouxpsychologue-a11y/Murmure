@@ -145,7 +145,7 @@ export function useDiarize(defaultEngine: Engine = "precision") {
           );
         }
 
-        // Always cut under GATEWAY_MAX — every Plaud / micro / drop.
+        // Always cut under GATEWAY_MAX — every Plaud import / drop.
         // Exception: Apple WebKit + compressed ≤ gateway → skip Web Audio
         // decode (iOS OOMs / fails on MediaRecorder m4a & large Plaud MP3).
         // OpenAI accepts the container directly in one POST.

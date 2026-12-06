@@ -7,7 +7,7 @@ import type { ApiStatus } from "../lib/use-diarize";
 
 /**
  * Root entry: choose phone vs desktop surface.
- * Both hit the same precision (pyannote) backend.
+ * Both hit the same Plaud → diarize → narration pipeline.
  */
 export function LaunchChooser() {
   const [apiStatus, setApiStatus] = useState<ApiStatus | null>(null);
@@ -25,13 +25,14 @@ export function LaunchChooser() {
       <main className="main main-chooser">
         <section className="chooser-hero" aria-label="Interlocuteurs">
           <p className="brand">Interlocuteurs</p>
-          <h1 className="headline">Diarisation précise</h1>
+          <h1 className="headline">Étape 1 · Plaud → texte</h1>
           <p className="lede">
-            Optimisé pour les exports <strong>Plaud Note (MP3 / WAV)</strong>.
+            Importez un export <strong>Plaud Note (MP3 / WAV)</strong>, obtenez
+            une narration diarisée, puis enregistrez le texte pour l’étape 2
+            (Murmure).
             {apiStatus?.precisionReady
-              ? " Pipeline principal : pyannote + Whisper large-v3."
-              : " OpenAI tant que le sidecar précision (GPU) n’est pas joignable."}{" "}
-            Choisissez la surface — même backend.
+              ? " Pipeline : pyannote + Whisper large-v3."
+              : " OpenAI tant que le sidecar précision (GPU) n’est pas joignable."}
           </p>
 
           <div className="chooser-cards">
@@ -39,24 +40,24 @@ export function LaunchChooser() {
               <span className="chooser-kicker">Téléphone</span>
               <span className="chooser-title">Mobile / PWA</span>
               <span className="chooser-copy">
-                Importer un MP3/WAV Plaud depuis Fichiers, ou enregistrer au
-                micro. Relecture tactile et export.
+                Importer un MP3/WAV Plaud depuis Fichiers, lire la narration,
+                enregistrer pour l’étape 2.
               </span>
             </Link>
             <Link href="/desktop" className="chooser-card chooser-desktop">
               <span className="chooser-kicker">Ordinateur</span>
               <span className="chooser-title">Bureau</span>
               <span className="chooser-copy">
-                Glisser-déposer un export Plaud, frise large, renommage et
-                exports JSON / SRT / Markdown.
+                Glisser-déposer un export Plaud, renommer les locuteurs,
+                enregistrer le texte pour Murmure.
               </span>
             </Link>
           </div>
 
           <p className="lede sister-lede">
             Après diarisation,{" "}
-            <strong>Enregistrer dans Murmure</strong> envoie la séance dans le
-            journal{" "}
+            <strong>Enregistrer le texte pour l’étape 2</strong> envoie la
+            narration vers{" "}
             <a href={murmureAppUrl()} target="_blank" rel="noopener noreferrer">
               murmure.apps.grok.bot
             </a>

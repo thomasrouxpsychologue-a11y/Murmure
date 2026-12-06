@@ -176,23 +176,35 @@ export function renameSpeaker(
 /** Merge consecutive same-speaker segments for Markdown / readable turns. */
 export function resultToTurns(
   result: DiarizationResult,
-): { speaker: string; text: string; start: number; end: number }[] {
+): {
+  speakerId: string;
+  speaker: string;
+  text: string;
+  start: number;
+  end: number;
+}[] {
   const labelOf = new Map(result.speakers.map((s) => [s.id, s.label]));
-  const turns: { speaker: string; text: string; start: number; end: number }[] =
-    [];
+  const turns: {
+    speakerId: string;
+    speaker: string;
+    text: string;
+    start: number;
+    end: number;
+  }[] = [];
 
   for (const seg of result.segments) {
     const speaker = labelOf.get(seg.speakerId) || "Locuteur";
     const last = turns[turns.length - 1];
     if (
       last &&
-      last.speaker === speaker &&
+      last.speakerId === seg.speakerId &&
       seg.start - last.end <= TURN_MERGE_GAP_SEC
     ) {
       last.text = `${last.text} ${seg.text}`.trim();
       last.end = Math.max(last.end, seg.end);
     } else {
       turns.push({
+        speakerId: seg.speakerId,
         speaker,
         text: seg.text,
         start: seg.start,
