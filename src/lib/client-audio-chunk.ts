@@ -1,4 +1,4 @@
-import { blobLooksLikeWav } from "./audio-file";
+import { blobLooksLikeWav, isAppleWebKit } from "./audio-file";
 import {
   CHUNK_PART_BYTES,
   CHUNK_RETRY_BYTES,
@@ -10,6 +10,7 @@ import {
   WHISPER_CHUNK_BYTES,
   WHISPER_MAX_BYTES,
 } from "./audio-limits";
+import { splitAudioBlobWithoutWebAudio } from "./byte-audio-split";
 import { splitWavBlobToFiles } from "./wav-split";
 
 export {
@@ -142,7 +143,7 @@ export async function shouldClientSplit(blob: Blob): Promise<boolean> {
 export type ClientChunkResult = {
   parts: File[];
   chunked: boolean;
-  method: "none" | "wav" | "webaudio";
+  method: "none" | "wav" | "webaudio" | "mp3" | "bytes";
 };
 
 /**
@@ -293,5 +294,29 @@ export async function prepareClientWhisperParts(
     return { parts, chunked: parts.length > 1, method: "wav" };
   }
 
-  return splitViaWebAudio(blob, partBytes);
+  // Safari: never Web Audio on compressed audio — byte/frame split (anti-413).
+  if (isAppleWebKit()) {
+    const split = await splitAudioBlobWithoutWebAudio(blob, partBytes, name);
+    return {
+      parts: split.parts,
+      chunked: split.parts.length > 1,
+      method: split.method,
+    };
+  }
+
+  try {
+    return await splitViaWebAudio(blob, partBytes);
+  } catch {
+    const split = await splitAudioBlobWithoutWebAudio(blob, partBytes, name);
+    if (!split.parts.length) {
+      throw new Error(
+        "Impossible de découper ce MP3/M4A. Exportez en WAV, ou un fichier plus léger.",
+      );
+    }
+    return {
+      parts: split.parts,
+      chunked: split.parts.length > 1,
+      method: split.method,
+    };
+  }
 }

@@ -1,4 +1,4 @@
-import { blobLooksLikeWav } from "./audio-file";
+import { blobLooksLikeWav, isAppleWebKit } from "./audio-file";
 import {
   CHUNK_PART_BYTES,
   CHUNK_RETRY_BYTES,
@@ -11,6 +11,7 @@ import {
   WHISPER_CHUNK_BYTES,
   WHISPER_MAX_BYTES,
 } from "./audio-limits";
+import { splitAudioBlobWithoutWebAudio } from "./byte-audio-split";
 import { splitWavBlobToFiles } from "./wav-split";
 
 export {
@@ -144,8 +145,13 @@ export async function shouldClientSplit(blob: Blob): Promise<boolean> {
 export type ClientChunkResult = {
   parts: File[];
   chunked: boolean;
-  method: "none" | "wav" | "webaudio";
+  method: "none" | "wav" | "webaudio" | "mp3" | "bytes";
 };
+
+/** Prefer byte/frame split (no decode) — required on Safari / WebKit. */
+function preferByteSplit(): boolean {
+  return isAppleWebKit();
+}
 
 /**
  * Decode compressed audio (mp3/m4a/…) via Web Audio, emit ~partBytes WAV
@@ -295,14 +301,32 @@ export async function prepareClientWhisperParts(
     return { parts, chunked: parts.length > 1, method: "wav" };
   }
 
+  // Safari / WebKit: never decode MP3 via Web Audio (OOM). Byte/frame split instead.
+  // Also used as fallback when decodeAudioData fails on desktop.
+  const useByteSplit = preferByteSplit() || opts?.force === true;
+  if (useByteSplit) {
+    const split = await splitAudioBlobWithoutWebAudio(blob, partBytes, name);
+    return {
+      parts: split.parts,
+      chunked: split.parts.length > 1,
+      method: split.method,
+    };
+  }
+
   try {
     return await splitViaWebAudio(blob, partBytes);
-  } catch (err) {
-    // iOS Safari often fails decodeAudioData on MediaRecorder m4a / odd MP3.
-    // If the whole blob still fits one gateway POST, keep it intact for OpenAI.
-    if (blob.size <= GATEWAY_MAX_BYTES) {
-      return { parts: [asFile()], chunked: false, method: "none" };
+  } catch {
+    // iOS / odd MP3: byte split — never upload the whole file hoping for server découpage.
+    const split = await splitAudioBlobWithoutWebAudio(blob, partBytes, name);
+    if (!split.parts.length) {
+      throw new Error(
+        "Impossible de découper ce MP3/M4A. Exportez en WAV 16 kHz mono depuis Plaud.",
+      );
     }
-    throw err;
+    return {
+      parts: split.parts,
+      chunked: split.parts.length > 1,
+      method: split.method,
+    };
   }
 }

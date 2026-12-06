@@ -685,36 +685,28 @@ export function AppShell() {
 
         const split = await shouldClientSplit(blob);
         const compressed = isLikelyCompressedAudio(label, blob.type || "");
-        // Safari: never Web Audio on compressed audio (OOM). ≤25 Mo → serveur
-        // ffmpeg ; >25 Mo → refus guidé (pas de decode local).
+        // Safari: never Web Audio on compressed audio (OOM). Client byte/frame
+        // split instead of whole-file POST (« découpage serveur » → 413).
         if (isAppleWebKit() && compressed && blob.size > WHISPER_MAX_BYTES) {
           throw new Error(
             `Sur Safari, les fichiers compressés de plus de ${Math.round(WHISPER_MAX_BYTES / (1024 * 1024))} Mo provoquent un plantage mémoire. Exportez en WAV découpé, ou un MP3 ≤ ${Math.round(WHISPER_MAX_BYTES / (1024 * 1024))} Mo.`,
           );
         }
-        const safariServerSplit =
-          isAppleWebKit() &&
-          compressed &&
-          split &&
-          blob.size <= WHISPER_MAX_BYTES;
 
         setImportPhase({
           kind: "raw",
           fileName: label,
           progress: true,
-          note: safariServerSplit
-            ? "Envoi au serveur pour découpage…"
-            : split
-              ? "Préparation / découpage puis retranscription…"
-              : "Retranscription brute…",
+          note: split
+            ? isAppleWebKit() && compressed
+              ? "Découpage local (Safari — sans Web Audio)…"
+              : "Préparation / découpage puis retranscription…"
+            : "Retranscription brute…",
         });
 
         let parts: File[] = [];
         let clientChunked = false;
-        if (safariServerSplit) {
-          parts = [await materializeAudioFile(blob, meta.fileName)];
-          clientChunked = false;
-        } else if (split) {
+        if (split) {
           try {
             const prepared = await prepareClientWhisperParts(
               blob,
@@ -738,20 +730,9 @@ export function AppShell() {
               }
             }
           } catch (splitErr) {
-            if (blob.size <= WHISPER_MAX_BYTES) {
-              setImportPhase({
-                kind: "raw",
-                fileName: label,
-                progress: true,
-                note: "Découpage local impossible — envoi au serveur…",
-              });
-              parts = [await materializeAudioFile(blob, meta.fileName)];
-              clientChunked = false;
-            } else {
-              throw splitErr instanceof Error
-                ? splitErr
-                : new Error("Découpage MP3 impossible.");
-            }
+            throw splitErr instanceof Error
+              ? splitErr
+              : new Error("Découpage MP3 impossible.");
           }
         } else {
           parts = [await materializeAudioFile(blob, meta.fileName)];
@@ -790,64 +771,28 @@ export function AppShell() {
         if (isImportStale(gen)) return;
         liveJobRef.current = job;
 
-        /**
-         * Safari: never decode MP3 in Web Audio after a failed single POST —
-         * that is the recurrent OOM. Re-POST with forceSplit + shorter ffmpeg.
-         */
-        async function safariServerForceSplit(segmentSeconds: number) {
-          if (isImportStale(gen)) return;
-          setImportPhase({
-            kind: "raw",
-            fileName: label,
-            progress: true,
-            note: `Découpage serveur (~${segmentSeconds}s)…`,
-          });
-          announceStepDone(
-            "Échec envoi — découpage serveur (sans Web Audio Safari)…",
-          );
-          const single = await materializeAudioFile(blob, meta.fileName);
-          const data = await postTranscribe(single, {
-            forceSplit: true,
-            segmentSeconds,
-            gen,
-          });
-          if (isImportStale(gen)) return;
-          await onRawReady({
-            label,
-            fullText: data.text,
-            demoMode: data.demoMode,
-            demoMessage: data.message,
-            durationMs: meta.durationMs,
-            fileName: meta.fileName,
-            audioMimeType: single.type,
-            jobId,
-            gen,
-            keepPartsForDiarize: [single],
-          });
-        }
-
         async function forceSplitAndTranscribe(partBytes: number, note: string) {
           if (isImportStale(gen)) return;
-          // Safari + compressed: server ffmpeg only (no client Web Audio).
-          if (isAppleWebKit() && compressed) {
-            if (blob.size > WHISPER_MAX_BYTES) {
-              throw new Error(
-                `Sur Safari, fichier compressé trop lourd (>${Math.round(WHISPER_MAX_BYTES / (1024 * 1024))} Mo). Exportez en WAV.`,
-              );
-            }
-            const seg =
-              partBytes <= CHUNK_RETRY_BYTES ? 45 : 60;
-            await safariServerForceSplit(seg);
-            return;
+          // Safari + compressed: client byte/frame split (no Web Audio, no
+          // whole-file « découpage serveur » that 413s on the gateway).
+          if (isAppleWebKit() && compressed && blob.size > WHISPER_MAX_BYTES) {
+            throw new Error(
+              `Sur Safari, fichier compressé trop lourd (>${Math.round(WHISPER_MAX_BYTES / (1024 * 1024))} Mo). Exportez en WAV.`,
+            );
           }
           setImportPhase({
             kind: "raw",
             fileName: label,
             progress: true,
-            note,
+            note:
+              isAppleWebKit() && compressed
+                ? "Découpage local (Safari — sans Web Audio)…"
+                : note,
           });
           announceStepDone(
-            "Échec envoi unique — démarrage du découpage automatique…",
+            isAppleWebKit() && compressed
+              ? "Échec envoi — découpage local (sans Web Audio Safari)…"
+              : "Échec envoi unique — démarrage du découpage automatique…",
           );
           const prepared = await prepareClientWhisperParts(blob, meta.fileName, {
             force: true,
@@ -904,38 +849,16 @@ export function AppShell() {
         }
 
         try {
-          if (safariServerSplit) {
-            // One POST; server ffmpeg splits. Avoid client multi-part + Web Audio.
-            const data = await postTranscribe(parts[0]!, {
-              forceSplit: true,
-              segmentSeconds: 90,
-              gen,
-            });
-            if (isImportStale(gen)) return;
-            await onRawReady({
-              label,
-              fullText: data.text,
-              demoMode: data.demoMode,
-              demoMessage: data.message,
-              durationMs: meta.durationMs,
-              fileName: meta.fileName,
-              audioMimeType: parts[0]?.type,
-              jobId,
-              gen,
-              keepPartsForDiarize: parts.slice(),
-            });
-          } else {
-            await runTranscriptionJob({
-              label,
-              parts,
-              clientChunked,
-              durationMs: meta.durationMs,
-              fileName: meta.fileName,
-              jobId,
-              splitHint: split,
-              gen,
-            });
-          }
+          await runTranscriptionJob({
+            label,
+            parts,
+            clientChunked,
+            durationMs: meta.durationMs,
+            fileName: meta.fileName,
+            jobId,
+            splitHint: split,
+            gen,
+          });
         } catch (err) {
           if (isImportStale(gen)) return;
           const msg = err instanceof Error ? err.message : "";
@@ -976,7 +899,10 @@ export function AppShell() {
             }
           } else if (blob.size <= WHISPER_MAX_BYTES) {
             if (isAppleWebKit() && compressed) {
-              await safariServerForceSplit(60);
+              await forceSplitAndTranscribe(
+                CHUNK_PART_BYTES,
+                "Découpage local (Safari — sans Web Audio)…",
+              );
               return;
             }
             // Transient network on a small file: one simple retry, no split.
