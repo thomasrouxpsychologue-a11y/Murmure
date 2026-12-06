@@ -1,4 +1,8 @@
-import { AuthSessionError } from "./api-fetch";
+import {
+  AuthSessionError,
+  extractAuthorizeUrlFromHtml,
+  rememberAuthorizeUrl,
+} from "./api-fetch";
 
 function looksLikeHtml(contentType: string, rawBody: string): boolean {
   if (/text\/html|application\/xhtml\+xml/i.test(contentType)) return true;
@@ -9,6 +13,12 @@ function looksLikeHtml(contentType: string, rawBody: string): boolean {
     /^<head[\s>]/i.test(head) ||
     /^<body[\s>]/i.test(head) ||
     /<(?:title|script|meta)\b/i.test(head)
+  );
+}
+
+function looksLikePrivateGateHtml(rawBody: string): boolean {
+  return /apps-gate\/authorize|Open this app|An app made with Cursor|sign_in_required|Completing sign-in|Signing in to Cursor/i.test(
+    rawBody,
   );
 }
 
@@ -28,14 +38,27 @@ export async function readJsonResponse<T>(
   const rawBody = await res.text();
 
   if (res.status === 401 || res.status === 403) {
+    // Platform POST gate often returns {"error":"sign_in_required"}; our routes
+    // return JSON 401/403 when requireIdentity fails. Always treat as session loss.
     throw new AuthSessionError(
       "Session Cursor expirée — rouvrez l’app depuis Cursor puis réessayez.",
     );
   }
 
   if (looksLikeHtml(contentType, rawBody)) {
-    throw new AuthSessionError(
-      "Réponse HTML inattendue du serveur. Si l’app est privée, rouvrez-la depuis Cursor puis réessayez.",
+    const authorize = extractAuthorizeUrlFromHtml(rawBody) || undefined;
+    if (authorize) rememberAuthorizeUrl(authorize);
+    if (authorize || looksLikePrivateGateHtml(rawBody)) {
+      throw new AuthSessionError(
+        "Réponse HTML inattendue du serveur. Si l’app est privée, rouvrez-la depuis Cursor puis réessayez.",
+        authorize,
+      );
+    }
+    // Non-auth HTML (CDN/gateway error page) — do not pretend it is a session issue.
+    throw new Error(
+      res.status === 413
+        ? "Fichier trop lourd pour un seul envoi (413). Nouvel essai avec découpage…"
+        : `Réponse HTML du serveur (${res.status || "?"} — pas JSON). Réessayez dans un moment.`,
     );
   }
 

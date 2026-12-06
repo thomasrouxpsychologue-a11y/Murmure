@@ -2,7 +2,12 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { apiFetch } from "../lib/api-fetch";
+import {
+  apiFetch,
+  isAuthSessionError,
+  rememberAuthorizeUrl,
+  AuthSessionError,
+} from "../lib/api-fetch";
 import { readJsonResponse } from "../lib/http-json";
 import { MURMURE_LIVE_URL } from "../lib/murmure-link";
 import type { ApiStatus } from "../lib/use-diarize";
@@ -21,7 +26,12 @@ export function LaunchChooser() {
         const d = await readJsonResponse<ApiStatus>(r, "Statut indisponible");
         if (!r.ok) throw new Error("status-not-ok");
         setApiStatus(d);
-      } catch {
+      } catch (err) {
+        if (err instanceof AuthSessionError && err.authorizeUrl) {
+          rememberAuthorizeUrl(err.authorizeUrl);
+        } else if (isAuthSessionError(err)) {
+          /* reconnect CTA lives on /mobile */
+        }
         setApiStatus({
           openaiReady: false,
           setupHint:
