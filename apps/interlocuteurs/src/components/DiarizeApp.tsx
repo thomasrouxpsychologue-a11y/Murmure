@@ -50,7 +50,8 @@ export function DiarizeApp({ surface }: Props) {
 
   const precisionUp = Boolean(d.apiStatus?.precisionReady);
   const openaiUp = Boolean(d.apiStatus?.openaiReady);
-  const canImport = openaiUp || precisionUp;
+  // Phone is OpenAI-locked: never unlock import via a precision status bit.
+  const canImport = isMobile ? openaiUp : openaiUp || precisionUp;
 
   return (
     <div className={`shell shell-${surface}`}>
@@ -229,7 +230,8 @@ export function DiarizeApp({ surface }: Props) {
                   </p>
                   {d.apiStatus && !precisionUp ? (
                     <p className="setup-fallback" role="status">
-                      {d.apiStatus.setupHint ||
+                      {d.apiStatus.precisionSetupHint ||
+                        d.apiStatus.setupHint ||
                         "OpenAI reste le secours jusqu’à configuration."}
                     </p>
                   ) : null}
@@ -241,16 +243,20 @@ export function DiarizeApp({ surface }: Props) {
               <button
                 type="button"
                 className="solid-btn"
-                disabled={d.busy || !canImport}
+                disabled={d.busy || d.apiStatus == null || !canImport}
                 onClick={() => inputRef.current?.click()}
               >
                 {d.busy
                   ? "Diarisation…"
-                  : !canImport
-                    ? "OpenAI indisponible"
-                    : isMobile
-                      ? "Importer MP3 / WAV Plaud"
-                      : "Choisir MP3 ou WAV Plaud"}
+                  : d.apiStatus == null
+                    ? "Vérification…"
+                    : !canImport
+                      ? isMobile
+                        ? "OpenAI indisponible"
+                        : "Import indisponible"
+                      : isMobile
+                        ? "Importer MP3 / WAV Plaud"
+                        : "Choisir MP3 ou WAV Plaud"}
               </button>
               <input
                 ref={inputRef}
@@ -274,13 +280,17 @@ export function DiarizeApp({ surface }: Props) {
             ) : null}
             {d.apiStatus && !canImport ? (
               <p className="status-line status-warn" role="status">
-                {d.apiStatus.setupHint ||
-                  "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor."}
+                {isMobile
+                  ? d.apiStatus.setupHint ||
+                    "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor."
+                  : d.apiStatus.setupHint ||
+                    d.apiStatus.precisionSetupHint ||
+                    "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor."}
               </p>
             ) : null}
             {isMobile && openaiUp ? (
               <p className="phone-ready" role="status">
-                Prêt sur téléphone — OpenAI · import Plaud · pas de sidecar.
+                Prêt sur téléphone — OpenAI · import Plaud · narration texte.
               </p>
             ) : null}
           </div>

@@ -10,7 +10,7 @@ import {
 
 export const runtime = "nodejs";
 
-const BUILD_ID = "interlocuteurs-tel-pc-surfaces-2026-12-06a";
+const BUILD_ID = "interlocuteurs-mobile-openai-fix-2026-12-06b";
 
 async function probePrecision(): Promise<boolean> {
   if (!hasPrecisionBackend()) return false;
@@ -59,7 +59,11 @@ export async function GET() {
   const precisionTokenSet = precisionTokenConfigured();
   const precisionConfigured = hasPrecisionBackend();
   const precisionReady = await probePrecision();
-  const setupHint = precisionSetupHint(precisionConfigured, precisionReady);
+  // Phone uses setupHint only — never put DIARIZE_PRECISION / GPU noise here.
+  const setupHint = openaiReady
+    ? null
+    : "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor.";
+  const precisionHint = precisionSetupHint(precisionConfigured, precisionReady);
   return NextResponse.json(
     {
       diarizeReady: precisionReady || openaiReady,
@@ -70,7 +74,12 @@ export async function GET() {
       precisionConfigured,
       precisionReady,
       setupHint,
-      primaryEngine: precisionReady ? "pyannote-whisperx" : "openai",
+      precisionSetupHint: precisionHint,
+      primaryEngine: precisionReady
+        ? "pyannote-whisperx"
+        : openaiReady
+          ? "openai"
+          : "none",
       buildId: BUILD_ID,
       product: "diarize-only",
     },
