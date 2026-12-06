@@ -4,6 +4,9 @@
  * RIFF-split with overlap → OpenAI diarize → stitch.
  *
  * Never trusts client-only decode; never sends raw MPEG frame-slices to OpenAI.
+ *
+ * Security: staging is bound to the signed-in viewer (`sub`), capped in
+ * bytes/parts, short TTL, cleaned on run complete/fail.
  */
 
 import { promises as fs } from "node:fs";
@@ -25,35 +28,128 @@ import { whisperTranscribeDiarized } from "./openai";
 import { planWavChunks } from "./wav-split";
 
 const STAGE_ROOT = join(tmpdir(), "interlocuteurs-mp3-stage");
-const STAGE_TTL_MS = 30 * 60 * 1000;
 
-function stageDir(uploadId: string): string {
-  // Strict id — path traversal safe.
+/** Staged MP3 hard caps (Plaud sessions usually ≪ 40 Mo). */
+export const STAGE_MAX_TOTAL_BYTES = 40 * 1024 * 1024;
+export const STAGE_MAX_PARTS = 40;
+export const STAGE_MAX_PART_BYTES = GATEWAY_MAX_BYTES;
+/** Short TTL — incomplete uploads vanish quickly. */
+export const STAGE_TTL_MS = 10 * 60 * 1000;
+/** Concurrent in-flight uploadIds per viewer. */
+export const STAGE_MAX_UPLOADS_PER_VIEWER = 2;
+
+type StageMeta = {
+  total: number;
+  sub: string;
+  createdAt: number;
+  bytesSoFar: number;
+  name?: string;
+};
+
+function safeSubDir(sub: string): string {
+  const cleaned = sub.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80);
+  if (!cleaned) throw new Error("Identité viewer invalide pour le staging.");
+  return cleaned;
+}
+
+function assertUploadId(uploadId: string): string {
   if (!/^[a-zA-Z0-9_-]{8,80}$/.test(uploadId)) {
     throw new Error("Identifiant d’upload invalide.");
   }
-  return join(STAGE_ROOT, uploadId);
+  return uploadId;
 }
 
-async function ensureStageRoot(): Promise<void> {
-  await fs.mkdir(STAGE_ROOT, { recursive: true });
+function viewerRoot(sub: string): string {
+  return join(STAGE_ROOT, safeSubDir(sub));
 }
 
-/** Best-effort cleanup of stale staging dirs. */
+function stageDir(sub: string, uploadId: string): string {
+  return join(viewerRoot(sub), assertUploadId(uploadId));
+}
+
+async function ensureDir(path: string): Promise<void> {
+  await fs.mkdir(path, { recursive: true });
+}
+
+async function dirSizeBytes(dir: string): Promise<number> {
+  try {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    let total = 0;
+    for (const ent of entries) {
+      const p = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        total += await dirSizeBytes(p);
+      } else if (ent.isFile()) {
+        const st = await fs.stat(p);
+        total += st.size;
+      }
+    }
+    return total;
+  } catch {
+    return 0;
+  }
+}
+
+async function countViewerUploads(sub: string): Promise<number> {
+  try {
+    const root = viewerRoot(sub);
+    const entries = await fs.readdir(root, { withFileTypes: true });
+    return entries.filter((e) => e.isDirectory()).length;
+  } catch {
+    return 0;
+  }
+}
+
+async function readMeta(dir: string): Promise<StageMeta | null> {
+  try {
+    return JSON.parse(
+      await fs.readFile(join(dir, "meta.json"), "utf8"),
+    ) as StageMeta;
+  } catch {
+    return null;
+  }
+}
+
+async function writeMeta(dir: string, meta: StageMeta): Promise<void> {
+  await fs.writeFile(join(dir, "meta.json"), JSON.stringify(meta));
+}
+
+/** Best-effort cleanup of stale staging dirs (all viewers). */
 export async function sweepStaleStages(): Promise<void> {
   try {
-    await ensureStageRoot();
-    const entries = await fs.readdir(STAGE_ROOT, { withFileTypes: true });
+    await ensureDir(STAGE_ROOT);
+    const viewers = await fs.readdir(STAGE_ROOT, { withFileTypes: true });
     const now = Date.now();
     await Promise.all(
-      entries.map(async (ent) => {
-        if (!ent.isDirectory()) return;
-        const dir = join(STAGE_ROOT, ent.name);
+      viewers.map(async (viewer) => {
+        if (!viewer.isDirectory()) return;
+        const vdir = join(STAGE_ROOT, viewer.name);
+        let uploads: { name: string; isDirectory: () => boolean }[];
         try {
-          const st = await fs.stat(dir);
-          if (now - st.mtimeMs > STAGE_TTL_MS) {
-            await fs.rm(dir, { recursive: true, force: true });
-          }
+          uploads = await fs.readdir(vdir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        await Promise.all(
+          uploads.map(async (ent) => {
+            if (!ent.isDirectory()) return;
+            const dir = join(vdir, ent.name);
+            try {
+              const meta = await readMeta(dir);
+              const st = await fs.stat(dir);
+              const age = now - (meta?.createdAt ?? st.mtimeMs);
+              if (age > STAGE_TTL_MS) {
+                await fs.rm(dir, { recursive: true, force: true });
+              }
+            } catch {
+              /* ignore */
+            }
+          }),
+        );
+        // Drop empty viewer dirs.
+        try {
+          const left = await fs.readdir(vdir);
+          if (!left.length) await fs.rmdir(vdir).catch(() => undefined);
         } catch {
           /* ignore */
         }
@@ -64,77 +160,176 @@ export async function sweepStaleStages(): Promise<void> {
   }
 }
 
+/**
+ * Assert the signed-in viewer owns this uploadId (or it does not exist yet).
+ * Throws FR Error on mismatch.
+ */
+export async function assertStageOwner(
+  sub: string,
+  uploadId: string,
+): Promise<StageMeta | null> {
+  const dir = stageDir(sub, uploadId);
+  const meta = await readMeta(dir);
+  if (!meta) return null;
+  if (meta.sub !== sub) {
+    throw new Error(
+      "Ce dépôt MP3 appartient à une autre session. Réimportez le fichier.",
+    );
+  }
+  return meta;
+}
+
 export async function stageAudioChunk(opts: {
+  sub: string;
   uploadId: string;
   chunkIndex: number;
   chunkTotal: number;
   bytes: Uint8Array;
-}): Promise<{ staged: number; total: number }> {
-  const { uploadId, chunkIndex, chunkTotal, bytes } = opts;
+}): Promise<{ staged: number; total: number; bytesSoFar: number }> {
+  const { sub, uploadId, chunkIndex, chunkTotal, bytes } = opts;
+  if (!sub?.trim()) {
+    throw new Error("Session requise pour l’envoi MP3 fragmenté.");
+  }
   if (
     !Number.isInteger(chunkIndex) ||
     !Number.isInteger(chunkTotal) ||
     chunkTotal < 1 ||
-    chunkTotal > 400 ||
+    chunkTotal > STAGE_MAX_PARTS ||
     chunkIndex < 0 ||
     chunkIndex >= chunkTotal
   ) {
-    throw new Error("Index de morceau MP3 invalide.");
+    throw new Error(
+      `Index de morceau MP3 invalide (max ${STAGE_MAX_PARTS} parties).`,
+    );
   }
   if (!bytes.length) {
     throw new Error("Morceau MP3 vide.");
   }
-  if (bytes.length > GATEWAY_MAX_BYTES) {
+  if (bytes.length > STAGE_MAX_PART_BYTES) {
     throw new Error(
-      `Morceau trop volumineux (max ${Math.round(GATEWAY_MAX_BYTES / (1024 * 1024))} Mo).`,
+      `Morceau trop volumineux (max ${Math.round(STAGE_MAX_PART_BYTES / (1024 * 1024))} Mo).`,
     );
   }
 
   await sweepStaleStages();
-  const dir = stageDir(uploadId);
-  await fs.mkdir(dir, { recursive: true });
-  const metaPath = join(dir, "meta.json");
-  let meta: { total: number; name?: string } = { total: chunkTotal };
-  try {
-    meta = {
-      ...meta,
-      ...(JSON.parse(await fs.readFile(metaPath, "utf8")) as object),
-      total: chunkTotal,
-    };
-  } catch {
-    /* first chunk */
+  const dir = stageDir(sub, uploadId);
+  let meta = await readMeta(dir);
+
+  if (meta && meta.sub !== sub) {
+    throw new Error(
+      "Ce dépôt MP3 appartient à une autre session. Réimportez le fichier.",
+    );
   }
-  await fs.writeFile(metaPath, JSON.stringify(meta));
-  await fs.writeFile(
-    join(dir, `${String(chunkIndex).padStart(4, "0")}.part`),
-    bytes,
-  );
+
+  if (!meta) {
+    const open = await countViewerUploads(sub);
+    if (open >= STAGE_MAX_UPLOADS_PER_VIEWER) {
+      throw new Error(
+        `Trop d’envois MP3 en cours (max ${STAGE_MAX_UPLOADS_PER_VIEWER}). Attendez la fin ou réessayez dans quelques minutes.`,
+      );
+    }
+    const viewerBytes = await dirSizeBytes(viewerRoot(sub));
+    if (viewerBytes + bytes.length > STAGE_MAX_TOTAL_BYTES) {
+      throw new Error(
+        `Quota disque staging dépassé (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo). Réimportez un fichier plus court.`,
+      );
+    }
+    await ensureDir(dir);
+    meta = {
+      total: chunkTotal,
+      sub,
+      createdAt: Date.now(),
+      bytesSoFar: 0,
+    };
+  } else {
+    if (meta.total !== chunkTotal) {
+      throw new Error("Nombre de morceaux MP3 incohérent — réimportez.");
+    }
+    const age = Date.now() - meta.createdAt;
+    if (age > STAGE_TTL_MS) {
+      await clearStagedAudio(sub, uploadId);
+      throw new Error(
+        "Upload MP3 expiré. Réimportez le fichier (garder l’écran allumé).",
+      );
+    }
+  }
+
+  if (meta.bytesSoFar + bytes.length > STAGE_MAX_TOTAL_BYTES) {
+    throw new Error(
+      `Fichier MP3 trop volumineux pour l’envoi fragmenté (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo). Exportez un fichier plus court, ou en WAV mono 16 kHz depuis Plaud.`,
+    );
+  }
+
+  const partPath = join(dir, `${String(chunkIndex).padStart(4, "0")}.part`);
+  // Overwrite same index is OK (retry); adjust bytesSoFar if replacing.
+  let replaced = 0;
+  try {
+    const prev = await fs.stat(partPath);
+    replaced = prev.size;
+  } catch {
+    /* new part */
+  }
+
+  await writeMeta(dir, meta);
+  await fs.writeFile(partPath, bytes);
+  meta.bytesSoFar = Math.max(0, meta.bytesSoFar - replaced) + bytes.length;
+  meta.total = chunkTotal;
+  await writeMeta(dir, meta);
 
   const parts = (await fs.readdir(dir)).filter((n) => n.endsWith(".part"));
-  return { staged: parts.length, total: chunkTotal };
+  if (parts.length > STAGE_MAX_PARTS) {
+    await clearStagedAudio(sub, uploadId);
+    throw new Error(
+      `Trop de morceaux MP3 (max ${STAGE_MAX_PARTS}). Réimportez un fichier plus court.`,
+    );
+  }
+
+  return {
+    staged: parts.length,
+    total: chunkTotal,
+    bytesSoFar: meta.bytesSoFar,
+  };
 }
 
-export async function readStagedAudio(uploadId: string): Promise<{
+export async function readStagedAudio(
+  sub: string,
+  uploadId: string,
+): Promise<{
   bytes: Uint8Array;
   chunkTotal: number;
 }> {
-  const dir = stageDir(uploadId);
-  let meta: { total: number };
-  try {
-    meta = JSON.parse(await fs.readFile(join(dir, "meta.json"), "utf8")) as {
-      total: number;
-    };
-  } catch {
+  const dir = stageDir(sub, uploadId);
+  const meta = await assertStageOwner(sub, uploadId);
+  if (!meta) {
     throw new Error(
       "Upload MP3 incomplet ou expiré. Réimportez le fichier (garder l’écran allumé).",
     );
   }
+  if (meta.bytesSoFar > STAGE_MAX_TOTAL_BYTES || meta.total > STAGE_MAX_PARTS) {
+    await clearStagedAudio(sub, uploadId);
+    throw new Error(
+      `Fichier MP3 hors limites (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo, ${STAGE_MAX_PARTS} parties).`,
+    );
+  }
+
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for (let i = 0; i < meta.total; i++) {
     const path = join(dir, `${String(i).padStart(4, "0")}.part`);
     try {
-      chunks.push(await fs.readFile(path));
-    } catch {
+      const buf = await fs.readFile(path);
+      totalBytes += buf.length;
+      if (totalBytes > STAGE_MAX_TOTAL_BYTES) {
+        await clearStagedAudio(sub, uploadId);
+        throw new Error(
+          `Fichier MP3 trop volumineux (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo).`,
+        );
+      }
+      chunks.push(buf);
+    } catch (err) {
+      if (err instanceof Error && /trop volumineux|hors limites/i.test(err.message)) {
+        throw err;
+      }
       throw new Error(
         `Morceau MP3 manquant (${i + 1}/${meta.total}). Réimportez le fichier.`,
       );
@@ -146,9 +341,13 @@ export async function readStagedAudio(uploadId: string): Promise<{
   };
 }
 
-export async function clearStagedAudio(uploadId: string): Promise<void> {
+export async function clearStagedAudio(
+  sub: string,
+  uploadId: string,
+): Promise<void> {
   try {
-    await fs.rm(stageDir(uploadId), { recursive: true, force: true });
+    // Only delete under this viewer's tree (path includes safeSubDir(sub)).
+    await fs.rm(stageDir(sub, uploadId), { recursive: true, force: true });
   } catch {
     /* ignore */
   }
@@ -167,6 +366,12 @@ export async function normalizeAndSplitForOpenAi(
   overlapSec: number;
   normalized: boolean;
 }> {
+  if (bytes.length > STAGE_MAX_TOTAL_BYTES) {
+    throw new Error(
+      `Audio trop volumineux après réception (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo).`,
+    );
+  }
+
   let name = filename || "audio.mp3";
   let type = mime || "application/octet-stream";
   let pcm = bytes;
@@ -250,6 +455,12 @@ export async function diarizeCompressedAudioBuffer(opts: {
   parts: number;
   normalized: boolean;
 }> {
+  if (opts.bytes.length > STAGE_MAX_TOTAL_BYTES) {
+    throw new Error(
+      `MP3 trop volumineux (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo).`,
+    );
+  }
+
   const split = await normalizeAndSplitForOpenAi(
     opts.bytes,
     opts.filename,
