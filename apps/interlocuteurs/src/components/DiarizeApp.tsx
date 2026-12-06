@@ -6,7 +6,6 @@ import { snapshotPickedAudioFile } from "../lib/audio-file";
 import { murmureAppUrl } from "../lib/murmure-link";
 import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
 import { useDiarize, type Engine } from "../lib/use-diarize";
-import { AudioRecorder } from "./AudioRecorder";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
 
 export type DiarizeSurface = "mobile" | "desktop";
@@ -19,7 +18,7 @@ export function DiarizeApp({ surface }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = useState(false);
   const isMobile = surface === "mobile";
-  // Phone: OpenAI-first so import/record works without a GPU sidecar.
+  // Phone: OpenAI-first so Plaud import works without a GPU sidecar.
   const d = useDiarize(isMobile ? "openai" : "precision");
 
   function onPick(files: FileList | null) {
@@ -124,7 +123,7 @@ export function DiarizeApp({ surface }: Props) {
             target="_blank"
             rel="noopener noreferrer"
           >
-            Journal Murmure
+            Étape 2 · Murmure
           </a>
         </nav>
 
@@ -136,15 +135,15 @@ export function DiarizeApp({ surface }: Props) {
             <p className="brand">Interlocuteurs</p>
             <h1 className="headline">
               {isMobile
-                ? "Importer ou enregistrer"
-                : "Plaud MP3 / WAV, tour par tour"}
+                ? "Import Plaud → narration"
+                : "Plaud → narration pour l’étape 2"}
             </h1>
             <p className="lede">
               {isMobile
-                ? "Un tap : Plaud (MP3/WAV) depuis Fichiers, ou micro. Diarisation OpenAI — prêt sans GPU."
+                ? "Importez un MP3 ou WAV Plaud depuis Fichiers. Diarisation précise, texte seul — puis enregistrez pour l’étape 2."
                 : precisionUp
-                  ? "Glissez un export Plaud Note (MP3 / WAV). Pipeline pyannote + Whisper large-v3 — tours courts, chevauchements, voix faibles."
-                  : "Glissez un export Plaud Note (MP3 / WAV). OpenAI actif — pyannote dès que le sidecar GPU répond."}
+                  ? "Glissez un export Plaud Note (MP3 / WAV). Diarisation pyannote + Whisper — narration texte seule, prête pour Murmure."
+                  : "Glissez un export Plaud Note (MP3 / WAV). OpenAI actif jusqu’au sidecar GPU — narration texte seule pour l’étape 2."}
             </p>
           </div>
 
@@ -177,26 +176,17 @@ export function DiarizeApp({ surface }: Props) {
                   }
             }
           >
-            <p className="drop-title">
-              {isMobile ? "Export Plaud ou micro" : "Import Plaud (MP3 / WAV)"}
-            </p>
+            <p className="drop-title">Import Plaud (MP3 / WAV)</p>
             <p className="drop-hint">
               {isMobile
-                ? "Choisissez un MP3 ou WAV Plaud depuis Fichiers, ou enregistrez au micro. Les exports sans type MIME (iOS) sont détectés automatiquement."
+                ? "Choisissez un MP3 ou WAV exporté depuis Plaud Note. Les fichiers sans type MIME (iOS) sont détectés automatiquement."
                 : "Glissez-déposez un MP3 ou WAV exporté depuis Plaud Note Pro. Les fichiers .wave / sans extension / octet-stream sont acceptés s’ils sont valides."}
             </p>
             <p className="plaud-badge" role="note">
-              Plaud · MP3 &amp; WAV en priorité
+              Étape 1 · Plaud → texte
             </p>
 
             {engineField()}
-
-            {isMobile ? (
-              <AudioRecorder
-                disabled={d.busy}
-                onRecorded={(file) => void d.runDiarize(file, { titleHint: "Enregistrement" })}
-              />
-            ) : null}
 
             <div className="cta-row">
               <button

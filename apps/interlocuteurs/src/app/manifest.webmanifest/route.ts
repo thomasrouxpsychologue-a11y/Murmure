@@ -6,7 +6,7 @@ export function GET() {
       name: "Interlocuteurs",
       short_name: "Interlocuteurs",
       description:
-        "Diarisation Plaud sur téléphone — import ou micro, puis journal Murmure",
+        "Étape 1 : import Plaud MP3/WAV → narration diarisée → texte pour Murmure",
       start_url: "/mobile",
       display: "standalone",
       orientation: "portrait-primary",
@@ -27,14 +27,14 @@ export function GET() {
         {
           name: "Téléphone",
           short_name: "Mobile",
-          description: "Enregistrer ou importer sur téléphone",
+          description: "Importer Plaud et lire la narration",
           url: "/mobile",
           icons: [{ src: "/icon.png", sizes: "512x512" }],
         },
         {
           name: "Ordinateur",
           short_name: "Bureau",
-          description: "Import bureau et frise large",
+          description: "Import Plaud bureau, narration pour l’étape 2",
           url: "/desktop",
           icons: [{ src: "/icon.png", sizes: "512x512" }],
         },

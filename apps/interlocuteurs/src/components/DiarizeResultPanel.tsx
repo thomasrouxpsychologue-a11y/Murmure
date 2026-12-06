@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { resultToTurns } from "../lib/diarization-build";
 import type { DiarizationResult } from "../lib/diarization-types";
 import {
   downloadDiarizationJson,
@@ -12,7 +13,7 @@ import {
   sendToMurmureJournal,
 } from "../lib/murmure-link";
 import { DiarizationTimeline } from "./DiarizationTimeline";
-import { SpeakerEditor } from "./SpeakerEditor";
+import { SpeakerEditor, speakerColor } from "./SpeakerEditor";
 
 type Props = {
   title: string;
@@ -46,8 +47,12 @@ export function DiarizeResultPanel({
 }: Props) {
   const [handoffMsg, setHandoffMsg] = useState<string | null>(null);
   const [handoffBusy, setHandoffBusy] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
 
-  async function onSaveToMurmure() {
+  const turns = resultToTurns(result);
+  const indexOf = new Map(result.speakers.map((s, i) => [s.id, i]));
+
+  async function onSaveForStep2() {
     setHandoffBusy(true);
     setHandoffMsg(null);
     try {
@@ -60,16 +65,16 @@ export function DiarizeResultPanel({
       const mode = await sendToMurmureJournal(payload);
       setHandoffMsg(
         mode === "posted"
-          ? "Ouverture de Murmure — la note est envoyée au journal."
+          ? "Texte envoyé pour l’étape 2 — ouverture de Murmure."
           : mode === "clipboard"
-            ? "Contenu copié — Murmure va importer depuis le presse-papiers."
-            : "Fichier JSON téléchargé — importez-le dans Murmure → Compte.",
+            ? "Texte copié — Murmure (étape 2) va l’importer depuis le presse-papiers."
+            : "Fichier JSON téléchargé — importez-le dans Murmure → Compte (étape 2).",
       );
     } catch (err) {
       setHandoffMsg(
         err instanceof Error
           ? err.message
-          : "Envoi vers Murmure impossible.",
+          : "Enregistrement pour l’étape 2 impossible.",
       );
     } finally {
       setHandoffBusy(false);
@@ -77,9 +82,10 @@ export function DiarizeResultPanel({
   }
 
   return (
-    <section className="result" aria-label="Résultat">
+    <section className="result" aria-label="Narration">
       <div className="result-head">
         <div>
+          <p className="result-kicker">Narration diarisée</p>
           <h2>{title}</h2>
           {meta ? <p className="meta">{meta}</p> : null}
         </div>
@@ -88,30 +94,11 @@ export function DiarizeResultPanel({
             type="button"
             className="solid-btn"
             disabled={busy || handoffBusy || !result.segments.length}
-            onClick={() => void onSaveToMurmure()}
+            onClick={() => void onSaveForStep2()}
           >
-            {handoffBusy ? "Envoi…" : "Enregistrer dans Murmure"}
-          </button>
-          <button
-            type="button"
-            className="ghost-btn"
-            onClick={() => downloadDiarizationJson(result)}
-          >
-            JSON
-          </button>
-          <button
-            type="button"
-            className="ghost-btn"
-            onClick={() => downloadDiarizationSrt(result)}
-          >
-            SRT
-          </button>
-          <button
-            type="button"
-            className="ghost-btn"
-            onClick={() => downloadDiarizationMarkdown(result)}
-          >
-            Markdown
+            {handoffBusy
+              ? "Enregistrement…"
+              : "Enregistrer le texte pour l’étape 2"}
           </button>
           <button
             type="button"
@@ -119,7 +106,7 @@ export function DiarizeResultPanel({
             disabled={busy}
             onClick={onNewAudio}
           >
-            Nouvel audio
+            Nouvel import Plaud
           </button>
         </div>
       </div>
@@ -130,17 +117,74 @@ export function DiarizeResultPanel({
       ) : null}
 
       <SpeakerEditor speakers={result.speakers} onRename={onRename} />
-      <DiarizationTimeline result={result} />
 
-      <div className="md-toggle-row">
+      <div className="narration" aria-label="Texte diarisé">
+        {turns.length === 0 ? (
+          <p className="status-line">Aucun tour de parole détecté.</p>
+        ) : (
+          turns.map((turn, i) => {
+            const idx = indexOf.get(turn.speakerId) ?? i;
+            return (
+              <article key={`turn-${i}`} className="narration-turn">
+                <h3
+                  className="narration-speaker"
+                  style={{ color: speakerColor(idx) }}
+                >
+                  {turn.speaker}
+                </h3>
+                <p className="narration-text">{turn.text}</p>
+              </article>
+            );
+          })
+        )}
+      </div>
+
+      <div className="md-toggle-row result-secondary">
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={() => setShowDetails((v) => !v)}
+        >
+          {showDetails ? "Masquer les détails" : "Détails (frise, exports)"}
+        </button>
         <button type="button" className="ghost-btn" onClick={onToggleMd}>
-          {showMd ? "Masquer le Markdown" : "Voir / éditer le Markdown"}
+          {showMd ? "Masquer le Markdown" : "Éditer le Markdown"}
         </button>
       </div>
+
+      {showDetails ? (
+        <div className="result-details">
+          <div className={`cta-row${compact ? " cta-row-compact" : ""}`}>
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => downloadDiarizationJson(result)}
+            >
+              JSON
+            </button>
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => downloadDiarizationSrt(result)}
+            >
+              SRT
+            </button>
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => downloadDiarizationMarkdown(result)}
+            >
+              Markdown
+            </button>
+          </div>
+          <DiarizationTimeline result={result} />
+        </div>
+      ) : null}
+
       {showMd ? (
         <>
           <label className="sr-only" htmlFor="diarize-editor">
-            Diarisation Markdown
+            Narration Markdown
           </label>
           <textarea
             id="diarize-editor"

@@ -239,11 +239,66 @@ textarea {
   margin-bottom: 0.85rem;
 }
 
+.result-kicker {
+  margin: 0 0 0.25rem;
+  font-size: 0.78rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--copper);
+}
+
 .result-head h2 {
   margin: 0;
   font-family: var(--font-display);
   font-size: 1.45rem;
   font-weight: 600;
+}
+
+.narration {
+  display: grid;
+  gap: 1.1rem;
+  margin: 0 0 1.1rem;
+  padding: 1.1rem 1.15rem;
+  border: 1px solid var(--line);
+  border-radius: 0.9rem;
+  background: rgba(8, 14, 11, 0.4);
+  box-shadow: var(--shadow-soft);
+  max-height: min(62vh, 34rem);
+  overflow: auto;
+  animation: rise 520ms ease-out both;
+}
+
+.narration-turn {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.narration-speaker {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.narration-text {
+  margin: 0;
+  line-height: 1.55;
+  color: rgba(243, 239, 228, 0.92);
+  white-space: pre-wrap;
+}
+
+.result-secondary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+}
+
+.result-details {
+  display: grid;
+  gap: 0.9rem;
+  margin-top: 0.85rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--line);
 }
 
 .editor {
@@ -673,61 +728,6 @@ textarea {
     linear-gradient(180deg, rgba(243, 239, 228, 0.07), rgba(243, 239, 228, 0.02));
 }
 
-/* Mobile recorder */
-.recorder {
-  margin: 0 0 0.9rem;
-}
-
-.record-btn {
-  appearance: none;
-  width: 100%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.65rem;
-  border: 1.5px solid rgba(208, 112, 96, 0.55);
-  border-radius: 999px;
-  padding: 0.95rem 1.2rem;
-  background: rgba(208, 112, 96, 0.12);
-  color: var(--paper);
-  font-weight: 600;
-  font-size: 1.05rem;
-  transition:
-    background 160ms ease,
-    transform 160ms ease,
-    border-color 160ms ease;
-}
-
-.record-btn:hover:not(:disabled),
-.record-btn:focus-visible {
-  transform: translateY(-1px);
-  background: rgba(208, 112, 96, 0.2);
-  outline: none;
-}
-
-.record-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.record-btn.is-live {
-  border-color: rgba(208, 112, 96, 0.95);
-  background: rgba(208, 112, 96, 0.28);
-  animation: pulse-live 1.4s ease-in-out infinite;
-}
-
-.record-dot {
-  width: 0.7rem;
-  height: 0.7rem;
-  border-radius: 999px;
-  background: var(--danger);
-  box-shadow: 0 0 0 0 rgba(208, 112, 96, 0.5);
-}
-
-.record-btn.is-live .record-dot {
-  animation: blink-dot 1s ease-in-out infinite;
-}
-
 .cta-row-compact {
   width: 100%;
 }
@@ -766,26 +766,6 @@ textarea {
   background: rgba(196, 107, 58, 0.1);
 }
 
-@keyframes pulse-live {
-  0%,
-  100% {
-    box-shadow: 0 0 0 0 rgba(208, 112, 96, 0.25);
-  }
-  50% {
-    box-shadow: 0 0 0 10px rgba(208, 112, 96, 0);
-  }
-}
-
-@keyframes blink-dot {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.35;
-  }
-}
-
 @media (min-width: 640px) {
   .chooser-cards {
     grid-template-columns: 1fr 1fr;
@@ -820,8 +800,7 @@ textarea {
 /* Comfortable thumb targets on narrow phones */
 @media (max-width: 480px) {
   .solid-btn,
-  .ghost-btn,
-  .record-btn {
+  .ghost-btn {
     min-height: 2.85rem;
   }
 

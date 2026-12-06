@@ -1,6 +1,6 @@
 # Interlocuteurs
 
-Diarisation audio **précise** (qui parle quand) — surfaces **téléphone** et **ordinateur**, même backend.
+**Étape 1** du flux clinique : import **Plaud** (MP3/WAV) → diarisation **précise** → **narration texte** → enregistrer pour l’étape 2 (Murmure). Pas d’enregistrement micro.
 
 ## Pipeline principal
 
@@ -15,15 +15,15 @@ Diarisation audio **précise** (qui parle quand) — surfaces **téléphone** et
 
 OpenAI `gpt-4o-transcribe-diarize` est le **moteur actif** tant que le sidecar précision n’est pas joignable ; pyannote redevient le défaut dès que `/health` répond.
 
-**Anti-413 :** chaque Plaud / micro / drop est découpé en parties courtes (~45 s / ≤ ~1,5 Mo WAV, sous la limite passerelle ~3 Mo). Les parties sont diarisées **en parallèle** (×4) puis recollées sur une timeline continue.
+**Anti-413 :** chaque import Plaud / drop est découpé en parties courtes (~45 s / ≤ ~1,5 Mo WAV, sous la limite passerelle ~3 Mo). Les parties sont diarisées **en parallèle** (×4) puis recollées.
 
 ## Surfaces
 
 | URL | Usage |
 |-----|--------|
 | `/` | Choix Téléphone / Ordinateur |
-| `/mobile` | Mobile / PWA : micro + import, relecture tactile |
-| `/desktop` | Bureau : glisser-déposer, frise large, exports |
+| `/mobile` | Mobile / PWA : import Plaud depuis Fichiers → narration |
+| `/desktop` | Bureau : glisser-déposer Plaud → narration → étape 2 |
 
 Les deux appellent `/api/diarize-audio` ; l’UI choisit `precision` si le sidecar est up, sinon `openai`.
 
