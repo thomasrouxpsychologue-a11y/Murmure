@@ -22,23 +22,35 @@ export type ApiStatus = {
   whisperReady?: boolean;
   precisionConfigured?: boolean;
   precisionReady?: boolean;
+  precisionUrlSet?: boolean;
+  precisionTokenSet?: boolean;
   openaiReady?: boolean;
   setupHint?: string | null;
   buildId?: string;
   primaryEngine?: string;
 };
 
-/** Published cloud path uses OpenAI. */
 export type Engine = "precision" | "openai";
 
-export function useDiarize(defaultEngine: Engine = "openai") {
+export type UseDiarizeOptions = {
+  /** When true (phone), engine stays OpenAI — no sidecar path. */
+  lockOpenAi?: boolean;
+};
+
+export function useDiarize(
+  defaultEngine: Engine = "openai",
+  opts: UseDiarizeOptions = {},
+) {
+  const lockOpenAi = Boolean(opts.lockOpenAi);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [title, setTitle] = useState("Diarisation");
   const [result, setResult] = useState<DiarizationResult | null>(null);
   const [meta, setMeta] = useState<string | null>(null);
   const [apiStatus, setApiStatus] = useState<ApiStatus | null>(null);
-  const [engine, setEngine] = useState<Engine>(defaultEngine);
+  const [engine, setEngine] = useState<Engine>(
+    lockOpenAi ? "openai" : defaultEngine,
+  );
   const [engineTouched, setEngineTouched] = useState(false);
   const [showMd, setShowMd] = useState(false);
   const [markdown, setMarkdown] = useState("");
@@ -54,8 +66,12 @@ export function useDiarize(defaultEngine: Engine = "openai") {
       })
       .then((d: ApiStatus) => {
         setApiStatus(d);
+        if (lockOpenAi) {
+          setEngine("openai");
+          return;
+        }
         if (engineTouched) return;
-        // Keep OpenAI as default when precision is down (phone path).
+        // Desktop: prefer pyannote when ready; OpenAI until secrets exist.
         if (d.precisionReady) {
           setEngine("precision");
         } else if (d.openaiReady || defaultEngine === "openai") {
@@ -67,22 +83,31 @@ export function useDiarize(defaultEngine: Engine = "openai") {
           diarizeReady: false,
           precisionConfigured: false,
           precisionReady: false,
+          precisionUrlSet: false,
+          precisionTokenSet: false,
           openaiReady: defaultEngine === "openai",
           setupHint:
             "Session Cursor requise — rouvrez l’app depuis Cursor (téléphone inclus).",
         }),
       );
-  }, [engineTouched, defaultEngine]);
+  }, [engineTouched, defaultEngine, lockOpenAi]);
 
-  const chooseEngine = useCallback((next: Engine) => {
-    setEngineTouched(true);
-    setEngine(next);
-  }, []);
+  const chooseEngine = useCallback(
+    (next: Engine) => {
+      if (lockOpenAi) {
+        setEngine("openai");
+        return;
+      }
+      setEngineTouched(true);
+      setEngine(next);
+    },
+    [lockOpenAi],
+  );
 
   const runDiarize = useCallback(
     async (
       file: File,
-      opts?: { titleHint?: string; alreadySnapshotted?: boolean },
+      optsRun?: { titleHint?: string; alreadySnapshotted?: boolean },
     ) => {
       setBusy(true);
       setStatusMsg(null);
@@ -100,7 +125,7 @@ export function useDiarize(defaultEngine: Engine = "openai") {
         }
 
         // Prefer a byte copy already taken before `<input value="">` (iOS Safari).
-        const snapped = opts?.alreadySnapshotted
+        const snapped = optsRun?.alreadySnapshotted
           ? file
           : await snapshotPickedAudioFile(file);
 
@@ -114,7 +139,7 @@ export function useDiarize(defaultEngine: Engine = "openai") {
         }
 
         const entryTitle =
-          opts?.titleHint ||
+          optsRun?.titleHint ||
           displayTitleFromFileName(snapped.name) ||
           "Diarisation";
         setTitle(entryTitle);
@@ -129,18 +154,36 @@ export function useDiarize(defaultEngine: Engine = "openai") {
           snapped.type || "",
         );
         // Safari cannot safely Web-Audio-split large compressed files.
-        // Under gateway: send whole file to OpenAI. Above: ask for WAV.
         if (isAppleWebKit() && compressed && snapped.size > GATEWAY_MAX_BYTES) {
           throw new Error(
             `Sur Safari / iPhone, les MP3/M4A de plus de ~${Math.round(GATEWAY_MAX_BYTES / (1024 * 1024))} Mo ne peuvent pas être découpés sans plantage. Exportez en WAV 16 kHz mono depuis Plaud, ou un MP3 plus léger.`,
           );
         }
 
-        // Always cut under GATEWAY_MAX — every Plaud import / drop.
-        // Exception: Apple WebKit + compressed ≤ gateway → skip Web Audio
-        // decode (iOS OOMs / fails on MediaRecorder m4a & large Plaud MP3).
-        // OpenAI accepts the container directly in one POST.
-        setStatusMsg("Découpage en parties courtes (anti-413)…");
+        // Desktop may select precision before secrets exist → OpenAI fallback.
+        let effectiveEngine: Engine = lockOpenAi ? "openai" : engine;
+        if (
+          effectiveEngine === "precision" &&
+          apiStatus &&
+          !apiStatus.precisionReady
+        ) {
+          if (!apiStatus.openaiReady) {
+            throw new Error(
+              apiStatus.setupHint ||
+                "Précision non prête et OpenAI indisponible. Liez DIARIZE_PRECISION_URL + DIARIZE_PRECISION_TOKEN, ou OPENAI_API_KEY.",
+            );
+          }
+          effectiveEngine = "openai";
+          setStatusMsg(
+            "Précision non prête — diarisation OpenAI (secours)…",
+          );
+        }
+
+        setStatusMsg(
+          effectiveEngine === "openai" && engine === "precision"
+            ? "Précision non prête — découpage puis OpenAI (secours)…"
+            : "Découpage en parties courtes (anti-413)…",
+        );
         let parts: File[];
         const safariSkipWebAudio =
           isAppleWebKit() &&
@@ -154,7 +197,6 @@ export function useDiarize(defaultEngine: Engine = "openai") {
           try {
             parts = await ensureGatewayParts(snapped, snapped.name);
           } catch (splitErr) {
-            // Last resort: if already under gateway, send as-is; else surface error.
             if (snapped.size <= GATEWAY_MAX_BYTES) {
               parts = [snapped];
             } else {
@@ -177,7 +219,7 @@ export function useDiarize(defaultEngine: Engine = "openai") {
           await diarizePartsParallel({
             parts,
             title: entryTitle,
-            engine,
+            engine: effectiveEngine,
             onProgress: setStatusMsg,
           });
 
@@ -195,7 +237,7 @@ export function useDiarize(defaultEngine: Engine = "openai") {
               ? `${built.segments.filter((s) => s.shortTurn).length} tours courts`
               : null,
             method || null,
-            precision ? "précision" : "OpenAI",
+            precision ? "précision pyannote" : "OpenAI",
           ]
             .filter(Boolean)
             .join(" · "),
@@ -211,7 +253,7 @@ export function useDiarize(defaultEngine: Engine = "openai") {
         setBusy(false);
       }
     },
-    [engine],
+    [apiStatus, engine, lockOpenAi],
   );
 
   function onRename(speakerId: string, label: string) {

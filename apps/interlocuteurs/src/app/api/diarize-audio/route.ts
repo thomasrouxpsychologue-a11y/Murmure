@@ -5,6 +5,10 @@ import { buildDiarizationResult, resultToTurns } from "../../../lib/diarization-
 import { turnsToMarkdown } from "../../../lib/diarize-md";
 import type { RawDiarizedSegment } from "../../../lib/diarization-types";
 import {
+  hasPrecisionBackend,
+  precisionDiarizeAudio,
+} from "../../../lib/precision-client";
+import {
   hasOpenAiKey,
   maxAudioBytes,
   rateLimit,
@@ -50,9 +54,35 @@ async function diarizeWithOpenAi(
   return { raw: allSegments, method: "gpt-4o-transcribe-diarize" };
 }
 
+async function diarizeWithPrecision(
+  files: File[],
+): Promise<{ raw: RawDiarizedSegment[]; method: string }> {
+  const allSegments: RawDiarizedSegment[] = [];
+  let offsetSec = 0;
+  let method = "pyannote-whisperx";
+
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i]!;
+    const out = await precisionDiarizeAudio(file);
+    method = out.method || method;
+    for (const s of out.segments) {
+      allSegments.push({
+        ...s,
+        speaker: `${i}:${s.speaker}`,
+        start: s.start != null ? s.start + offsetSec : undefined,
+        end: s.end != null ? s.end + offsetSec : undefined,
+      });
+    }
+    const lastEnd = out.segments.reduce((m, s) => Math.max(m, s.end ?? 0), 0);
+    offsetSec += lastEnd > 0 ? lastEnd : 90;
+  }
+
+  return { raw: allSegments, method };
+}
+
 /**
  * Voice diarization → structured segments + Markdown.
- * Published path: OpenAI only (precision sidecar not shipped in this package).
+ * Mobile path: OpenAI. Desktop: precision when configured, else OpenAI fallback.
  */
 export async function POST(request: Request) {
   try {
@@ -79,6 +109,15 @@ export async function POST(request: Request) {
       typeof form.get("createdAt") === "string"
         ? String(form.get("createdAt"))
         : undefined;
+    const engineRaw =
+      typeof form.get("engine") === "string"
+        ? String(form.get("engine")).trim().toLowerCase()
+        : "openai";
+    const engine =
+      engineRaw === "openai" || engineRaw === "auto" || engineRaw === "precision"
+        ? engineRaw
+        : "openai";
+
     const rawFiles = form
       .getAll("audio")
       .filter((x) => x instanceof Blob) as Blob[];
@@ -112,14 +151,60 @@ export async function POST(request: Request) {
       return jsonError("Fichier audio vide.", 400);
     }
 
-    if (!hasOpenAiKey()) {
+    const wantPrecision = engine === "precision" || engine === "auto";
+    const wantOpenAiOnly = engine === "openai";
+
+    let raw: RawDiarizedSegment[] = [];
+    let method = "gpt-4o-transcribe-diarize";
+    let usedPrecision = false;
+
+    if (wantPrecision) {
+      if (!hasPrecisionBackend()) {
+        if (engine === "precision") {
+          // Fall through to OpenAI when secrets are not yet linked.
+          if (!hasOpenAiKey()) {
+            return jsonError(
+              "Précision non configurée (DIARIZE_PRECISION_URL + DIARIZE_PRECISION_TOKEN) et OPENAI_API_KEY manquante.",
+              503,
+            );
+          }
+        }
+      } else {
+        try {
+          const out = await diarizeWithPrecision(files);
+          raw = out.raw;
+          method = out.method;
+          usedPrecision = true;
+        } catch (err) {
+          if (engine === "precision" && !hasOpenAiKey()) {
+            throw err;
+          }
+          console.warn(
+            "precision diarize failed, falling back to OpenAI",
+            err instanceof Error ? err.message : err,
+          );
+        }
+      }
+    }
+
+    if (!usedPrecision && (wantOpenAiOnly || engine === "auto" || engine === "precision")) {
+      if (!hasOpenAiKey()) {
+        return jsonError(
+          wantOpenAiOnly
+            ? "OPENAI_API_KEY manquante — diarisation OpenAI indisponible."
+            : "Pipeline précision indisponible et OPENAI_API_KEY manquante.",
+          503,
+        );
+      }
+      const out = await diarizeWithOpenAi(files);
+      raw = out.raw;
+      method = out.method;
+    } else if (!usedPrecision) {
       return jsonError(
-        "OPENAI_API_KEY manquante — diarisation OpenAI indisponible.",
+        "Pipeline précision indisponible. Liez les secrets sidecar, ou choisissez OpenAI.",
         503,
       );
     }
-    const { raw, method } = await diarizeWithOpenAi(files);
-    const usedPrecision = false;
 
     if (!raw.length) {
       return jsonError("Aucun segment locuteur détecté.", 502);
