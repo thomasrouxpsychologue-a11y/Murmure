@@ -281,7 +281,7 @@ const PART = Math.floor(1.5 * 1024 * 1024);
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-mobile-formats-2026-12-06g/);
+  assert.match(status, /interlocuteurs-mobile-formats-2026-12-06h/);
   assert.match(status, /setupHint = openaiReady/);
   assert.match(status, /ffmpegReady/);
   console.log("ok status build + OpenAI-only setupHint + ffmpeg");

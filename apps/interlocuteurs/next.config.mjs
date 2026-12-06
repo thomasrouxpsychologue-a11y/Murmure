@@ -6,6 +6,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   outputFileTracingRoot: path.join(__dirname),
+  // Ship the static ffmpeg binary with API routes (published host has no apt ffmpeg).
+  serverExternalPackages: ["ffmpeg-static"],
+  outputFileTracingIncludes: {
+    "/api/diarize-audio": ["./node_modules/ffmpeg-static/**/*"],
+    "/api/status": ["./node_modules/ffmpeg-static/**/*"],
+  },
   webpack: (config) => {
     config.resolve.extensionAlias = {
       ...(config.resolve.extensionAlias ?? {}),
