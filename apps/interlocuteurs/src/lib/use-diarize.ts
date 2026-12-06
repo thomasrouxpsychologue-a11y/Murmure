@@ -11,7 +11,6 @@ import {
 } from "./api-fetch";
 import {
   displayTitleFromFileName,
-  isAppleWebKit,
   snapshotPickedAudioFile,
 } from "./audio-file";
 import {
@@ -298,25 +297,26 @@ export function useDiarize(
         setStatusMsg(
           effectiveEngine === "openai" && engine === "precision"
             ? "Précision non prête — découpage puis OpenAI (secours)…"
-            : isAppleWebKit() && compressed
-              ? "Découpage local (Safari — sans Web Audio)…"
-              : "Découpage en parties courtes (anti-413)…",
+            : compressed
+              ? "Décodage → WAV 16 kHz (anti-MP3 brut)…"
+              : "Découpage WAV sous limite passerelle…",
         );
-        // Always client-chunk under gateway (MP3 frame / WAV / byte split).
+        // MP3/M4A → decode to PCM WAV first, then chunk (never raw MPEG slices).
         // Never upload the whole Plaud file hoping for « découpage serveur ».
-        let parts: File[];
+        let gateway: Awaited<ReturnType<typeof ensureGatewayParts>>;
         try {
-          parts = await ensureGatewayParts(snapped, snapped.name);
+          gateway = await ensureGatewayParts(snapped, snapped.name);
         } catch (splitErr) {
           throw splitErr instanceof Error
             ? splitErr
             : new Error("Découpage impossible.");
         }
+        const { parts, partStartsSec, overlapSec } = gateway;
 
         for (const p of parts) {
           if (p.size > GATEWAY_MAX_BYTES) {
             throw new Error(
-              `Une partie dépasse encore ~${Math.round(GATEWAY_MAX_BYTES / (1024 * 1024))} Mo. Réessayez avec un fichier plus court.`,
+              `Une partie dépasse encore ~${Math.round(GATEWAY_MAX_BYTES / (1024 * 1024))} Mo. Exportez en WAV mono 16 kHz plus court.`,
             );
           }
         }
@@ -336,6 +336,8 @@ export function useDiarize(
             title: entryTitle,
             engine: effectiveEngine,
             onProgress: setStatusMsg,
+            partStartsSec,
+            overlapSec,
           });
 
         pendingRetryRef.current = null;

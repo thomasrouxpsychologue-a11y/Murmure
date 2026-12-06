@@ -3,6 +3,7 @@
  */
 
 import {
+  CHUNK_OVERLAP_SECONDS,
   CHUNK_PART_BYTES,
   CHUNK_RETRY_BYTES,
   DIARIZE_PARALLEL,
@@ -33,6 +34,12 @@ import {
 
 export type DiarizeEngine = "precision" | "openai";
 
+export type GatewayParts = {
+  parts: File[];
+  partStartsSec: number[];
+  overlapSec: number;
+};
+
 type PartResponse = {
   raw?: RawDiarizedSegment[];
   result?: DiarizationResult;
@@ -52,32 +59,53 @@ export async function ensureGatewayParts(
   blob: Blob,
   fileName: string,
   partBytes = CHUNK_PART_BYTES,
-): Promise<File[]> {
+): Promise<GatewayParts> {
   const budget = Math.min(partBytes, GATEWAY_MAX_BYTES - 64 * 1024);
   const prepared = await prepareClientWhisperParts(blob, fileName, {
     force: blob.size > budget,
     partBytes: budget,
   });
   const out: File[] = [];
-  for (const p of prepared.parts) {
+  const starts: number[] = [];
+  let overlapSec = prepared.overlapSec;
+
+  for (let i = 0; i < prepared.parts.length; i++) {
+    const p = prepared.parts[i]!;
+    const baseStart = prepared.partStartsSec[i] ?? i * 60;
     if (p.size <= GATEWAY_MAX_BYTES) {
       out.push(p);
+      starts.push(baseStart);
       continue;
     }
     const again = await prepareClientWhisperParts(p, p.name || fileName, {
       force: true,
       partBytes: Math.min(CHUNK_RETRY_BYTES, GATEWAY_MAX_BYTES - 64 * 1024),
     });
-    for (const q of again.parts) {
+    for (let j = 0; j < again.parts.length; j++) {
+      const q = again.parts[j]!;
       if (q.size > GATEWAY_MAX_BYTES) {
         throw new Error(
-          "Impossible de découper sous la limite passerelle. Réessayez avec un fichier plus court (WAV/MP3 recommandés pour les très longs enregistrements).",
+          "Impossible de découper sous la limite passerelle. Exportez en WAV mono 16 kHz plus court depuis Plaud.",
         );
       }
       out.push(q);
+      starts.push(baseStart + (again.partStartsSec[j] ?? j * 30));
     }
+    if (again.overlapSec > 0) overlapSec = again.overlapSec;
   }
-  return out.length ? out : prepared.parts;
+
+  const parts = out.length ? out : prepared.parts;
+  const partStartsSec = starts.length
+    ? starts
+    : prepared.partStartsSec.length
+      ? prepared.partStartsSec
+      : parts.map((_, i) => i * 60);
+
+  return {
+    parts,
+    partStartsSec: partStartsSec.slice(0, parts.length),
+    overlapSec: parts.length > 1 ? overlapSec || CHUNK_OVERLAP_SECONDS : 0,
+  };
 }
 
 async function postOnePartOnce(opts: {
@@ -176,18 +204,24 @@ async function diarizePartWith413Retry(opts: {
       opts.part.name || "part.wav",
       CHUNK_RETRY_BYTES,
     );
-    if (smaller.length <= 1 && smaller[0] && smaller[0].size >= opts.part.size) {
+    if (
+      smaller.parts.length <= 1 &&
+      smaller.parts[0] &&
+      smaller.parts[0].size >= opts.part.size
+    ) {
       throw new Error(
-        "Fichier encore trop lourd après découpage (413). Réessayez avec un export plus court.",
+        "Fichier encore trop lourd après découpage (413). Réessayez avec un export WAV plus court.",
       );
     }
-    // Sequential sub-parts (already tiny); merge raw with local offsets.
+    // Sequential sub-parts; stitch with absolute starts when available.
     const raw: RawDiarizedSegment[] = [];
-    let offset = 0;
     let method = "";
     let precision = false;
-    for (let i = 0; i < smaller.length; i++) {
-      const sub = smaller[i]!;
+    let maxEnd = 0;
+    const halfOverlap = (smaller.overlapSec || 0) / 2;
+    for (let i = 0; i < smaller.parts.length; i++) {
+      const sub = smaller.parts[i]!;
+      const base = smaller.partStartsSec[i] ?? 0;
       const data = await postOnePart({
         part: sub,
         title: opts.title,
@@ -205,22 +239,24 @@ async function diarizePartWith413Retry(opts: {
             confidence: s.confidence,
           }));
       for (const s of segs) {
+        const localStart = s.start ?? 0;
+        // Drop first half of overlap on later parts (previous part owns it).
+        if (i > 0 && halfOverlap > 0 && localStart < halfOverlap) continue;
+        const start = localStart + base;
+        const end = (s.end ?? s.start ?? 0) + base;
         raw.push({
           speaker: s.speaker || "A",
           text: s.text || "",
-          start: (s.start ?? 0) + offset,
-          end: (s.end ?? s.start ?? 0) + offset,
+          start,
+          end,
           confidence: s.confidence,
         });
+        maxEnd = Math.max(maxEnd, end);
       }
-      const dur =
-        data.durationSec ??
-        segs.reduce((m, s) => Math.max(m, s.end ?? 0), 0);
-      offset += dur > 0 ? dur : 45;
       method = data.method || method;
       precision = Boolean(data.precision) || precision;
     }
-    return { raw, method, precision, durationSec: offset };
+    return { raw, method, precision, durationSec: maxEnd };
   }
 }
 
@@ -250,14 +286,16 @@ async function mapPool<T, R>(
 }
 
 /**
- * Diarize every chunk in parallel (capped), stitch continuous timeline.
- * Speakers: best-effort letter continuity (A/B/…) across chunks.
+ * Diarize every chunk in parallel (capped), stitch by absolute timestamps.
+ * Overlap zones: later parts drop the first half of the overlap window.
  */
 export async function diarizePartsParallel(opts: {
   parts: File[];
   title: string;
   engine: DiarizeEngine;
   onProgress?: (msg: string) => void;
+  partStartsSec?: number[];
+  overlapSec?: number;
 }): Promise<{
   result: DiarizationResult;
   markdown: string;
@@ -267,6 +305,8 @@ export async function diarizePartsParallel(opts: {
   const createdAt = new Date().toISOString();
   const engineLabel =
     opts.engine === "precision" ? "pyannote" : "OpenAI";
+  const overlapSec = opts.overlapSec ?? 0;
+  const halfOverlap = overlapSec / 2;
 
   opts.onProgress?.(
     opts.parts.length > 1
@@ -298,8 +338,9 @@ export async function diarizePartsParallel(opts: {
     },
   );
 
-  // Duration per part (for offsets) — prefer reported durationSec, else max end.
-  const durations = partResults.map((data) => {
+  // Prefer absolute part starts from the WAV/WebAudio plan; fall back to
+  // cumulative durations when starts are missing (legacy / single part).
+  const fallbackDurations = partResults.map((data) => {
     if (data.durationSec && data.durationSec > 0) return data.durationSec;
     const segs = data.raw?.length
       ? data.raw
@@ -307,15 +348,17 @@ export async function diarizePartsParallel(opts: {
           end: s.end,
           start: s.start,
         }));
-    return segs.reduce((m, s) => Math.max(m, s.end ?? s.start ?? 0), 0) || 45;
+    return segs.reduce((m, s) => Math.max(m, s.end ?? s.start ?? 0), 0) || 60;
   });
-
-  let offset = 0;
-  const offsets: number[] = [];
-  for (let i = 0; i < durations.length; i++) {
-    offsets.push(offset);
-    offset += durations[i]!;
-  }
+  let cursor = 0;
+  const offsets = partResults.map((_, i) => {
+    if (opts.partStartsSec && opts.partStartsSec[i] != null) {
+      return opts.partStartsSec[i]!;
+    }
+    const off = cursor;
+    cursor += Math.max(0, fallbackDurations[i]! - overlapSec);
+    return off;
+  });
 
   const stitched: RawDiarizedSegment[] = [];
   let method = "";
@@ -327,7 +370,6 @@ export async function diarizePartsParallel(opts: {
     const segs: RawDiarizedSegment[] = data.raw?.length
       ? data.raw
       : (data.result?.segments ?? []).map((s) => {
-          // result segments use speakerId (spk_0) — recover label if possible
           const label =
             data.result?.speakers.find((sp) => sp.id === s.speakerId)?.label ||
             s.speakerId;
@@ -341,13 +383,16 @@ export async function diarizePartsParallel(opts: {
         });
 
     for (const s of segs) {
-      // Continuity: strip part-prefixed keys; keep A/B/Locuteur letters stable.
+      const localStart = s.start ?? 0;
+      if (i > 0 && halfOverlap > 0 && localStart < halfOverlap) continue;
       const rawSp = (s.speaker || "A").trim();
       const speaker = rawSp.replace(/^\d+:/, "") || "A";
+      const text = (s.text || "").trim();
+      if (!text) continue;
       stitched.push({
         speaker,
-        text: (s.text || "").trim(),
-        start: (s.start ?? 0) + off,
+        text,
+        start: localStart + off,
         end: (s.end ?? s.start ?? 0) + off,
         confidence: s.confidence,
       });

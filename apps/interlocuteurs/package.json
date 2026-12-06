@@ -9,6 +9,7 @@
     "lint": "eslint",
     "smoke:byte-chunk": "node scripts/smoke-byte-chunk.mjs",
     "smoke:audio-formats": "node scripts/smoke-audio-formats.mjs",
+    "smoke:mp3-wav-chunk": "node scripts/smoke-mp3-wav-chunk.mjs",
     "smoke:session-auth": "node scripts/smoke-session-auth.mjs"
   },
   "dependencies": {

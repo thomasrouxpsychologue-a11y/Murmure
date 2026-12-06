@@ -266,11 +266,11 @@ export async function POST(request: Request) {
     console.error("diarize-audio failed", detail);
     // Prefer actionable French messages already thrown by openai.ts / precision.
     const friendly =
-      /OPENAI_API_KEY|OpenAI|Plaud|429|413|quota|Clé OpenAI|morceau audio|WAV 16 kHz|ffmpeg|audio lisible|M4A|FLAC/i.test(
+      /OPENAI_API_KEY|OpenAI|Plaud|429|413|quota|Clé OpenAI|morceau audio|WAV 16 kHz|ffmpeg|audio lisible|M4A|FLAC|MP3/i.test(
         detail,
       )
         ? detail
-        : "Échec de la diarisation vocale. Réessayez avec un autre fichier audio.";
+        : "Échec de la diarisation vocale. Réessayez avec un WAV mono 16 kHz ou un MP3 Plaud complet.";
     return jsonError(friendly, 502, detail);
   }
 }

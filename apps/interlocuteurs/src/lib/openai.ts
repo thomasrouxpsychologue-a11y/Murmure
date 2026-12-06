@@ -12,6 +12,10 @@ const DIARIZE_FIELDS = {
   response_format: "diarized_json",
   chunking_strategy: "auto",
   language: "fr",
+  // Bias ASR toward French clinical dialogue (Plaud séances).
+  prompt:
+    "Entretien clinique en français entre un thérapeute et un patient. Transcrire fidèlement, sans résumer, en distinguant clairement les locuteurs.",
+  temperature: "0",
 } as const;
 
 export function sanitizeApiKey(value: string | undefined | null): string {
@@ -157,7 +161,8 @@ async function postDiarize(
 
 /**
  * Voice-based speaker diarization via gpt-4o-transcribe-diarize.
- * Normalizes exotic containers (ALAC, FLAC, float WAV…) via ffmpeg first.
+ * Always ffmpeg-normalizes to PCM WAV mono 16 kHz unless already target PCM
+ * (MP3 included — never send raw MPEG frame-slices to OpenAI).
  */
 export async function whisperTranscribeDiarized(
   file: File,
@@ -176,15 +181,30 @@ export async function whisperTranscribeDiarized(
   let type = mimeForAudio(name, safe.type);
   let bytes = new Uint8Array(await safe.arrayBuffer());
   let alreadyNormalized = false;
+  const lookedLikeMp3 =
+    /\.mp3$/i.test(name) ||
+    type.includes("mpeg") ||
+    (bytes.length >= 3 &&
+      ((bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||
+        (bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0)));
 
-  // ALAC / FLAC / exotic WAV / M4A / CAF… → PCM WAV mono 16 kHz before OpenAI.
+  // MP3 / M4A / FLAC / stereo WAV / … → PCM WAV mono 16 kHz before OpenAI.
   if (needsOpenAiNormalize(bytes, name, type)) {
-    const converted = await normalizeToPcmWav16k(bytes, name);
-    if (converted) {
-      bytes = new Uint8Array(converted.bytes);
-      name = converted.filename;
-      type = converted.mime;
-      alreadyNormalized = true;
+    try {
+      const converted = await normalizeToPcmWav16k(bytes, name);
+      if (converted) {
+        bytes = new Uint8Array(converted.bytes);
+        name = converted.filename;
+        type = converted.mime;
+        alreadyNormalized = true;
+      }
+    } catch (err) {
+      if (lookedLikeMp3) {
+        throw new Error(
+          `Impossible de convertir ce MP3 en WAV (ffmpeg). Réexportez en WAV mono 16 kHz depuis Plaud, ou vérifiez que le fichier n’est pas tronqué. (${err instanceof Error ? err.message.slice(0, 120) : "échec"})`,
+        );
+      }
+      throw err;
     }
   }
 
@@ -209,7 +229,7 @@ export async function whisperTranscribeDiarized(
       );
     }
     if (/invalid.?file|could not be decoded|unsupported|format/i.test(clipped)) {
-      // First pass looked like MP3/PCM but OpenAI disagreed — force ffmpeg once.
+      // Force ffmpeg once more if we somehow skipped normalize.
       if (!alreadyNormalized) {
         try {
           const converted = await normalizeToPcmWav16k(bytes, name);
@@ -227,6 +247,11 @@ export async function whisperTranscribeDiarized(
         } catch {
           /* fall through */
         }
+      }
+      if (lookedLikeMp3) {
+        throw new Error(
+          "OpenAI n’a pas pu lire ce MP3. Réexportez en WAV mono 16 kHz depuis Plaud (évite la découpe MPEG), puis réimportez.",
+        );
       }
       throw new Error(
         "Ce fichier ne semble pas être un audio lisible. Importez un WAV, MP3, M4A, AAC, ALAC, FLAC, OGG, CAF ou WEBM.",
