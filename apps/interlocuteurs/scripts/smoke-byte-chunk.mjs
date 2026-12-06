@@ -273,10 +273,10 @@ const PART = Math.floor(2.5 * 1024 * 1024);
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-mobile-mp3-must-work-2026-12-06k/);
+  assert.match(status, /interlocuteurs-mobile-mp3-must-work-2026-12-06l/);
   assert.match(status, /setupHint = openaiReady/);
   assert.match(status, /ffmpegReady/);
-  console.log("ok status build …06k + OpenAI-only setupHint + ffmpeg");
+  console.log("ok status build …06l + OpenAI-only setupHint + ffmpeg");
 }
 
 {

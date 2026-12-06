@@ -199,10 +199,12 @@ export async function POST(request: Request) {
     );
 
     // —— Staged MP3 upload (opaque byte chunks → server ffmpeg) ——
+    // Bound to identity.sub: caps + ownership + short TTL (security review).
     if (phase === "stage" || phase === "run") {
       if (!uploadId) {
         return jsonError("uploadId manquant pour l’envoi MP3 fragmenté.", 400);
       }
+      const viewerSub = identity.sub;
       void sweepStaleStages();
 
       const rawFiles = form
@@ -218,6 +220,7 @@ export async function POST(request: Request) {
         const buf = new Uint8Array(await rawFiles[0].arrayBuffer());
         try {
           await stageAudioChunk({
+            sub: viewerSub,
             uploadId,
             chunkIndex: Number.isFinite(chunkIndex) ? chunkIndex : 0,
             chunkTotal: Number.isFinite(chunkTotal) ? chunkTotal : 1,
@@ -225,7 +228,14 @@ export async function POST(request: Request) {
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : "Échec staging MP3.";
-          return jsonError(msg, 400, msg);
+          const status = /appartient à une autre session/i.test(msg)
+            ? 403
+            : /trop volumineux|Quota|Trop d’envois|hors limites|max \d+ Mo/i.test(
+                  msg,
+                )
+              ? 413
+              : 400;
+          return jsonError(msg, status, msg);
         }
       } else if (phase === "stage") {
         return jsonError("Morceau audio manquant.", 400);
@@ -246,14 +256,14 @@ export async function POST(request: Request) {
 
       // phase=run → reassemble + ffmpeg + split + OpenAI
       if (!hasOpenAiKey()) {
-        await clearStagedAudio(uploadId);
+        await clearStagedAudio(viewerSub, uploadId);
         return jsonError(
           "OPENAI_API_KEY manquante — diarisation OpenAI indisponible.",
           503,
         );
       }
       try {
-        const staged = await readStagedAudio(uploadId);
+        const staged = await readStagedAudio(viewerSub, uploadId);
         const out = await diarizeCompressedAudioBuffer({
           bytes: staged.bytes,
           filename: "audio.mp3",
@@ -261,7 +271,7 @@ export async function POST(request: Request) {
           title,
           createdAt,
         });
-        await clearStagedAudio(uploadId);
+        await clearStagedAudio(viewerSub, uploadId);
         return NextResponse.json(
           {
             markdown: out.markdown,
@@ -282,7 +292,7 @@ export async function POST(request: Request) {
           { headers: { "cache-control": "private, no-store" } },
         );
       } catch (err) {
-        await clearStagedAudio(uploadId);
+        await clearStagedAudio(viewerSub, uploadId);
         throw err;
       }
     }

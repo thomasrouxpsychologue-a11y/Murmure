@@ -69,7 +69,9 @@ function resolveFfmpeg() {
   assert.match(route, /phase === "stage"/);
   assert.match(route, /diarizeCompressedAudioBuffer/);
   assert.match(route, /stageAudioChunk/);
-  console.log("ok route: stage/run + compressed pipeline");
+  assert.match(route, /viewerSub|identity\.sub/);
+  assert.match(route, /clearStagedAudio\(viewerSub/);
+  console.log("ok route: stage/run + viewer-bound staging");
 }
 
 {
@@ -80,7 +82,13 @@ function resolveFfmpeg() {
   assert.match(pipe, /normalizeAndSplitForOpenAi/);
   assert.match(pipe, /normalizeToPcmWav16k/);
   assert.match(pipe, /planWavChunks/);
-  console.log("ok server-mp3-pipeline: ffmpeg → WAV → split");
+  assert.match(pipe, /STAGE_MAX_TOTAL_BYTES/);
+  assert.match(pipe, /STAGE_MAX_PARTS\s*=\s*40/);
+  assert.match(pipe, /STAGE_TTL_MS/);
+  assert.match(pipe, /assertStageOwner/);
+  assert.match(pipe, /STAGE_MAX_UPLOADS_PER_VIEWER/);
+  assert.match(pipe, /sub:/);
+  console.log("ok server-mp3-pipeline: caps + owner + ffmpeg → WAV");
 }
 
 {
@@ -98,8 +106,8 @@ function resolveFfmpeg() {
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-mobile-mp3-must-work-2026-12-06k/);
-  console.log("ok build chip …06k");
+  assert.match(status, /interlocuteurs-mobile-mp3-must-work-2026-12-06l/);
+  console.log("ok build chip …06l");
 }
 
 {
