@@ -158,12 +158,6 @@ export function useDiarize(
           snapped.name,
           snapped.type || "",
         );
-        // Safari cannot safely Web-Audio-split large compressed files.
-        if (isAppleWebKit() && compressed && snapped.size > GATEWAY_MAX_BYTES) {
-          throw new Error(
-            `Sur Safari / iPhone, les MP3/M4A de plus de ~${Math.round(GATEWAY_MAX_BYTES / (1024 * 1024))} Mo ne peuvent pas être découpés sans plantage. Exportez en WAV 16 kHz mono depuis Plaud, ou un MP3 plus léger.`,
-          );
-        }
 
         // Desktop may select precision before secrets exist → OpenAI fallback.
         let effectiveEngine: Engine = lockOpenAi ? "openai" : engine;
@@ -187,29 +181,19 @@ export function useDiarize(
         setStatusMsg(
           effectiveEngine === "openai" && engine === "precision"
             ? "Précision non prête — découpage puis OpenAI (secours)…"
-            : "Découpage en parties courtes (anti-413)…",
+            : isAppleWebKit() && compressed
+              ? "Découpage local (Safari — sans Web Audio)…"
+              : "Découpage en parties courtes (anti-413)…",
         );
+        // Always client-chunk under gateway (MP3 frame / WAV / byte split).
+        // Never upload the whole Plaud file hoping for « découpage serveur ».
         let parts: File[];
-        const safariSkipWebAudio =
-          isAppleWebKit() &&
-          compressed &&
-          snapped.size <= GATEWAY_MAX_BYTES;
-
-        if (safariSkipWebAudio) {
-          parts = [snapped];
-          setStatusMsg("Envoi OpenAI (Safari — sans découpage Web Audio)…");
-        } else {
-          try {
-            parts = await ensureGatewayParts(snapped, snapped.name);
-          } catch (splitErr) {
-            if (snapped.size <= GATEWAY_MAX_BYTES) {
-              parts = [snapped];
-            } else {
-              throw splitErr instanceof Error
-                ? splitErr
-                : new Error("Découpage impossible.");
-            }
-          }
+        try {
+          parts = await ensureGatewayParts(snapped, snapped.name);
+        } catch (splitErr) {
+          throw splitErr instanceof Error
+            ? splitErr
+            : new Error("Découpage impossible.");
         }
 
         for (const p of parts) {

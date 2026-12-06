@@ -10,7 +10,7 @@ import {
 
 export const runtime = "nodejs";
 
-const BUILD_ID = "interlocuteurs-mobile-openai-fix-2026-12-06b";
+const BUILD_ID = "interlocuteurs-mobile-safari-bytechunk-2026-12-06c";
 
 async function probePrecision(): Promise<boolean> {
   if (!hasPrecisionBackend()) return false;
