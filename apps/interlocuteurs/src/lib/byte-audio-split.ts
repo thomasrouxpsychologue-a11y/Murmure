@@ -1,9 +1,18 @@
 /**
  * Client-side audio split without Web Audio / ffmpeg.
- * WAV → RIFF PCM (wav-split). MP3 → MPEG frame boundaries.
- * Other compressed formats → raw byte slices (last-resort anti-413).
+ * WAV PCM → RIFF (wav-split). MP3 → MPEG frame boundaries.
+ * Other containers (m4a/ALAC/FLAC/…) must NOT be raw-sliced — they break
+ * OpenAI. Caller keeps them whole (≤ gateway) or decodes via Web Audio.
  */
 
+import {
+  isContainerAudioExt,
+  isIsoBmffHeader,
+  isFlacHeader,
+  isOggHeader,
+  isCafHeader,
+  sniffAudioExt,
+} from "./audio-file";
 import { splitWavBlobToFiles } from "./wav-split";
 
 const MPEG_BITRATE_V1_L3 = [
@@ -110,8 +119,8 @@ export function chunkMp3Bytes(bytes: Uint8Array, maxBytes: number): Uint8Array[]
   const id3End = skipId3v2(bytes);
   const pos = findMpegSync(bytes, id3End);
   if (pos < 0) {
-    // Not parseable — fall back to raw slices.
-    return chunkRawBytes(bytes, maxBytes);
+    // Not parseable — do not raw-slice (would break OpenAI). Keep whole.
+    return [bytes];
   }
 
   const parts: Uint8Array[] = [];
@@ -159,7 +168,7 @@ export function chunkMp3Bytes(bytes: Uint8Array, maxBytes: number): Uint8Array[]
   return parts.length ? parts : [bytes];
 }
 
-/** Naive equal byte slices (m4a / unknown) — better than a gateway 413. */
+/** @deprecated — raw slices break M4A/ALAC/FLAC. Prefer keep-whole. */
 export function chunkRawBytes(bytes: Uint8Array, maxBytes: number): Uint8Array[] {
   if (bytes.length <= maxBytes) return [bytes];
   const budget = Math.max(64 * 1024, maxBytes);
@@ -177,18 +186,35 @@ function extFromName(name: string, fallback: string): string {
 
 function mimeForExt(ext: string): string {
   if (ext === "mp3" || ext === "mpeg") return "audio/mpeg";
-  if (ext === "m4a" || ext === "mp4") return "audio/mp4";
+  if (ext === "m4a" || ext === "mp4" || ext === "alac") return "audio/mp4";
   if (ext === "wav" || ext === "wave") return "audio/wav";
   if (ext === "ogg" || ext === "opus") return "audio/ogg";
   if (ext === "webm") return "audio/webm";
   if (ext === "aac") return "audio/aac";
+  if (ext === "flac") return "audio/flac";
+  if (ext === "caf") return "audio/x-caf";
   return "application/octet-stream";
 }
 
-export type ByteSplitMethod = "wav" | "mp3" | "bytes";
+export type ByteSplitMethod = "wav" | "mp3" | "whole" | "bytes";
+
+function looksLikeContainer(bytes: Uint8Array, name: string, type: string): boolean {
+  const ext = extFromName(name, "");
+  if (isContainerAudioExt(ext)) return true;
+  if (/m4a|mp4|aac|alac|flac|ogg|opus|webm|caf/i.test(type)) return true;
+  const sniffed = sniffAudioExt(bytes);
+  if (sniffed && sniffed !== "wav" && sniffed !== "mp3") return true;
+  return (
+    isIsoBmffHeader(bytes) ||
+    isFlacHeader(bytes) ||
+    isOggHeader(bytes) ||
+    isCafHeader(bytes)
+  );
+}
 
 /**
  * Split any Plaud-ish blob under `maxBytes` without Web Audio.
+ * M4A/ALAC/FLAC/… → returned as a single whole file (never raw-sliced).
  */
 export async function splitAudioBlobWithoutWebAudio(
   blob: Blob,
@@ -228,16 +254,23 @@ export async function splitAudioBlobWithoutWebAudio(
     (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||
     (bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0);
 
-  const chunks = looksMp3
-    ? chunkMp3Bytes(bytes, budget)
-    : chunkRawBytes(bytes, budget);
-  const outExt = looksMp3 ? "mp3" : ext === "bin" ? "mp3" : ext;
+  if (looksMp3 && !looksLikeContainer(bytes, name, type)) {
+    const chunks = chunkMp3Bytes(bytes, budget);
+    const parts = chunks.map(
+      (c, i) =>
+        new File([c], `part-${String(i + 1).padStart(3, "0")}.mp3`, {
+          type: "audio/mpeg",
+        }),
+    );
+    return { parts, method: "mp3" };
+  }
+
+  // Container formats: never raw-byte-split (breaks OpenAI). Keep whole;
+  // caller / ensureGatewayParts must Web-Audio decode if over gateway.
+  const outExt =
+    sniffAudioExt(bytes) ||
+    (ext !== "bin" ? ext : "m4a");
   const mime = mimeForExt(outExt);
-  const parts = chunks.map(
-    (c, i) =>
-      new File([c], `part-${String(i + 1).padStart(3, "0")}.${outExt}`, {
-        type: mime,
-      }),
-  );
-  return { parts, method: looksMp3 ? "mp3" : "bytes" };
+  const whole = new File([bytes], name || `audio.${outExt}`, { type: mime });
+  return { parts: [whole], method: "whole" };
 }

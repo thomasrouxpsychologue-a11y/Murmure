@@ -96,10 +96,10 @@ export function DiarizeApp({ surface }: Props) {
             </h1>
             <p className="lede">
               {isMobile
-                ? "Importez un MP3 ou WAV Plaud depuis Fichiers. Diarisation OpenAI, texte seul — puis enregistrez pour l’étape 2."
+                ? "Importez un audio Plaud depuis Fichiers (WAV, MP3, M4A, ALAC, FLAC…). Diarisation OpenAI, texte seul — puis enregistrez pour l’étape 2."
                 : precisionUp
-                  ? "Glissez un export Plaud. Pipeline pyannote + Whisper — ou OpenAI en secours."
-                  : "Glissez un export Plaud. OpenAI actif maintenant ; le chemin précision (pyannote) est prêt à être paramétré plus tard."}
+                  ? "Glissez un export Plaud (tous formats audio courants). Pipeline pyannote + Whisper — ou OpenAI en secours."
+                  : "Glissez un export Plaud (WAV, MP3, M4A, ALAC, FLAC…). OpenAI actif ; le chemin précision (pyannote) se configure plus tard."}
             </p>
           </div>
 
@@ -132,11 +132,11 @@ export function DiarizeApp({ surface }: Props) {
                   }
             }
           >
-            <p className="drop-title">Import Plaud (MP3 / WAV)</p>
+            <p className="drop-title">Import Plaud (audio)</p>
             <p className="drop-hint">
               {isMobile
-                ? "Choisissez un MP3 ou WAV exporté depuis Plaud Note. Les fichiers sans type MIME (iOS) sont détectés automatiquement."
-                : "Glissez-déposez un MP3 ou WAV exporté depuis Plaud Note Pro. Les fichiers .wave / sans extension / octet-stream sont acceptés s’ils sont valides."}
+                ? "Choisissez un export Plaud (WAV, MP3, M4A, AAC, ALAC, FLAC, OGG, CAF, WEBM…). Sans type MIME (iOS) : détection automatique + conversion serveur."
+                : "Glissez-déposez un export Plaud Note Pro (tous formats audio courants). .wave / sans extension / octet-stream : détection automatique."}
             </p>
             <p className="plaud-badge" role="note">
               Étape 1 · Plaud → texte
@@ -259,8 +259,8 @@ export function DiarizeApp({ surface }: Props) {
                         ? "OpenAI indisponible"
                         : "Import indisponible"
                       : isMobile
-                        ? "Importer MP3 / WAV Plaud"
-                        : "Choisir MP3 ou WAV Plaud"}
+                        ? "Importer audio Plaud"
+                        : "Choisir un fichier audio"}
                 <input
                   ref={inputRef}
                   className="file-input"

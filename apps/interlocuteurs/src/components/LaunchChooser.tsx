@@ -39,7 +39,7 @@ export function LaunchChooser() {
           <p className="brand">Interlocuteurs</p>
           <h1 className="headline">Étape 1 · Plaud → texte</h1>
           <p className="lede">
-            Importez un export <strong>Plaud Note (MP3 / WAV)</strong>, obtenez
+            Importez un export <strong>Plaud Note</strong> (WAV, MP3, M4A, ALAC, FLAC…), obtenez
             une narration diarisée, puis enregistrez le texte pour l’étape 2
             (Murmure).
           </p>

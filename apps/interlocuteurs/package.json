@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start -p 3010",
     "lint": "eslint",
-    "smoke:byte-chunk": "node scripts/smoke-byte-chunk.mjs"
+    "smoke:byte-chunk": "node scripts/smoke-byte-chunk.mjs",
+    "smoke:audio-formats": "node scripts/smoke-audio-formats.mjs"
   },
   "dependencies": {
     "next": "15.5.29",

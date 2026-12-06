@@ -6,7 +6,7 @@ export function GET() {
       name: "Interlocuteurs",
       short_name: "Interlocuteurs",
       description:
-        "Étape 1 : import Plaud MP3/WAV → narration diarisée → texte pour Murmure",
+        "Étape 1 : import Plaud (tous formats audio) → narration diarisée → texte pour Murmure",
       start_url: "/mobile",
       display: "standalone",
       orientation: "portrait-primary",

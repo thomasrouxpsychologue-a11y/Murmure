@@ -263,8 +263,11 @@ const PART = Math.floor(1.5 * 1024 * 1024);
   const text = readFileSync(src, "utf8");
   assert.match(text, /chunkMp3Bytes/);
   assert.match(text, /splitAudioBlobWithoutWebAudio/);
+  assert.match(text, /method: "whole"/);
   assert.doesNotMatch(text, /découpage serveur/);
-  console.log("ok source contains Safari byte-split helpers");
+  // Must not raw-slice containers for OpenAI
+  assert.match(text, /never raw-byte-split|Never raw|never raw-sliced/i);
+  console.log("ok source contains Safari byte-split helpers + whole containers");
 }
 
 {
@@ -278,9 +281,29 @@ const PART = Math.floor(1.5 * 1024 * 1024);
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-mobile-phone-atoz-2026-12-06f/);
+  assert.match(status, /interlocuteurs-mobile-formats-2026-12-06g/);
   assert.match(status, /setupHint = openaiReady/);
-  console.log("ok status build + OpenAI-only setupHint");
+  assert.match(status, /ffmpegReady/);
+  console.log("ok status build + OpenAI-only setupHint + ffmpeg");
+}
+
+{
+  const openai = readFileSync(join(root, "src/lib/openai.ts"), "utf8");
+  assert.match(openai, /normalizeToPcmWav16k/);
+  assert.match(openai, /needsOpenAiNormalize/);
+  assert.doesNotMatch(
+    openai,
+    /Réexportez en MP3 ou WAV PCM depuis Plaud/,
+  );
+  const plaud = readFileSync(join(root, "src/lib/plaud-audio.ts"), "utf8");
+  assert.match(plaud, /PLAUD_FILE_ACCEPT/);
+  assert.match(plaud, /\.flac/);
+  assert.match(plaud, /\.m4a/);
+  assert.match(plaud, /\.alac/);
+  const audioFile = readFileSync(join(root, "src/lib/audio-file.ts"), "utf8");
+  assert.match(audioFile, /sniffAudioExt/);
+  assert.match(audioFile, /isIsoBmffHeader/);
+  console.log("ok format sniff + ffmpeg normalize wiring");
 }
 
 {
