@@ -108,7 +108,7 @@ export function chunkMp3Bytes(bytes: Uint8Array, maxBytes: number): Uint8Array[]
   if (bytes.length <= maxBytes) return [bytes];
 
   const id3End = skipId3v2(bytes);
-  let pos = findMpegSync(bytes, id3End);
+  const pos = findMpegSync(bytes, id3End);
   if (pos < 0) {
     // Not parseable — fall back to raw slices.
     return chunkRawBytes(bytes, maxBytes);
