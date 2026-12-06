@@ -1,8 +1,8 @@
 /**
  * Client-side audio split without Web Audio / ffmpeg.
- * WAV PCM → RIFF (wav-split). MP3 → MPEG frame boundaries.
- * Other containers (m4a/ALAC/FLAC/…) must NOT be raw-sliced — they break
- * OpenAI. Caller keeps them whole (≤ gateway) or decodes via Web Audio.
+ * WAV PCM → RIFF (wav-split).
+ * MP3 / M4A / ALAC / FLAC / … → keep whole (never frame/byte-slice).
+ * Caller decodes via Web Audio → PCM WAV, or uploads whole for server ffmpeg.
  */
 
 import {
@@ -110,8 +110,10 @@ export function findMpegSync(bytes: Uint8Array, from: number): number {
 }
 
 /**
- * Split MP3 on frame boundaries under `maxBytes`.
- * First part keeps any leading ID3v2 tag.
+ * @deprecated Do not use for OpenAI upload — mid-file MPEG slices lose
+ * headers / Xing and produce « cannot read » or garbage ASR.
+ * Kept for smoke regression of the parser only; production keeps MP3 whole
+ * then decode→WAV (Web Audio) or server ffmpeg.
  */
 export function chunkMp3Bytes(bytes: Uint8Array, maxBytes: number): Uint8Array[] {
   if (bytes.length <= maxBytes) return [bytes];
@@ -119,12 +121,11 @@ export function chunkMp3Bytes(bytes: Uint8Array, maxBytes: number): Uint8Array[]
   const id3End = skipId3v2(bytes);
   const pos = findMpegSync(bytes, id3End);
   if (pos < 0) {
-    // Not parseable — do not raw-slice (would break OpenAI). Keep whole.
     return [bytes];
   }
 
   const parts: Uint8Array[] = [];
-  let partStart = 0; // include ID3 only in the first part
+  let partStart = 0;
   let cursor = pos;
 
   while (cursor < bytes.length) {
@@ -142,7 +143,6 @@ export function chunkMp3Bytes(bytes: Uint8Array, maxBytes: number): Uint8Array[]
 
     const wouldEnd = cursor + frameLen;
     const currentSize = wouldEnd - partStart;
-    // Start a new part before exceeding budget (keep ≥1 frame per part).
     if (
       currentSize > maxBytes &&
       cursor > partStart &&
@@ -154,7 +154,6 @@ export function chunkMp3Bytes(bytes: Uint8Array, maxBytes: number): Uint8Array[]
 
     cursor += frameLen;
 
-    // If a single frame somehow exceeds budget, emit it alone.
     if (cursor - partStart > maxBytes) {
       parts.push(bytes.subarray(partStart, cursor));
       partStart = cursor;
@@ -213,22 +212,27 @@ function looksLikeContainer(bytes: Uint8Array, name: string, type: string): bool
 }
 
 /**
- * Split any Plaud-ish blob under `maxBytes` without Web Audio.
- * M4A/ALAC/FLAC/… → returned as a single whole file (never raw-sliced).
+ * Split without Web Audio: WAV → RIFF plan; everything else (incl. MP3) → whole.
+ * Never MPEG-frame-slice for upload — that path destroyed Plaud MP3 quality.
  */
 export async function splitAudioBlobWithoutWebAudio(
   blob: Blob,
   maxBytes: number,
   fileName: string,
-): Promise<{ parts: File[]; method: ByteSplitMethod }> {
+): Promise<{ parts: File[]; method: ByteSplitMethod; startsSec?: number[]; overlapSec?: number }> {
   const budget = Math.max(256 * 1024, maxBytes);
   const name = fileName || (blob instanceof File ? blob.name : "audio");
   const type = blob.type || "";
   const ext = extFromName(name, isMp3NameOrType(name, type) ? "mp3" : "bin");
 
   if (isWavNameOrType(name, type)) {
-    const parts = await splitWavBlobToFiles(blob, budget);
-    return { parts, method: "wav" };
+    const split = await splitWavBlobToFiles(blob, budget);
+    return {
+      parts: split.parts,
+      method: "wav",
+      startsSec: split.startsSec,
+      overlapSec: split.overlapSec,
+    };
   }
 
   const bytes = new Uint8Array(await blob.arrayBuffer());
@@ -245,32 +249,32 @@ export async function splitAudioBlobWithoutWebAudio(
     bytes[10] === 0x56 &&
     bytes[11] === 0x45
   ) {
-    const parts = await splitWavBlobToFiles(blob, budget);
-    return { parts, method: "wav" };
+    const split = await splitWavBlobToFiles(blob, budget);
+    return {
+      parts: split.parts,
+      method: "wav",
+      startsSec: split.startsSec,
+      overlapSec: split.overlapSec,
+    };
   }
 
+  // MP3 and all other containers: keep whole (caller decodes or server ffmpeg).
   const looksMp3 =
     isMp3NameOrType(name, type) ||
     (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||
     (bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0);
 
-  if (looksMp3 && !looksLikeContainer(bytes, name, type)) {
-    const chunks = chunkMp3Bytes(bytes, budget);
-    const parts = chunks.map(
-      (c, i) =>
-        new File([c], `part-${String(i + 1).padStart(3, "0")}.mp3`, {
-          type: "audio/mpeg",
-        }),
-    );
-    return { parts, method: "mp3" };
-  }
-
-  // Container formats: never raw-byte-split (breaks OpenAI). Keep whole;
-  // caller / ensureGatewayParts must Web-Audio decode if over gateway.
-  const outExt =
-    sniffAudioExt(bytes) ||
-    (ext !== "bin" ? ext : "m4a");
+  const outExt = looksMp3
+    ? "mp3"
+    : sniffAudioExt(bytes) ||
+      (looksLikeContainer(bytes, name, type)
+        ? ext !== "bin"
+          ? ext
+          : "m4a"
+        : ext !== "bin"
+          ? ext
+          : "mp3");
   const mime = mimeForExt(outExt);
   const whole = new File([bytes], name || `audio.${outExt}`, { type: mime });
-  return { parts: [whole], method: "whole" };
+  return { parts: [whole], method: "whole", startsSec: [0], overlapSec: 0 };
 }

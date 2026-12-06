@@ -5,6 +5,7 @@ import {
   sniffAudioExt,
 } from "./audio-file";
 import {
+  CHUNK_OVERLAP_SECONDS,
   CHUNK_PART_BYTES,
   CHUNK_RETRY_BYTES,
   CLIENT_CHUNK_BYTES,
@@ -20,6 +21,7 @@ import { splitAudioBlobWithoutWebAudio } from "./byte-audio-split";
 import { splitWavBlobToFiles } from "./wav-split";
 
 export {
+  CHUNK_OVERLAP_SECONDS,
   CHUNK_PART_BYTES,
   CHUNK_RETRY_BYTES,
   CLIENT_CHUNK_BYTES,
@@ -134,7 +136,7 @@ function mixdownResampleTo16k(
   return out;
 }
 
-/** MP3/M4A/ogg/webm/… — Safari must not decode long MP3 via Web Audio (OOM). */
+/** MP3/M4A/ogg/webm/… — compressed containers. */
 export function isLikelyCompressedAudio(name: string, type: string): boolean {
   return (
     /\.(mp3|mpeg|m4a|mp4|aac|alac|ogg|opus|webm|flac|caf)$/i.test(name) ||
@@ -142,14 +144,15 @@ export function isLikelyCompressedAudio(name: string, type: string): boolean {
   );
 }
 
-/** Containers that cannot be frame/byte-split safely (need decode or whole upload). */
+/** Containers that must be decoded (never frame/byte-split). Includes MP3. */
 export function isUnsplittableContainer(name: string, type: string): boolean {
   const ext = (name.match(/\.([a-z0-9]{1,5})$/i)?.[1] || "").toLowerCase();
+  if (ext === "mp3" || ext === "mpeg") return true;
   if (isContainerAudioExt(ext)) return true;
-  return /m4a|mp4|aac|alac|flac|ogg|opus|webm|caf/i.test(type);
+  return /mpeg|mp3|m4a|mp4|aac|alac|flac|ogg|opus|webm|caf/i.test(type);
 }
 
-/** Split whenever the file is larger than one safe piece (~2 Mo). */
+/** Split whenever the file is larger than one safe piece. */
 export async function shouldClientSplit(blob: Blob): Promise<boolean> {
   return blob.size > SPLIT_THRESHOLD_BYTES;
 }
@@ -158,27 +161,20 @@ export type ClientChunkResult = {
   parts: File[];
   chunked: boolean;
   method: "none" | "wav" | "webaudio" | "mp3" | "bytes" | "whole";
+  /** Absolute start (sec) of each part in the original timeline. */
+  partStartsSec: number[];
+  /** Overlap seconds between consecutive parts (0 if none). */
+  overlapSec: number;
 };
 
 /**
- * Prefer byte/frame split (no decode).
- * Required on Safari / WebKit; also on phone UA to avoid Web Audio OOM
- * on long Plaud MP3s (Chrome Android / in-app browsers).
- */
-function preferByteSplit(): boolean {
-  if (isAppleWebKit()) return true;
-  if (typeof navigator === "undefined") return false;
-  const ua = navigator.userAgent || "";
-  return /Android|Mobile|iPhone|iPad|iPod/i.test(ua);
-}
-
-/**
- * Decode compressed audio (mp3/m4a/…) via Web Audio, emit ~partBytes WAV
- * slices at 16 kHz mono (Whisper-friendly, Safari-safer than native rate).
+ * Decode compressed audio (mp3/m4a/…) via Web Audio → PCM WAV 16 kHz mono
+ * with optional overlap. Never uploads raw MPEG frame slices.
  */
 async function splitViaWebAudio(
   blob: Blob,
   partBytes: number,
+  overlapSec: number = CHUNK_OVERLAP_SECONDS,
 ): Promise<ClientChunkResult> {
   const AudioCtx =
     typeof window !== "undefined"
@@ -198,70 +194,76 @@ async function splitViaWebAudio(
       audio = await ctx.decodeAudioData(raw.slice(0));
     } catch {
       throw new Error(
-        "Impossible de décoder cet audio pour le découpage. Réessayez avec un autre fichier, ou un export plus court.",
+        "Impossible de décoder ce fichier audio (MP3/M4A…). Exportez en WAV mono 16 kHz depuis Plaud, puis réimportez.",
       );
     }
 
-    // Bytes of PCM at 16 kHz mono 16-bit → samples per part.
+    // Cap by byte budget AND wall-clock so each part stays gateway-safe.
     const maxOutSamples = Math.max(
-      TARGET_RATE, // ≥ 1 s
+      TARGET_RATE,
       Math.floor((partBytes - 44) / 2),
     );
-    // Also cap by wall-clock so a part stays Whisper-friendly.
     const maxByTime = Math.floor(
-      Math.min(SEGMENT_SECONDS, 90) * TARGET_RATE,
+      Math.min(SEGMENT_SECONDS, 120) * TARGET_RATE,
     );
     const windowOut = Math.min(maxOutSamples, maxByTime);
 
-    // Source-sample step corresponding to windowOut at 16 kHz.
     const srcWindow = Math.max(
       audio.sampleRate,
       Math.round((windowOut * audio.sampleRate) / TARGET_RATE),
     );
+    const overlapSrc = Math.max(
+      0,
+      Math.min(
+        Math.round(overlapSec * audio.sampleRate),
+        Math.floor(srcWindow / 2),
+      ),
+    );
+    const step = Math.max(audio.sampleRate, srcWindow - overlapSrc);
+    const effectiveOverlap =
+      overlapSrc > 0 && step < srcWindow
+        ? overlapSrc / audio.sampleRate
+        : 0;
 
     const parts: File[] = [];
-    for (let start = 0; start < audio.length; start += srcWindow) {
+    const partStartsSec: number[] = [];
+
+    for (let start = 0; start < audio.length; start += step) {
       const end = Math.min(audio.length, start + srcWindow);
       const pcm = mixdownResampleTo16k(audio, start, end);
-      const wav = encodeMonoPcmWav(pcm, TARGET_RATE);
-      // If a slice still exceeds budget (edge), split further by samples.
-      if (wav.size > partBytes && pcm.length > TARGET_RATE) {
-        const subBudget = Math.max(
-          TARGET_RATE,
-          Math.floor((partBytes - 44) / 2),
-        );
-        for (let s = 0; s < pcm.length; s += subBudget) {
-          const slice = pcm.subarray(s, Math.min(pcm.length, s + subBudget));
-          const sub = encodeMonoPcmWav(slice, TARGET_RATE);
-          parts.push(
-            new File([sub], `part-${String(parts.length + 1).padStart(3, "0")}.wav`, {
-              type: "audio/wav",
-            }),
-          );
-        }
-      } else {
+      // If still over budget (edge), emit sequential non-overlapping PCM slices.
+      const pcmBudget = Math.max(
+        TARGET_RATE,
+        Math.floor((partBytes - 44) / 2),
+      );
+      for (let s = 0; s < pcm.length; s += pcmBudget) {
+        const slice = pcm.subarray(s, Math.min(pcm.length, s + pcmBudget));
+        const wav = encodeMonoPcmWav(slice, TARGET_RATE);
         parts.push(
-          new File([wav], `part-${String(parts.length + 1).padStart(3, "0")}.wav`, {
-            type: "audio/wav",
-          }),
+          new File(
+            [wav],
+            `part-${String(parts.length + 1).padStart(3, "0")}.wav`,
+            { type: "audio/wav" },
+          ),
         );
+        partStartsSec.push(start / audio.sampleRate + s / TARGET_RATE);
+        // Only the first slice of a window keeps the designed overlap; further
+        // emergency slices are contiguous (no extra overlap).
+        if (pcm.length <= pcmBudget) break;
       }
+      if (end >= audio.length) break;
     }
 
     if (!parts.length) {
       throw new Error("Découpage : aucune partie produite.");
     }
-    // Renumber after possible sub-splits.
-    const numbered = parts.map(
-      (f, i) =>
-        new File([f], `part-${String(i + 1).padStart(3, "0")}.wav`, {
-          type: "audio/wav",
-        }),
-    );
+
     return {
-      parts: numbered,
-      chunked: numbered.length > 1,
+      parts,
+      chunked: parts.length > 1,
       method: "webaudio",
+      partStartsSec,
+      overlapSec: parts.length > 1 ? effectiveOverlap : 0,
     };
   } finally {
     void ctx.close().catch(() => undefined);
@@ -269,17 +271,18 @@ async function splitViaWebAudio(
 }
 
 /**
- * Découpe systématiquement dès que le fichier dépasse une part (~2 Mo).
- * WAV PCM → découpe RIFF ; MP3 → frame split ; M4A/ALAC/FLAC/… → whole if
- * under gateway, else Web Audio → WAV 16 kHz (never raw byte slices).
- * `force: true` (retry 413) réduit encore la taille de part si besoin.
+ * Découpe dès que le fichier dépasse une part.
+ * WAV PCM → découpe RIFF (avec overlap).
+ * MP3/M4A/… → Web Audio → WAV 16 kHz mono (jamais de découpe brute MP3).
+ * Si décodage impossible et fichier ≤ passerelle → envoi entier (ffmpeg serveur).
  */
 export async function prepareClientWhisperParts(
   blob: Blob,
   fileName?: string,
-  opts?: { force?: boolean; partBytes?: number },
+  opts?: { force?: boolean; partBytes?: number; overlapSec?: number },
 ): Promise<ClientChunkResult> {
   const force = Boolean(opts?.force);
+  const overlapSec = opts?.overlapSec ?? CHUNK_OVERLAP_SECONDS;
   let partBytes = Math.max(
     1024 * 1024,
     Math.min(opts?.partBytes ?? CHUNK_PART_BYTES, WHISPER_MAX_BYTES),
@@ -293,23 +296,38 @@ export async function prepareClientWhisperParts(
           type: type || "application/octet-stream",
         });
 
-  // One shot only when already smaller than (or equal to) a safe part.
   if (blob.size <= partBytes && !force) {
-    return { parts: [asFile()], chunked: false, method: "none" };
+    return {
+      parts: [asFile()],
+      chunked: false,
+      method: "none",
+      partStartsSec: [0],
+      overlapSec: 0,
+    };
   }
 
-  // Force after 413: shrink budget so we actually get ≥ 2 parts.
   if (force && blob.size <= partBytes) {
     if (blob.size <= 1024 * 1024) {
-      return { parts: [asFile()], chunked: false, method: "none" };
+      return {
+        parts: [asFile()],
+        chunked: false,
+        method: "none",
+        partStartsSec: [0],
+        overlapSec: 0,
+      };
     }
     partBytes = Math.max(1024 * 1024, Math.floor(blob.size / 2));
   } else if (blob.size <= partBytes) {
-    return { parts: [asFile()], chunked: false, method: "none" };
+    return {
+      parts: [asFile()],
+      chunked: false,
+      method: "none",
+      partStartsSec: [0],
+      overlapSec: 0,
+    };
   }
 
   const compressed = isLikelyCompressedAudio(name, type);
-  // Never treat MP3/M4A as WAV even if sniff fails oddly — use Web Audio.
   const looksWav =
     !compressed &&
     (/\.wa(?:v|ve)$/i.test(name) ||
@@ -317,8 +335,14 @@ export async function prepareClientWhisperParts(
       (await blobLooksLikeWav(blob)));
 
   if (looksWav) {
-    const parts = await splitWavBlobToFiles(blob, partBytes);
-    return { parts, chunked: parts.length > 1, method: "wav" };
+    const split = await splitWavBlobToFiles(blob, partBytes, overlapSec);
+    return {
+      parts: split.parts,
+      chunked: split.parts.length > 1,
+      method: "wav",
+      partStartsSec: split.startsSec,
+      overlapSec: split.overlapSec,
+    };
   }
 
   let sniffedExt = "";
@@ -328,55 +352,79 @@ export async function prepareClientWhisperParts(
   } catch {
     sniffedExt = "";
   }
+  const looksMp3 =
+    sniffedExt === "mp3" ||
+    /\.(mp3|mpeg)$/i.test(name) ||
+    /mpeg|mp3/i.test(type);
   const unsplittable =
+    looksMp3 ||
     isUnsplittableContainer(name, type) ||
-    (Boolean(sniffedExt) && sniffedExt !== "wav" && sniffedExt !== "mp3");
+    (Boolean(sniffedExt) && sniffedExt !== "wav");
 
-  // Safari: MP3 → MPEG frame split (no Web Audio OOM).
-  // Containers (m4a/ALAC/FLAC…) → never raw-slice; decode→PCM when over budget.
-  const useByteSplit = preferByteSplit() || opts?.force === true;
-  if (useByteSplit && !unsplittable) {
+  // Compressed (incl. MP3): always decode → PCM WAV. Never MPEG frame-slice.
+  if (unsplittable || compressed) {
+    try {
+      return await splitViaWebAudio(blob, partBytes, overlapSec);
+    } catch (decodeErr) {
+      // Under gateway: ship whole file — server ffmpeg → PCM before OpenAI.
+      if (blob.size <= GATEWAY_MAX_BYTES) {
+        return {
+          parts: [asFile()],
+          chunked: false,
+          method: "whole",
+          partStartsSec: [0],
+          overlapSec: 0,
+        };
+      }
+      const tip =
+        looksMp3 || sniffedExt === "mp3"
+          ? "Impossible de décoder ce MP3 sur cet appareil (mémoire). Exportez en WAV mono 16 kHz depuis Plaud, puis réimportez."
+          : decodeErr instanceof Error
+            ? decodeErr.message
+            : "Impossible de découper ce fichier compressé. Exportez en WAV mono 16 kHz depuis Plaud.";
+      throw new Error(tip);
+    }
+  }
+
+  // Fallback (unknown type): try Web Audio, then keep-whole / WAV helpers.
+  try {
+    return await splitViaWebAudio(blob, partBytes, overlapSec);
+  } catch {
     const split = await splitAudioBlobWithoutWebAudio(blob, partBytes, name);
     if (
       split.method === "whole" &&
       split.parts[0] &&
-      split.parts[0].size > partBytes
+      split.parts[0].size > GATEWAY_MAX_BYTES
     ) {
-      // Container returned whole but still over budget → must decode.
-      try {
-        return await splitViaWebAudio(blob, partBytes);
-      } catch {
-        throw new Error(
-          "Fichier compressé trop volumineux pour le découpage local. Réessayez avec un export plus court, ou WAV/MP3.",
-        );
-      }
-    }
-    return {
-      parts: split.parts,
-      chunked: split.parts.length > 1,
-      method: split.method,
-    };
-  }
-
-  // Unsplittable over budget (or desktop): Web Audio → PCM WAV parts.
-  try {
-    return await splitViaWebAudio(blob, partBytes);
-  } catch {
-    const split = await splitAudioBlobWithoutWebAudio(blob, partBytes, name);
-    if (split.method === "whole" && split.parts[0] && split.parts[0].size > GATEWAY_MAX_BYTES) {
       throw new Error(
-        "Impossible de découper ce fichier compressé sous la limite passerelle. Utilisez WAV ou MP3, ou un fichier plus court.",
+        "Impossible de découper ce fichier sous la limite passerelle. Exportez en WAV mono 16 kHz depuis Plaud.",
       );
     }
     if (!split.parts.length) {
       throw new Error(
-        "Impossible de découper cet audio. Réessayez avec WAV, MP3, M4A ou FLAC.",
+        "Impossible de découper cet audio. Réessayez avec WAV ou MP3 Plaud.",
+      );
+    }
+    // MP3 frame-split must never reach OpenAI — convert method note only if wav.
+    if (split.method === "mp3") {
+      throw new Error(
+        "Découpage MP3 brut désactivé (qualité). Exportez en WAV mono 16 kHz, ou réessayez : le décodage local a échoué.",
       );
     }
     return {
       parts: split.parts,
       chunked: split.parts.length > 1,
       method: split.method,
+      partStartsSec: split.parts.map((_, i) => i * SEGMENT_SECONDS),
+      overlapSec: 0,
     };
   }
+}
+
+/** @deprecated — Safari used to prefer byte/frame split; now always decode→WAV. */
+export function preferByteSplit(): boolean {
+  if (isAppleWebKit()) return true;
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  return /Android|Mobile|iPhone|iPad|iPod/i.test(ua);
 }

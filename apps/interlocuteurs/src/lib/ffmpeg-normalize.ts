@@ -66,6 +66,16 @@ function readU16LE(buf: Uint8Array, off: number): number {
   return buf[off]! | (buf[off + 1]! << 8);
 }
 
+function readU32LE(buf: Uint8Array, off: number): number {
+  return (
+    (buf[off]! |
+      (buf[off + 1]! << 8) |
+      (buf[off + 2]! << 16) |
+      (buf[off + 3]! << 24)) >>>
+    0
+  );
+}
+
 /** True when RIFF/WAVE fmt is PCM (1) or WAVE_FORMAT_EXTENSIBLE PCM. */
 export function isPcmWavBytes(bytes: Uint8Array): boolean {
   if (!isRiffWaveHeader(bytes) || bytes.length < 44) return false;
@@ -76,9 +86,20 @@ export function isPcmWavBytes(bytes: Uint8Array): boolean {
   return audioFormat === 1;
 }
 
+/** Already Whisper-optimal: PCM s16le, mono, 16 kHz. */
+export function isTargetPcmWav16kMono(bytes: Uint8Array): boolean {
+  if (!isPcmWavBytes(bytes) || bytes.length < 44) return false;
+  const fmtIdx = findAscii(bytes, "fmt ");
+  if (fmtIdx < 0 || fmtIdx + 16 > bytes.length) return false;
+  const channels = readU16LE(bytes, fmtIdx + 10);
+  const sampleRate = readU32LE(bytes, fmtIdx + 12);
+  return channels === 1 && sampleRate === 16_000;
+}
+
 /**
- * Formats OpenAI already handles well without remux — skip ffmpeg CPU.
- * Exotic WAV / ALAC / FLAC / CAF / float WAV → convert.
+ * Convert unless already PCM WAV mono 16 kHz.
+ * MP3 / M4A / FLAC / stereo or 44.1 kHz WAV → always ffmpeg first
+ * (never ship raw MPEG frame-slices to OpenAI).
  */
 export function needsOpenAiNormalize(
   bytes: Uint8Array,
@@ -86,9 +107,7 @@ export function needsOpenAiNormalize(
   mime: string,
 ): boolean {
   if (!bytes.length) return false;
-  if (isMpegAudioHeader(bytes)) return false;
-  if (isPcmWavBytes(bytes)) return false;
-  // Everything else (float/ADPCM WAV, ftyp/ALAC/M4A, fLaC, OggS, CAF, …).
+  if (isTargetPcmWav16kMono(bytes)) return false;
   void name;
   void mime;
   return true;

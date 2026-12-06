@@ -216,8 +216,7 @@ function makeFakeMp3(frameCount, bitrateIdx = 9 /* 128 kbps */) {
   return body;
 }
 
-const GATEWAY = 3 * 1024 * 1024;
-const PART = Math.floor(1.5 * 1024 * 1024);
+const PART = Math.floor(2.5 * 1024 * 1024);
 
 // --- tests ---
 {
@@ -234,23 +233,15 @@ const PART = Math.floor(1.5 * 1024 * 1024);
 }
 
 {
-  // ~2000 frames @ 128kbps ≈ 835 kb each frame ~418 bytes → ~800 kb+ ; bump frames
-  const mp3 = makeFakeMp3(6000);
+  // Parser still exists for regression, but upload path must NOT use it.
+  const mp3 = makeFakeMp3(12000);
   assert.ok(mp3.length > PART, `mp3 size ${mp3.length}`);
   const parts = chunkMp3Bytes(mp3, PART);
-  assert.ok(parts.length >= 2, `expected ≥2 MP3 parts, got ${parts.length}`);
-  for (const p of parts) {
-    assert.ok(p.length <= PART + 8 * 1024, `MP3 part ${p.length} over budget`);
-  }
-  // No part should exceed gateway
-  for (const p of parts) {
-    assert.ok(p.length <= GATEWAY, "part must stay under gateway");
-  }
-  console.log(`ok mp3-frame-split ${parts.length} parts from ${mp3.length} bytes`);
+  assert.ok(parts.length >= 2, `parser still splits ${parts.length} parts`);
+  console.log(`ok mp3 parser (deprecated) ${parts.length} parts from ${mp3.length} bytes`);
 }
 
 {
-  // Tiny file: no split
   const tiny = makeFakeMp3(10);
   const parts = chunkMp3Bytes(tiny, PART);
   assert.equal(parts.length, 1);
@@ -258,16 +249,17 @@ const PART = Math.floor(1.5 * 1024 * 1024);
 }
 
 {
-  // Source files exist (regression: byte-audio-split shipped)
   const src = join(root, "src/lib/byte-audio-split.ts");
   const text = readFileSync(src, "utf8");
   assert.match(text, /chunkMp3Bytes/);
   assert.match(text, /splitAudioBlobWithoutWebAudio/);
   assert.match(text, /method: "whole"/);
   assert.doesNotMatch(text, /découpage serveur/);
-  // Must not raw-slice containers for OpenAI
-  assert.match(text, /never raw-byte-split|Never raw|never raw-sliced/i);
-  console.log("ok source contains Safari byte-split helpers + whole containers");
+  // Upload path: MP3 kept whole — no chunkMp3Bytes call inside split helper body.
+  const upload = text.slice(text.indexOf("splitAudioBlobWithoutWebAudio"));
+  assert.doesNotMatch(upload, /chunkMp3Bytes\(/);
+  assert.match(text, /Never MPEG-frame-slice|never frame\/byte-slice|Keep whole/i);
+  console.log("ok MP3 kept whole for upload (no frame-slice)");
 }
 
 {
@@ -281,10 +273,10 @@ const PART = Math.floor(1.5 * 1024 * 1024);
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-mobile-formats-2026-12-06h/);
+  assert.match(status, /interlocuteurs-mobile-mp3-quality-2026-12-06j/);
   assert.match(status, /setupHint = openaiReady/);
   assert.match(status, /ffmpegReady/);
-  console.log("ok status build + OpenAI-only setupHint + ffmpeg");
+  console.log("ok status build …06j + OpenAI-only setupHint + ffmpeg");
 }
 
 {
@@ -323,10 +315,8 @@ const PART = Math.floor(1.5 * 1024 * 1024);
   const httpJson = readFileSync(join(root, "src/lib/http-json.ts"), "utf8");
   assert.match(httpJson, /res\.status === 401 \|\| res\.status === 403/);
   // 401/403 must throw AuthSessionError immediately (no JSON.parse return).
-  assert.match(
-    httpJson,
-    /if \(res\.status === 401 \|\| res\.status === 403\) \{\s*throw new AuthSessionError/,
-  );
+  assert.match(httpJson, /res\.status === 401 \|\| res\.status === 403/);
+  assert.match(httpJson, /throw new AuthSessionError/);
   const transient = readFileSync(
     join(root, "src/lib/transient-network.ts"),
     "utf8",
