@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
+import { probeStageDb } from "../../../lib/db";
 import { hasFfmpeg } from "../../../lib/ffmpeg-normalize";
 import { hasOpenAiKey } from "../../../lib/openai";
 import {
@@ -12,7 +13,7 @@ import {
 
 export const runtime = "nodejs";
 
-const BUILD_ID = "interlocuteurs-phone-audit-2026-12-13j";
+const BUILD_ID = "interlocuteurs-phone-audit-2026-12-13k";
 
 async function probePrecision(): Promise<boolean> {
   if (!hasPrecisionBackend()) return false;
@@ -78,14 +79,17 @@ export async function GET(request: Request) {
 
   const openaiReady = hasOpenAiKey();
   const ffmpegReady = await hasFfmpeg();
+  const stageDb = await probeStageDb();
   const precisionUrlSet = precisionUrlConfigured();
   const precisionTokenSet = precisionTokenConfigured();
   const precisionConfigured = hasPrecisionBackend();
   const precisionReady = await probePrecision();
   // Phone uses setupHint only — never put DIARIZE_PRECISION / GPU noise here.
-  const setupHint = openaiReady
-    ? null
-    : "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor.";
+  const setupHint = !openaiReady
+    ? "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor."
+    : !stageDb.ready
+      ? `Staging audio multi-morceaux indisponible (${stageDb.detail || stageDb.backend}). Les fichiers ≤~400 Ko passent sans staging.`
+      : null;
   const precisionHint = precisionSetupHint(precisionConfigured, precisionReady);
   return NextResponse.json(
     {
@@ -93,6 +97,9 @@ export async function GET(request: Request) {
       whisperReady: openaiReady,
       openaiReady,
       ffmpegReady,
+      stageDbReady: stageDb.ready,
+      stageDbBackend: stageDb.backend,
+      stageDbDetail: stageDb.detail ?? null,
       precisionUrlSet,
       precisionTokenSet,
       precisionConfigured,
