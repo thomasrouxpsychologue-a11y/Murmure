@@ -93,7 +93,7 @@ function resolveFfmpeg() {
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-phone-audit-2026-12-13i/);
+  assert.match(status, /interlocuteurs-phone-audit-2026-12-13j/);
   console.log("ok chip …12-13h");
 }
 

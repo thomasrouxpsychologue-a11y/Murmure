@@ -75,6 +75,7 @@ async function main() {
   assert.ok(gone, "clear must remove staging");
 
   console.log("ok runtime stage ownership + caps");
+  process.exit(0);
 }
 
 main().catch((err) => {
