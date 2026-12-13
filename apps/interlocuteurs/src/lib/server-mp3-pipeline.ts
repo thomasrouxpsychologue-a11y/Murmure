@@ -437,7 +437,7 @@ export async function diarizeCompressedAudioBuffer(opts: {
   );
   if (!raw.length) {
     throw new Error(
-      "Aucun segment locuteur détecté après conversion audio (ffmpeg).",
+      "OpenAI n’a détecté aucune parole (fichier trop court, silence, ou séance trop bruitée). Réessayez avec un enregistrement plus long, ou exportez en WAV depuis Plaud.",
     );
   }
 
