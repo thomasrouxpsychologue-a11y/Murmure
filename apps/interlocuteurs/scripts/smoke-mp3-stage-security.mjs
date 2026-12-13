@@ -22,7 +22,9 @@ const root = join(__dirname, "..");
   assert.match(pipe, /meta\.sub !== sub/);
   assert.match(pipe, /appartient à une autre session/);
   assert.match(pipe, /Quota disque staging/);
-  console.log("ok static caps + owner checks in source");
+  assert.match(pipe, /In-process staging only|const stages = new Map/);
+  assert.doesNotMatch(pipe, /fs\.writeFile|from \"node:fs\"|tmpdir\(/);
+  console.log("ok static caps + owner checks + in-memory staging");
 }
 
 {
@@ -42,8 +44,8 @@ const root = join(__dirname, "..");
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-anti413-512k-2026-12-13b/);
-  console.log("ok chip …12-13b");
+  assert.match(status, /interlocuteurs-zero413-192k-2026-12-13d/);
+  console.log("ok chip …12-13d");
 }
 
 {

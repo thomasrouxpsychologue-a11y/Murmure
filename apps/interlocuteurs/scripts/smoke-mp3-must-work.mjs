@@ -45,20 +45,19 @@ function resolveFfmpeg() {
 
 {
   const client = readFileSync(join(root, "src/lib/client-audio-chunk.ts"), "utf8");
-  assert.match(client, /server-mp3/);
+  assert.match(client, /splitViaWebAudio/);
   assert.match(client, /preferServerMp3Pipeline/);
-  assert.match(client, /splitOpaqueForServerReassembly/);
+  assert.match(client, /encodeMonoPcmWav/);
   // Must not call chunkMp3Bytes from the upload prepare path.
   assert.doesNotMatch(client, /chunkMp3Bytes\(/);
-  console.log("ok client: server-mp3 pipeline, no MPEG frame-slice upload");
+  console.log("ok client: WebAudio → PCM WAV, no MPEG frame-slice upload");
 }
 
 {
   const chunks = readFileSync(join(root, "src/lib/diarize-chunks.ts"), "utf8");
   assert.match(chunks, /diarizeServerMp3Parts/);
-  assert.match(chunks, /phase/);
-  assert.match(chunks, /server-mp3/);
-  console.log("ok diarize-chunks: staged MP3 upload");
+  assert.match(chunks, /webaudio|method === "server-mp3"/);
+  console.log("ok diarize-chunks: WebAudio primary, legacy stage kept");
 }
 
 {
@@ -106,8 +105,8 @@ function resolveFfmpeg() {
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-anti413-512k-2026-12-13b/);
-  console.log("ok build chip …12-13b");
+  assert.match(status, /interlocuteurs-zero413-192k-2026-12-13d/);
+  console.log("ok build chip …12-13d");
 }
 
 {

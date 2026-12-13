@@ -12,7 +12,7 @@ import {
 
 export const runtime = "nodejs";
 
-const BUILD_ID = "interlocuteurs-anti413-512k-2026-12-13b";
+const BUILD_ID = "interlocuteurs-zero413-192k-2026-12-13d";
 
 async function probePrecision(): Promise<boolean> {
   if (!hasPrecisionBackend()) return false;

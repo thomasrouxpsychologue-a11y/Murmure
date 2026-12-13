@@ -1,17 +1,13 @@
 /**
- * Server path for Plaud MP3 (and other compressed audio):
- * stage opaque byte chunks → reassemble → ffmpeg PCM WAV 16 kHz mono →
- * RIFF-split with overlap → OpenAI diarize → stitch.
+ * Server path for Plaud compressed audio (legacy stage/run + single-buffer):
+ * reassembled bytes → ffmpeg PCM WAV 16 kHz mono → RIFF-split → OpenAI.
  *
- * Never trusts client-only decode; never sends raw MPEG frame-slices to OpenAI.
- *
- * Security: staging is bound to the signed-in viewer (`sub`), capped in
- * bytes/parts, short TTL, cleaned on run complete/fail.
+ * Staging is IN-MEMORY (Map), never disk. Published Cursor apps are
+ * multi-instance with ephemeral /tmp — cross-request disk staging fails live.
+ * Prefer client WebAudio → small WAV POSTs; staging remains for rare same-instance
+ * fallbacks and tests only.
  */
 
-import { promises as fs } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import {
   CHUNK_OVERLAP_SECONDS,
   GATEWAY_MAX_BYTES,
@@ -27,24 +23,19 @@ import {
 import { whisperTranscribeDiarized } from "./openai";
 import { planWavChunks } from "./wav-split";
 
-const STAGE_ROOT = join(tmpdir(), "interlocuteurs-mp3-stage");
-
 /**
  * SECURITY HARD CAPS — staged compressed audio (Plaud MP3/M4A/…).
  * NEVER allow 400 parts or ~1 GB staging. Literals duplicated in the route.
- * - total bytes ≤ 83886080 (80 Mo) — long Plaud sessions at ~128 kbps
- * - parts ≤ 160 (512 KiB gateway → need more parts than the old 40×3 Mo scheme)
+ * - total bytes ≤ 83886080 (80 Mo)
+ * - parts ≤ 160 (512 KiB gateway)
  * - part ≤ GATEWAY (512 KiB)
- * - uploads per viewer ≤ 2
+ * - uploads per viewer ≤ 4
  * - TTL 10 minutes
- * - path always includes sanitized identity.sub
  */
 export const STAGE_MAX_TOTAL_BYTES = 80 * 1024 * 1024; // 83886080
-export const STAGE_MAX_PARTS = 160; // hard ceiling — not 400 / not unbounded
+export const STAGE_MAX_PARTS = 160;
 export const STAGE_MAX_PART_BYTES = GATEWAY_MAX_BYTES; // ≤ 512 * 1024
-/** Short TTL — incomplete uploads vanish quickly (not 30 minutes). */
 export const STAGE_TTL_MS = 10 * 60 * 1000;
-/** Concurrent in-flight uploadIds per viewer. */
 export const STAGE_MAX_UPLOADS_PER_VIEWER = 4;
 
 type StageMeta = {
@@ -52,10 +43,17 @@ type StageMeta = {
   sub: string;
   createdAt: number;
   bytesSoFar: number;
-  /** Original container name (audio.m4a, audio.flac…) for ffmpeg sniff fallback. */
   name?: string;
   mime?: string;
+  parts: Map<number, Uint8Array>;
 };
+
+/** In-process staging only — never writeFile / never /tmp. */
+const stages = new Map<string, StageMeta>();
+
+function stageKey(sub: string, uploadId: string): string {
+  return `${safeSubDir(sub)}::${assertUploadId(uploadId)}`;
+}
 
 function safeSubDir(sub: string): string {
   const cleaned = sub.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80);
@@ -70,117 +68,35 @@ function assertUploadId(uploadId: string): string {
   return uploadId;
 }
 
-function viewerRoot(sub: string): string {
-  return join(STAGE_ROOT, safeSubDir(sub));
+function viewerUploadKeys(sub: string): string[] {
+  const prefix = `${safeSubDir(sub)}::`;
+  return [...stages.keys()].filter((k) => k.startsWith(prefix));
 }
 
-function stageDir(sub: string, uploadId: string): string {
-  return join(viewerRoot(sub), assertUploadId(uploadId));
-}
-
-async function ensureDir(path: string): Promise<void> {
-  await fs.mkdir(path, { recursive: true });
-}
-
-async function dirSizeBytes(dir: string): Promise<number> {
-  try {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-    let total = 0;
-    for (const ent of entries) {
-      const p = join(dir, ent.name);
-      if (ent.isDirectory()) {
-        total += await dirSizeBytes(p);
-      } else if (ent.isFile()) {
-        const st = await fs.stat(p);
-        total += st.size;
-      }
-    }
-    return total;
-  } catch {
-    return 0;
+function viewerBytes(sub: string): number {
+  let total = 0;
+  for (const key of viewerUploadKeys(sub)) {
+    total += stages.get(key)?.bytesSoFar ?? 0;
   }
+  return total;
 }
 
-async function countViewerUploads(sub: string): Promise<number> {
-  try {
-    const root = viewerRoot(sub);
-    const entries = await fs.readdir(root, { withFileTypes: true });
-    return entries.filter((e) => e.isDirectory()).length;
-  } catch {
-    return 0;
-  }
-}
-
-async function readMeta(dir: string): Promise<StageMeta | null> {
-  try {
-    return JSON.parse(
-      await fs.readFile(join(dir, "meta.json"), "utf8"),
-    ) as StageMeta;
-  } catch {
-    return null;
-  }
-}
-
-async function writeMeta(dir: string, meta: StageMeta): Promise<void> {
-  await fs.writeFile(join(dir, "meta.json"), JSON.stringify(meta));
-}
-
-/** Best-effort cleanup of stale staging dirs (all viewers). */
+/** Best-effort cleanup of stale staging entries. */
 export async function sweepStaleStages(): Promise<void> {
-  try {
-    await ensureDir(STAGE_ROOT);
-    const viewers = await fs.readdir(STAGE_ROOT, { withFileTypes: true });
-    const now = Date.now();
-    await Promise.all(
-      viewers.map(async (viewer) => {
-        if (!viewer.isDirectory()) return;
-        const vdir = join(STAGE_ROOT, viewer.name);
-        let uploads: { name: string; isDirectory: () => boolean }[];
-        try {
-          uploads = await fs.readdir(vdir, { withFileTypes: true });
-        } catch {
-          return;
-        }
-        await Promise.all(
-          uploads.map(async (ent) => {
-            if (!ent.isDirectory()) return;
-            const dir = join(vdir, ent.name);
-            try {
-              const meta = await readMeta(dir);
-              const st = await fs.stat(dir);
-              const age = now - (meta?.createdAt ?? st.mtimeMs);
-              if (age > STAGE_TTL_MS) {
-                await fs.rm(dir, { recursive: true, force: true });
-              }
-            } catch {
-              /* ignore */
-            }
-          }),
-        );
-        // Drop empty viewer dirs.
-        try {
-          const left = await fs.readdir(vdir);
-          if (!left.length) await fs.rmdir(vdir).catch(() => undefined);
-        } catch {
-          /* ignore */
-        }
-      }),
-    );
-  } catch {
-    /* ignore */
+  const now = Date.now();
+  for (const [key, meta] of stages) {
+    if (now - meta.createdAt > STAGE_TTL_MS) {
+      stages.delete(key);
+    }
   }
 }
 
-/**
- * Assert the signed-in viewer owns this uploadId (or it does not exist yet).
- * Throws FR Error on mismatch.
- */
 export async function assertStageOwner(
   sub: string,
   uploadId: string,
 ): Promise<StageMeta | null> {
-  const dir = stageDir(sub, uploadId);
-  const meta = await readMeta(dir);
+  const key = stageKey(sub, uploadId);
+  const meta = stages.get(key) ?? null;
   if (!meta) return null;
   if (meta.sub !== sub) {
     throw new Error(
@@ -196,7 +112,6 @@ export async function stageAudioChunk(opts: {
   chunkIndex: number;
   chunkTotal: number;
   bytes: Uint8Array;
-  /** Original filename / mime — preserved across opaque chunks for ffmpeg. */
   filename?: string;
   mime?: string;
 }): Promise<{ staged: number; total: number; bytesSoFar: number }> {
@@ -226,8 +141,8 @@ export async function stageAudioChunk(opts: {
   }
 
   await sweepStaleStages();
-  const dir = stageDir(sub, uploadId);
-  let meta = await readMeta(dir);
+  const key = stageKey(sub, uploadId);
+  let meta = stages.get(key);
 
   if (meta && meta.sub !== sub) {
     throw new Error(
@@ -236,44 +151,34 @@ export async function stageAudioChunk(opts: {
   }
 
   if (!meta) {
-    // Drop oldest incomplete uploads so retries never sticky-413 at the cap.
-    let open = await countViewerUploads(sub);
+    let open = viewerUploadKeys(sub).length;
     while (open >= STAGE_MAX_UPLOADS_PER_VIEWER) {
-      const root = viewerRoot(sub);
-      let oldestName: string | null = null;
+      let oldestKey: string | null = null;
       let oldestAt = Number.POSITIVE_INFINITY;
-      try {
-        const entries = await fs.readdir(root, { withFileTypes: true });
-        for (const ent of entries) {
-          if (!ent.isDirectory()) continue;
-          if (ent.name === assertUploadId(uploadId)) continue;
-          const m = await readMeta(join(root, ent.name));
-          const created = m?.createdAt ?? 0;
-          if (created < oldestAt) {
-            oldestAt = created;
-            oldestName = ent.name;
-          }
+      for (const k of viewerUploadKeys(sub)) {
+        if (k === key) continue;
+        const m = stages.get(k);
+        const created = m?.createdAt ?? 0;
+        if (created < oldestAt) {
+          oldestAt = created;
+          oldestKey = k;
         }
-      } catch {
-        break;
       }
-      if (!oldestName) break;
-      await clearStagedAudio(sub, oldestName);
-      open = await countViewerUploads(sub);
+      if (!oldestKey) break;
+      stages.delete(oldestKey);
+      open = viewerUploadKeys(sub).length;
     }
-    open = await countViewerUploads(sub);
+    open = viewerUploadKeys(sub).length;
     if (open >= STAGE_MAX_UPLOADS_PER_VIEWER) {
       throw new Error(
         `Trop d’envois audio en cours (max ${STAGE_MAX_UPLOADS_PER_VIEWER}). Attendez la fin ou réessayez dans une minute.`,
       );
     }
-    const viewerBytes = await dirSizeBytes(viewerRoot(sub));
-    if (viewerBytes + bytes.length > STAGE_MAX_TOTAL_BYTES) {
+    if (viewerBytes(sub) + bytes.length > STAGE_MAX_TOTAL_BYTES) {
       throw new Error(
         `Quota disque staging dépassé (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo). Réimportez un fichier plus court.`,
       );
     }
-    await ensureDir(dir);
     meta = {
       total: chunkTotal,
       sub,
@@ -281,7 +186,9 @@ export async function stageAudioChunk(opts: {
       bytesSoFar: 0,
       name: opts.filename?.trim() || undefined,
       mime: opts.mime?.trim() || undefined,
+      parts: new Map(),
     };
+    stages.set(key, meta);
   } else {
     if (meta.total !== chunkTotal) {
       throw new Error("Nombre de morceaux MP3 incohérent — réimportez.");
@@ -297,30 +204,18 @@ export async function stageAudioChunk(opts: {
     }
   }
 
-  if (meta.bytesSoFar + bytes.length > STAGE_MAX_TOTAL_BYTES) {
+  const replaced = meta.parts.get(chunkIndex)?.length ?? 0;
+  if (meta.bytesSoFar - replaced + bytes.length > STAGE_MAX_TOTAL_BYTES) {
     throw new Error(
       `Fichier MP3 trop volumineux pour l’envoi fragmenté (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo). Exportez un fichier plus court, ou en WAV mono 16 kHz depuis Plaud.`,
     );
   }
 
-  const partPath = join(dir, `${String(chunkIndex).padStart(4, "0")}.part`);
-  // Overwrite same index is OK (retry); adjust bytesSoFar if replacing.
-  let replaced = 0;
-  try {
-    const prev = await fs.stat(partPath);
-    replaced = prev.size;
-  } catch {
-    /* new part */
-  }
-
-  await writeMeta(dir, meta);
-  await fs.writeFile(partPath, bytes);
+  meta.parts.set(chunkIndex, bytes);
   meta.bytesSoFar = Math.max(0, meta.bytesSoFar - replaced) + bytes.length;
   meta.total = chunkTotal;
-  await writeMeta(dir, meta);
 
-  const parts = (await fs.readdir(dir)).filter((n) => n.endsWith(".part"));
-  if (parts.length > STAGE_MAX_PARTS) {
+  if (meta.parts.size > STAGE_MAX_PARTS) {
     await clearStagedAudio(sub, uploadId);
     throw new Error(
       `Trop de morceaux MP3 (max ${STAGE_MAX_PARTS}). Réimportez un fichier plus court.`,
@@ -328,7 +223,7 @@ export async function stageAudioChunk(opts: {
   }
 
   return {
-    staged: parts.length,
+    staged: meta.parts.size,
     total: chunkTotal,
     bytesSoFar: meta.bytesSoFar,
   };
@@ -343,7 +238,6 @@ export async function readStagedAudio(
   filename?: string;
   mime?: string;
 }> {
-  const dir = stageDir(sub, uploadId);
   const meta = await assertStageOwner(sub, uploadId);
   if (!meta) {
     throw new Error(
@@ -357,31 +251,33 @@ export async function readStagedAudio(
     );
   }
 
-  const chunks: Buffer[] = [];
+  const chunks: Uint8Array[] = [];
   let totalBytes = 0;
   for (let i = 0; i < meta.total; i++) {
-    const path = join(dir, `${String(i).padStart(4, "0")}.part`);
-    try {
-      const buf = await fs.readFile(path);
-      totalBytes += buf.length;
-      if (totalBytes > STAGE_MAX_TOTAL_BYTES) {
-        await clearStagedAudio(sub, uploadId);
-        throw new Error(
-          `Fichier MP3 trop volumineux (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo).`,
-        );
-      }
-      chunks.push(buf);
-    } catch (err) {
-      if (err instanceof Error && /trop volumineux|hors limites/i.test(err.message)) {
-        throw err;
-      }
+    const part = meta.parts.get(i);
+    if (!part) {
       throw new Error(
         `Morceau MP3 manquant (${i + 1}/${meta.total}). Réimportez le fichier.`,
       );
     }
+    totalBytes += part.length;
+    if (totalBytes > STAGE_MAX_TOTAL_BYTES) {
+      await clearStagedAudio(sub, uploadId);
+      throw new Error(
+        `Fichier MP3 trop volumineux (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo).`,
+      );
+    }
+    chunks.push(part);
+  }
+
+  const out = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
   }
   return {
-    bytes: new Uint8Array(Buffer.concat(chunks)),
+    bytes: out,
     chunkTotal: meta.total,
     filename: meta.name,
     mime: meta.mime,
@@ -393,15 +289,14 @@ export async function clearStagedAudio(
   uploadId: string,
 ): Promise<void> {
   try {
-    // Only delete under this viewer's tree (path includes safeSubDir(sub)).
-    await fs.rm(stageDir(sub, uploadId), { recursive: true, force: true });
+    stages.delete(stageKey(sub, uploadId));
   } catch {
     /* ignore */
   }
 }
 
 /**
- * ffmpeg → PCM WAV 16 kHz mono when needed, then split under gateway budget.
+ * ffmpeg → PCM WAV 16 kHz mono when needed, then split for OpenAI (not gateway).
  */
 export async function normalizeAndSplitForOpenAi(
   bytes: Uint8Array,
@@ -437,7 +332,6 @@ export async function normalizeAndSplitForOpenAi(
     normalized = true;
   }
 
-  // OpenAI path is server-side — use WAV part budget, NOT the apps gateway cap.
   const budget = OPENAI_WAV_PART_BYTES;
   const plan = planWavChunks(pcm, budget, CHUNK_OVERLAP_SECONDS);
   const parts = plan.chunks.map(
@@ -485,7 +379,7 @@ function stitchOpenAiParts(
 }
 
 /**
- * Full server pipeline for one MP3 (or other compressed) buffer.
+ * Full server pipeline for one compressed buffer (single-request path).
  */
 export async function diarizeCompressedAudioBuffer(opts: {
   bytes: Uint8Array;

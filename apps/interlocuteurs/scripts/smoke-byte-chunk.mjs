@@ -263,20 +263,20 @@ const PART = Math.floor(2.5 * 1024 * 1024);
 }
 
 {
-  // use-diarize must always ensureGatewayParts; MP3 → server ffmpeg
+  // use-diarize must always ensureGatewayParts; compressed → WebAudio WAV slices
   const use = readFileSync(join(root, "src/lib/use-diarize.ts"), "utf8");
   assert.match(use, /ensureGatewayParts/);
   assert.doesNotMatch(use, /safariServer/);
-  assert.match(use, /MP3 → envoi serveur|server ffmpeg|ffmpeg → WAV/i);
-  console.log("ok use-diarize MP3 server ffmpeg path");
+  assert.match(use, /décodage local → morceaux WAV|WebAudio|≤192 Ko/i);
+  console.log("ok use-diarize WebAudio → small WAV path");
 }
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-anti413-512k-2026-12-13b/);
+  assert.match(status, /interlocuteurs-zero413-192k-2026-12-13d/);
   assert.match(status, /setupHint = openaiReady/);
   assert.match(status, /ffmpegReady/);
-  console.log("ok status build …12-13b + OpenAI-only setupHint + ffmpeg");
+  console.log("ok status build …12-13d + OpenAI-only setupHint + ffmpeg");
 }
 
 {
