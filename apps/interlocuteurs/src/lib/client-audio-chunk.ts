@@ -146,6 +146,18 @@ export function isLikelyCompressedAudio(name: string, type: string): boolean {
   );
 }
 
+/** iPhone: slice opaque server-mp3 before full-file copy (picker clears on input reset). */
+export function shouldWebkitOpaqueFastPath(file: File): boolean {
+  if (typeof window === "undefined") return false;
+  if (!isAppleWebKit()) return false;
+  if (file.size <= CLIENT_UPLOAD_BYTES) return false;
+  const name = file.name || "";
+  const type = (file.type || "").split(";")[0]?.trim() || "";
+  if (isLikelyCompressedAudio(name, type)) return true;
+  if (!type || type === "application/octet-stream") return true;
+  return false;
+}
+
 /** Containers that must be decoded (never frame/byte-split). Includes MP3. */
 export function isUnsplittableContainer(name: string, type: string): boolean {
   const ext = (name.match(/\.([a-z0-9]{1,5})$/i)?.[1] || "").toLowerCase();
@@ -247,18 +259,26 @@ function opaqueSliceBudget(partBytes: number): number {
  * Opaque slices without loading the whole Blob into RAM (Safari Plaud OOM).
  * Reads one gateway-sized slice at a time via blob.slice().
  */
+export type ClientChunkProgress = (info: {
+  index: number;
+  total: number;
+}) => void;
+
 async function splitOpaqueForServerReassemblyFromBlob(
   blob: Blob,
   partBytes: number,
   fileName: string,
   mime?: string,
+  onProgress?: ClientChunkProgress,
 ): Promise<ClientChunkResult> {
   const budget = opaqueSliceBudget(partBytes);
   const parts: File[] = [];
   const total = blob.size;
+  const chunkTotal = Math.max(1, Math.ceil(total / budget));
   for (let off = 0; off < total; off += budget) {
     const end = Math.min(total, off + budget);
     const slice = blob.slice(off, end);
+    onProgress?.({ index: parts.length + 1, total: chunkTotal });
     const ab = await slice.arrayBuffer();
     const i = parts.length;
     parts.push(
@@ -268,6 +288,9 @@ async function splitOpaqueForServerReassemblyFromBlob(
         { type: "application/octet-stream" },
       ),
     );
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
   }
   if (!parts.length) {
     const ab = await blob.slice(0).arrayBuffer();
@@ -399,7 +422,12 @@ async function splitViaWebAudio(
 export async function prepareClientWhisperParts(
   blob: Blob,
   fileName?: string,
-  opts?: { force?: boolean; partBytes?: number; overlapSec?: number },
+  opts?: {
+    force?: boolean;
+    partBytes?: number;
+    overlapSec?: number;
+    onProgress?: ClientChunkProgress;
+  },
 ): Promise<ClientChunkResult> {
   const force = Boolean(opts?.force);
   const overlapSec = opts?.overlapSec ?? CHUNK_OVERLAP_SECONDS;
@@ -479,12 +507,14 @@ export async function prepareClientWhisperParts(
           overlapSec: 0,
         };
       }
-      return splitOpaqueForServerReassemblyFromBlob(
+      const opaque = await splitOpaqueForServerReassemblyFromBlob(
         blob,
         partBytes,
         safeName,
         safeMime,
+        opts?.onProgress,
       );
+      return opaque;
     }
     try {
       return await splitViaWebAudio(blob, partBytes, overlapSec);
@@ -503,6 +533,7 @@ export async function prepareClientWhisperParts(
         partBytes,
         safeName,
         safeMime,
+        opts?.onProgress,
       );
     }
   }

@@ -25,7 +25,10 @@ import {
   isAuthSessionError,
   rememberAuthorizeUrl,
 } from "./api-fetch";
-import { prepareClientWhisperParts } from "./client-audio-chunk";
+import {
+  type ClientChunkProgress,
+  prepareClientWhisperParts,
+} from "./client-audio-chunk";
 import { readJsonResponse } from "./http-json";
 import {
   isTransientNetworkError,
@@ -66,10 +69,14 @@ function is413(err: unknown): boolean {
 }
 
 /** Ensure every part fits under the gateway body cap (re-split if needed). */
+const STAGE_POST_TIMEOUT_MS = 90_000;
+const RUN_POST_TIMEOUT_MS = 280_000;
+
 export async function ensureGatewayParts(
   blob: Blob,
   fileName: string,
   partBytes = CLIENT_UPLOAD_BYTES,
+  onProgress?: ClientChunkProgress,
 ): Promise<GatewayParts> {
   const budget = Math.min(
     partBytes,
@@ -79,6 +86,7 @@ export async function ensureGatewayParts(
   const prepared = await prepareClientWhisperParts(blob, fileName, {
     force: blob.size > budget,
     partBytes: budget,
+    onProgress,
   });
 
   // Server compressed pipeline: opaque chunks already sized for the gateway.
@@ -229,6 +237,7 @@ export async function diarizeServerMp3Parts(opts: {
           res = await apiFetch("/api/diarize-audio", {
             method: "POST",
             body: form,
+            timeoutMs: isLast ? RUN_POST_TIMEOUT_MS : STAGE_POST_TIMEOUT_MS,
           });
         } catch (err) {
           if (isAuthSessionError(err)) {
@@ -253,8 +262,15 @@ export async function diarizeServerMp3Parts(opts: {
                 "Fichier trop lourd pour la passerelle (413). Nouvel essai avec morceaux plus petits…",
             );
           }
+          if (res.status === 429) {
+            throw new Error(
+              json.error ||
+                `Limite d’envoi fragmenté (${i + 1}/${total} morceaux). Attendez 1 min puis réimportez le même fichier Plaud.`,
+            );
+          }
           throw new Error(
-            json.error || `Diarisation audio impossible (${res.status})`,
+            json.error ||
+              `Diarisation audio impossible (${res.status}, morceau ${i + 1}/${total}).`,
           );
         }
         return json;
@@ -335,6 +351,7 @@ async function postOnePartOnce(opts: {
     res = await apiFetch("/api/diarize-audio", {
       method: "POST",
       body: form,
+      timeoutMs: RUN_POST_TIMEOUT_MS,
     });
   } catch (err) {
     // Auth gate / opaque redirect — do not retry as a flaky network blip.
@@ -342,6 +359,12 @@ async function postOnePartOnce(opts: {
       if (err instanceof AuthSessionError && err.authorizeUrl) {
         rememberAuthorizeUrl(err.authorizeUrl);
       }
+      throw err;
+    }
+    if (
+      err instanceof Error &&
+      /Délai dépassé en attendant le serveur/i.test(err.message)
+    ) {
       throw err;
     }
     // Keep TypeError / Load failed so withBackgroundRetries can retry.
@@ -512,6 +535,9 @@ export async function diarizePartsParallel(opts: {
   partStartsSec?: number[];
   overlapSec?: number;
   method?: GatewayParts["method"];
+  /** Plaud container before opaque `.bin` chunk names (required for ffmpeg). */
+  originalName?: string;
+  originalMime?: string;
 }): Promise<{
   result: DiarizationResult;
   markdown: string;
@@ -536,8 +562,8 @@ export async function diarizePartsParallel(opts: {
         title: opts.title,
         engine: opts.engine,
         onProgress: opts.onProgress,
-        originalName: named?.name,
-        originalMime: named?.type,
+        originalName: opts.originalName || named?.name,
+        originalMime: opts.originalMime || named?.type,
       });
     } catch (err) {
       if (!is413(err)) throw err;
@@ -559,8 +585,8 @@ export async function diarizePartsParallel(opts: {
           title: opts.title,
           engine: opts.engine,
           onProgress: opts.onProgress,
-          originalName: named?.name,
-          originalMime: named?.type,
+          originalName: opts.originalName || named?.name,
+          originalMime: opts.originalMime || named?.type,
         });
       }
       return diarizePartsParallel({

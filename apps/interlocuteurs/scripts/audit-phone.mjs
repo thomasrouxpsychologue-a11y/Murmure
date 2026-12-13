@@ -21,11 +21,13 @@ const steps = [
   "smoke:audio-formats",
   "smoke:mp3-must-work",
   "smoke:mp3-stage-security",
+  "prove:ios-picker-path",
+  "prove:ios-picker-hang",
 ];
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-phone-audit-2026-12-13f/);
+  assert.match(status, /interlocuteurs-phone-audit-2026-12-13g/);
   const mobile = readFileSync(join(root, "src/components/DiarizeApp.tsx"), "utf8");
   assert.match(mobile, /lockOpenAi: isMobile/);
   assert.match(mobile, /isMobile \? openaiUp/);
