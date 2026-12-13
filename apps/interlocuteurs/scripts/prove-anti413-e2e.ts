@@ -101,7 +101,7 @@ async function main() {
     buildId?: string;
     openaiReady?: boolean;
   };
-  assert.match(status.buildId || "", /interlocuteurs-safari-no-webaudio-2026-12-13e/);
+  assert.match(status.buildId || "", /interlocuteurs-phone-audit-2026-12-13f/);
   console.log("ok chip", status.buildId, "openaiReady=", status.openaiReady);
 
   // Unit: oversize rejected

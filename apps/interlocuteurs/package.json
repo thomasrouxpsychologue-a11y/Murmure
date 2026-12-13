@@ -16,7 +16,8 @@
     "prove:webaudio-nostage": "node scripts/prove-webaudio-nostage.mjs",
     "smoke:safari-no-webaudio": "node scripts/smoke-safari-no-webaudio.mjs",
     "prove:safari-memory-safe": "node scripts/prove-safari-memory-safe.mjs",
-    "smoke:session-auth": "node scripts/smoke-session-auth.mjs"
+    "smoke:session-auth": "node scripts/smoke-session-auth.mjs",
+    "audit:phone": "node scripts/audit-phone.mjs"
   },
   "dependencies": {
     "ffmpeg-static": "^5.3.0",

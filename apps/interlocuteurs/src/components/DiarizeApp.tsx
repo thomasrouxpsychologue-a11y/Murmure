@@ -98,7 +98,7 @@ export function DiarizeApp({ surface }: Props) {
             </h1>
             <p className="lede">
               {isMobile
-                ? "Importez un audio Plaud depuis Fichiers (WAV, MP3, M4A, ALAC, FLAC…). Diarisation OpenAI, texte seul — puis enregistrez pour l’étape 2."
+                ? "Importez un audio Plaud depuis Fichiers (WAV, MP3, M4A, ALAC, FLAC…). Envoi par morceaux sans décodage lourd Safari — diarisation OpenAI, texte seul."
                 : precisionUp
                   ? "Glissez un export Plaud (tous formats audio courants). Pipeline pyannote + Whisper — ou OpenAI en secours."
                   : "Glissez un export Plaud (WAV, MP3, M4A, ALAC, FLAC…). OpenAI actif ; le chemin précision (pyannote) se configure plus tard."}
