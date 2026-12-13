@@ -7,7 +7,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const nextConfig = {
   outputFileTracingRoot: path.join(__dirname),
   // Ship the static ffmpeg binary with API routes (published host has no apt ffmpeg).
-  serverExternalPackages: ["ffmpeg-static"],
+  serverExternalPackages: ["ffmpeg-static", "@electric-sql/pglite"],
   outputFileTracingIncludes: {
     "/api/diarize-audio": ["./node_modules/ffmpeg-static/**/*"],
     "/api/status": ["./node_modules/ffmpeg-static/**/*"],

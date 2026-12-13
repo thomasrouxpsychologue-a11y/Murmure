@@ -19,12 +19,13 @@ const root = join(__dirname, "..");
   assert.match(pipe, /STAGE_MAX_UPLOADS_PER_VIEWER\s*=\s*4/);
   assert.match(pipe, /assertStageOwner/);
   assert.match(pipe, /safeSubDir/);
-  assert.match(pipe, /meta\.sub !== sub/);
+  assert.match(pipe, /meta\.sub !== safeSub/);
   assert.match(pipe, /appartient à une autre session/);
   assert.match(pipe, /Quota disque staging/);
-  assert.match(pipe, /In-process staging only|const stages = new Map/);
+  assert.match(pipe, /from \"\.\/db\"|audio_stage_parts/);
+  assert.doesNotMatch(pipe, /const stages = new Map/);
   assert.doesNotMatch(pipe, /fs\.writeFile|from \"node:fs\"|tmpdir\(/);
-  console.log("ok static caps + owner checks + in-memory staging");
+  console.log("ok static caps + owner checks + SQL shared staging");
 }
 
 {
@@ -44,8 +45,8 @@ const root = join(__dirname, "..");
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-phone-audit-2026-12-13i/);
-  console.log("ok chip …12-13h");
+  assert.match(status, /interlocuteurs-phone-audit-2026-12-13j/);
+  console.log("ok chip …12-13j");
 }
 
 {
