@@ -14,6 +14,8 @@
     "smoke:mp3-stage-security": "node scripts/smoke-mp3-stage-security.mjs && npx --yes tsx scripts/smoke-mp3-stage-security-runtime.ts",
     "smoke:anti413-hardcap": "node scripts/smoke-anti413-hardcap.mjs",
     "prove:webaudio-nostage": "node scripts/prove-webaudio-nostage.mjs",
+    "smoke:safari-no-webaudio": "node scripts/smoke-safari-no-webaudio.mjs",
+    "prove:safari-memory-safe": "node scripts/prove-safari-memory-safe.mjs",
     "smoke:session-auth": "node scripts/smoke-session-auth.mjs"
   },
   "dependencies": {

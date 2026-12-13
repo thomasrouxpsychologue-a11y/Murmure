@@ -298,11 +298,11 @@ export function useDiarize(
           effectiveEngine === "openai" && engine === "precision"
             ? "Précision non prête — découpage puis OpenAI (secours)…"
             : compressed
-              ? "Audio → décodage local → morceaux WAV (≤192 Ko)…"
+              ? "Audio → envoi serveur par morceaux (sans décodage Safari)…"
               : "Découpage WAV sous limite passerelle…",
         );
-        // Compressed: WebAudio → small PCM WAV POSTs (no multi-request /tmp staging).
-        // WAV: client RIFF split. Tiny compressed fallback: one POST + server ffmpeg.
+        // Phone/WebKit compressed: opaque slices → server ffmpeg (never WebAudio full decode).
+        // Desktop compressed: WebAudio WAV slices when possible.
         let gateway: Awaited<ReturnType<typeof ensureGatewayParts>>;
         try {
           gateway = await ensureGatewayParts(snapped, snapped.name);

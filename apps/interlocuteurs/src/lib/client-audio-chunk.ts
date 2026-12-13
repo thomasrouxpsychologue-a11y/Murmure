@@ -1,5 +1,6 @@
 import {
   blobLooksLikeWav,
+  isAppleWebKit,
   isContainerAudioExt,
   sniffAudioExt,
 } from "./audio-file";
@@ -181,11 +182,14 @@ export type ClientChunkResult = {
 };
 
 /**
- * @deprecated Live path prefers WebAudio → small WAV POSTs.
- * Opaque multi-POST staging breaks on published multi-instance hosts.
+ * iPhone / iPad Safari: never full-file WebAudio decode (Plaud → OOM / tab crash).
+ * Desktop: WebAudio → small WAV POSTs (no cross-request staging).
  */
 export function preferServerMp3Pipeline(): boolean {
-  return false;
+  if (typeof navigator === "undefined") return false;
+  if (isAppleWebKit()) return true;
+  const ua = navigator.userAgent || "";
+  return /Android|Mobile|iPhone|iPad|iPod/i.test(ua);
 }
 
 /**
@@ -219,6 +223,56 @@ function splitOpaqueForServerReassembly(
   if (!parts.length) {
     parts.push(
       new File([bytes], fileName || "audio.bin", {
+        type: mime || "application/octet-stream",
+      }),
+    );
+  }
+  return {
+    parts,
+    chunked: parts.length > 1,
+    method: "server-mp3",
+    partStartsSec: parts.map(() => 0),
+    overlapSec: 0,
+  };
+}
+
+function opaqueSliceBudget(partBytes: number): number {
+  return Math.max(
+    48 * 1024,
+    Math.min(partBytes, CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES - 96 * 1024),
+  );
+}
+
+/**
+ * Opaque slices without loading the whole Blob into RAM (Safari Plaud OOM).
+ * Reads one gateway-sized slice at a time via blob.slice().
+ */
+async function splitOpaqueForServerReassemblyFromBlob(
+  blob: Blob,
+  partBytes: number,
+  fileName: string,
+  mime?: string,
+): Promise<ClientChunkResult> {
+  const budget = opaqueSliceBudget(partBytes);
+  const parts: File[] = [];
+  const total = blob.size;
+  for (let off = 0; off < total; off += budget) {
+    const end = Math.min(total, off + budget);
+    const slice = blob.slice(off, end);
+    const ab = await slice.arrayBuffer();
+    const i = parts.length;
+    parts.push(
+      new File(
+        [ab],
+        `audio-chunk-${String(i).padStart(3, "0")}.bin`,
+        { type: "application/octet-stream" },
+      ),
+    );
+  }
+  if (!parts.length) {
+    const ab = await blob.slice(0).arrayBuffer();
+    parts.push(
+      new File([ab], fileName || "audio.bin", {
         type: mime || "application/octet-stream",
       }),
     );
@@ -410,11 +464,28 @@ export async function prepareClientWhisperParts(
     new File([blob], safeName || "audio.bin", { type: safeMime });
 
   /**
-   * Compressed (Plaud MP3/M4A/FLAC/…): WebAudio → ≤192 KiB PCM WAV slices,
-   * each posted as a normal diarize (no cross-request staging).
-   * Live root cause: disk /tmp staging across POSTs fails on multi-instance hosts.
+   * Compressed (Plaud MP3/M4A/FLAC/…).
+   * Safari/WebKit: opaque ≤192 KiB slices → server ffmpeg (never decodeAudioData).
+   * Desktop: WebAudio → small PCM WAV POSTs when decode succeeds.
    */
   if (looksMp3 || sniffedCompressed || compressed) {
+    if (preferServerMp3Pipeline()) {
+      if (blob.size <= gatewayBudget) {
+        return {
+          parts: [wholeCompressedFile()],
+          chunked: false,
+          method: "whole",
+          partStartsSec: [0],
+          overlapSec: 0,
+        };
+      }
+      return splitOpaqueForServerReassemblyFromBlob(
+        blob,
+        partBytes,
+        safeName,
+        safeMime,
+      );
+    }
     try {
       return await splitViaWebAudio(blob, partBytes, overlapSec);
     } catch (decodeErr) {
@@ -427,12 +498,11 @@ export async function prepareClientWhisperParts(
           overlapSec: 0,
         };
       }
-      const tip =
-        decodeErr instanceof Error
-          ? decodeErr.message
-          : "Impossible de décoder ce fichier compressé.";
-      throw new Error(
-        `${tip} Fichier trop lourd pour un envoi unique (~${Math.round(gatewayBudget / 1024)} Ko). Exportez en WAV mono 16 kHz depuis Plaud, ou un extrait plus court.`,
+      return splitOpaqueForServerReassemblyFromBlob(
+        blob,
+        partBytes,
+        safeName,
+        safeMime,
       );
     }
   }

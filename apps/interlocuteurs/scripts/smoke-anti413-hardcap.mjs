@@ -56,9 +56,10 @@ function resolveFfmpeg() {
   assert.match(client, /CLIENT_UPLOAD_BYTES/);
   assert.match(client, /Never exceed gateway/);
   assert.match(client, /splitViaWebAudio/);
-  assert.match(client, /return false;\n\}/);
+  assert.match(client, /splitOpaqueForServerReassemblyFromBlob/);
+  assert.match(client, /isAppleWebKit/);
   assert.match(client, /preferServerMp3Pipeline/);
-  console.log("ok client: WebAudio primary, no 1 MiB floor, staging deprecated");
+  console.log("ok client: WebKit server opaque + desktop WebAudio, no 1 MiB floor");
 }
 
 {
@@ -92,8 +93,8 @@ function resolveFfmpeg() {
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-zero413-192k-2026-12-13d/);
-  console.log("ok chip …12-13d");
+  assert.match(status, /interlocuteurs-safari-no-webaudio-2026-12-13e/);
+  console.log("ok chip …12-13e");
 }
 
 const ffmpeg = resolveFfmpeg();
