@@ -23,15 +23,16 @@ const steps = [
   "smoke:mp3-stage-security",
   "prove:ios-picker-path",
   "prove:ios-picker-hang",
+  "prove:int49-run-json",
 ];
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-phone-audit-2026-12-13g/);
+  assert.match(status, /interlocuteurs-phone-audit-2026-12-13h/);
   const mobile = readFileSync(join(root, "src/components/DiarizeApp.tsx"), "utf8");
   assert.match(mobile, /lockOpenAi: isMobile/);
   assert.match(mobile, /isMobile \? openaiUp/);
-  console.log("ok audit: chip …12-13f + mobile OpenAI-only lock");
+  console.log("ok audit: chip …12-13h + mobile OpenAI-only lock");
 }
 
 for (const script of steps) {

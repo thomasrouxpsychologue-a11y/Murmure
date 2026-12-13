@@ -60,6 +60,7 @@ type PartResponse = {
   precision?: boolean;
   durationSec?: number;
   error?: string;
+  detail?: string;
   serverMp3?: boolean;
 };
 
@@ -270,6 +271,7 @@ export async function diarizeServerMp3Parts(opts: {
           }
           throw new Error(
             json.error ||
+              json.detail ||
               `Diarisation audio impossible (${res.status}, morceau ${i + 1}/${total}).`,
           );
         }
