@@ -153,8 +153,8 @@ function planWavChunks(bytes, maxBytes, overlapSec = 2) {
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-anti413-512k-2026-12-13b/);
-  console.log("ok build chip …12-13b");
+  assert.match(status, /interlocuteurs-zero413-192k-2026-12-13d/);
+  console.log("ok build chip …12-13d");
 }
 
 {

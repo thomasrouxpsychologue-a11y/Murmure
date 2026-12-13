@@ -3,19 +3,23 @@
  * Cursor apps gateway returns bare JSON 413 well below the old ~3 Mo guess
  * → every client POST must stay under GATEWAY_MAX_BYTES (proven hard cap).
  * Server→OpenAI WAV parts can stay larger (Whisper allows 25 Mo).
+ *
+ * Multipart FormData framing eats headroom — keep CLIENT_UPLOAD well under
+ * GATEWAY (192 KiB target — large multipart margin).
  */
 
 /** Hard max bytes for one HTTP POST to /api/diarize-audio (Cursor apps). */
 export const GATEWAY_MAX_BYTES = 512 * 1024;
 /**
- * Target client upload slice (opaque compressed or WAV RIFF) with FormData
- * framing headroom under GATEWAY_MAX_BYTES.
+ * Target client upload slice (PCM WAV after WebAudio, or rare whole-file).
+ * Aggressive under GATEWAY (512 KiB): ~192 KiB leaves large multipart margin.
+ * Prefer always-works (zero 413) over fewer / faster POSTs.
  */
-export const CLIENT_UPLOAD_BYTES = 384 * 1024;
+export const CLIENT_UPLOAD_BYTES = 192 * 1024;
 /** Split as soon as the original exceeds one safe client upload. */
 export const SPLIT_THRESHOLD_BYTES = CLIENT_UPLOAD_BYTES;
 /** After a gateway 413: even smaller slices. */
-export const CHUNK_RETRY_BYTES = 192 * 1024;
+export const CHUNK_RETRY_BYTES = 96 * 1024;
 /**
  * Server→OpenAI PCM WAV parts after ffmpeg (never crosses the apps gateway).
  * ~2.5 Mo @ 16 kHz mono ≈ ~75–80 s.

@@ -92,7 +92,7 @@ async function postStage(
 
 async function main() {
   assert.equal(GATEWAY_MAX_BYTES, 512 * 1024);
-  assert.equal(CLIENT_UPLOAD_BYTES, 384 * 1024);
+  assert.equal(CLIENT_UPLOAD_BYTES, 192 * 1024);
 
   const statusRes = await fetch(`${BASE}/api/status`, {
     headers: { Accept: "application/json" },
@@ -101,7 +101,7 @@ async function main() {
     buildId?: string;
     openaiReady?: boolean;
   };
-  assert.match(status.buildId || "", /interlocuteurs-anti413-512k-2026-12-13b/);
+  assert.match(status.buildId || "", /interlocuteurs-zero413-192k-2026-12-13d/);
   console.log("ok chip", status.buildId, "openaiReady=", status.openaiReady);
 
   // Unit: oversize rejected

@@ -1,6 +1,5 @@
 import {
   blobLooksLikeWav,
-  isAppleWebKit,
   isContainerAudioExt,
   sniffAudioExt,
 } from "./audio-file";
@@ -163,8 +162,9 @@ export type ClientChunkResult = {
   parts: File[];
   chunked: boolean;
   /**
-   * `server-mp3` = opaque byte slices for server reassembly + ffmpeg
-   * (never OpenAI-bound MPEG frame slices; never phone Web Audio OOM).
+   * Primary live path: `webaudio` / `wav` → small PCM WAV POSTs (no staging).
+   * `whole` = one compressed POST ≤ gateway (server ffmpeg, single request).
+   * `server-mp3` = legacy opaque slices (avoid — multi-instance /tmp fails live).
    */
   method:
     | "none"
@@ -180,12 +180,12 @@ export type ClientChunkResult = {
   overlapSec: number;
 };
 
-/** Phone / WebKit: never decode large MP3 via Web Audio (OOM). */
+/**
+ * @deprecated Live path prefers WebAudio → small WAV POSTs.
+ * Opaque multi-POST staging breaks on published multi-instance hosts.
+ */
 export function preferServerMp3Pipeline(): boolean {
-  if (typeof navigator === "undefined") return true;
-  if (isAppleWebKit()) return true;
-  const ua = navigator.userAgent || "";
-  return /Android|Mobile|iPhone|iPad|iPod/i.test(ua);
+  return false;
 }
 
 /**
@@ -199,9 +199,10 @@ function splitOpaqueForServerReassembly(
   mime?: string,
 ): ClientChunkResult {
   // Never exceed gateway — Cursor apps returns bare JSON 413 above ~512 KiB.
+  // ≥96 KiB multipart margin under 512 KiB gateway — zero 413 first.
   const budget = Math.max(
-    64 * 1024,
-    Math.min(partBytes, CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES - 48 * 1024),
+    48 * 1024,
+    Math.min(partBytes, CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES - 96 * 1024),
   );
   const parts: File[] = [];
   for (let off = 0; off < bytes.length; off += budget) {
@@ -350,11 +351,11 @@ export async function prepareClientWhisperParts(
   const overlapSec = opts?.overlapSec ?? CHUNK_OVERLAP_SECONDS;
   // Floor must stay UNDER gateway — never Math.max(1 Mo, …) (that caused perpetual 413).
   let partBytes = Math.max(
-    64 * 1024,
+    48 * 1024,
     Math.min(
       opts?.partBytes ?? CLIENT_UPLOAD_BYTES,
       CLIENT_UPLOAD_BYTES,
-      GATEWAY_MAX_BYTES - 48 * 1024,
+      GATEWAY_MAX_BYTES - 96 * 1024,
       WHISPER_MAX_BYTES,
     ),
   );
@@ -392,38 +393,48 @@ export async function prepareClientWhisperParts(
   // Single-POST only when the whole file fits under the hard gateway cap.
   const gatewayBudget = Math.min(
     CLIENT_UPLOAD_BYTES,
-    GATEWAY_MAX_BYTES - 48 * 1024,
+    GATEWAY_MAX_BYTES - 96 * 1024,
   );
 
-  // All compressed containers on phone (and MP3 everywhere): server ffmpeg.
-  // Never rely on phone Web Audio OOM / never send raw compressed slices to OpenAI.
-  if (looksMp3 || sniffedCompressed || (compressed && preferServerMp3Pipeline())) {
-    const safeExt =
-      sniffedExt ||
-      (looksMp3
-        ? "mp3"
-        : name.match(/\.([a-z0-9]{1,5})$/i)?.[1]?.toLowerCase() || "bin");
-    const safeName = /\.[a-z0-9]{1,5}$/i.test(name)
-      ? name
-      : `audio.${safeExt}`;
-    const safeMime =
-      looksMp3 || safeExt === "mp3"
-        ? "audio/mpeg"
-        : type || "application/octet-stream";
-    const wholeFile = (): File =>
-      new File([blob], safeName || "audio.bin", { type: safeMime });
+  const safeExt =
+    sniffedExt ||
+    (looksMp3
+      ? "mp3"
+      : name.match(/\.([a-z0-9]{1,5})$/i)?.[1]?.toLowerCase() || "bin");
+  const safeName = /\.[a-z0-9]{1,5}$/i.test(name) ? name : `audio.${safeExt}`;
+  const safeMime =
+    looksMp3 || safeExt === "mp3"
+      ? "audio/mpeg"
+      : type || "application/octet-stream";
+  const wholeCompressedFile = (): File =>
+    new File([blob], safeName || "audio.bin", { type: safeMime });
 
-    if (blob.size <= gatewayBudget) {
-      return {
-        parts: [wholeFile()],
-        chunked: false,
-        method: "whole",
-        partStartsSec: [0],
-        overlapSec: 0,
-      };
+  /**
+   * Compressed (Plaud MP3/M4A/FLAC/…): WebAudio → ≤192 KiB PCM WAV slices,
+   * each posted as a normal diarize (no cross-request staging).
+   * Live root cause: disk /tmp staging across POSTs fails on multi-instance hosts.
+   */
+  if (looksMp3 || sniffedCompressed || compressed) {
+    try {
+      return await splitViaWebAudio(blob, partBytes, overlapSec);
+    } catch (decodeErr) {
+      if (blob.size <= gatewayBudget) {
+        return {
+          parts: [wholeCompressedFile()],
+          chunked: false,
+          method: "whole",
+          partStartsSec: [0],
+          overlapSec: 0,
+        };
+      }
+      const tip =
+        decodeErr instanceof Error
+          ? decodeErr.message
+          : "Impossible de décoder ce fichier compressé.";
+      throw new Error(
+        `${tip} Fichier trop lourd pour un envoi unique (~${Math.round(gatewayBudget / 1024)} Ko). Exportez en WAV mono 16 kHz depuis Plaud, ou un extrait plus court.`,
+      );
     }
-    const bytes = new Uint8Array(await blob.arrayBuffer());
-    return splitOpaqueForServerReassembly(bytes, partBytes, safeName, safeMime);
   }
 
   if (blob.size <= partBytes && !force) {

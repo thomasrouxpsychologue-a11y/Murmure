@@ -220,7 +220,8 @@ export async function splitAudioBlobWithoutWebAudio(
   maxBytes: number,
   fileName: string,
 ): Promise<{ parts: File[]; method: ByteSplitMethod; startsSec?: number[]; overlapSec?: number }> {
-  const budget = Math.max(256 * 1024, maxBytes);
+  // Never raise above the caller budget — gateway 413 if we floor too high.
+  const budget = Math.max(48 * 1024, Math.min(maxBytes, 192 * 1024));
   const name = fileName || (blob instanceof File ? blob.name : "audio");
   const type = blob.type || "";
   const ext = extFromName(name, isMp3NameOrType(name, type) ? "mp3" : "bin");

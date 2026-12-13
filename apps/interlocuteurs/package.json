@@ -13,6 +13,7 @@
     "smoke:mp3-must-work": "node scripts/smoke-mp3-must-work.mjs",
     "smoke:mp3-stage-security": "node scripts/smoke-mp3-stage-security.mjs && npx --yes tsx scripts/smoke-mp3-stage-security-runtime.ts",
     "smoke:anti413-hardcap": "node scripts/smoke-anti413-hardcap.mjs",
+    "prove:webaudio-nostage": "node scripts/prove-webaudio-nostage.mjs",
     "smoke:session-auth": "node scripts/smoke-session-auth.mjs"
   },
   "dependencies": {

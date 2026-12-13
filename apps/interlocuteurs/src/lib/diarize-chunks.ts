@@ -74,7 +74,7 @@ export async function ensureGatewayParts(
   const budget = Math.min(
     partBytes,
     CLIENT_UPLOAD_BYTES,
-    GATEWAY_MAX_BYTES - 48 * 1024,
+    GATEWAY_MAX_BYTES - 96 * 1024,
   );
   const prepared = await prepareClientWhisperParts(blob, fileName, {
     force: blob.size > budget,
@@ -113,7 +113,7 @@ export async function ensureGatewayParts(
     }
     const again = await prepareClientWhisperParts(p, p.name || fileName, {
       force: true,
-      partBytes: Math.min(CHUNK_RETRY_BYTES, GATEWAY_MAX_BYTES - 48 * 1024),
+      partBytes: Math.min(CHUNK_RETRY_BYTES, GATEWAY_MAX_BYTES - 96 * 1024),
     });
     if (again.method === "server-mp3") method = "server-mp3";
     for (let j = 0; j < again.parts.length; j++) {
@@ -518,15 +518,9 @@ export async function diarizePartsParallel(opts: {
   method: string;
   precision: boolean;
 }> {
-  // Phone compressed (MP3/M4A/FLAC/…): opaque chunks or whole → server ffmpeg
-  // (never raw compressed slices / never phone Web Audio OOM).
-  const wholeLooksCompressed =
-    opts.method === "whole" &&
-    opts.parts.length >= 1 &&
-    opts.parts.some((p) =>
-      looksCompressedUploadName(p.name || "", p.type || ""),
-    );
-  if (opts.method === "server-mp3" || wholeLooksCompressed) {
+  // Legacy opaque multi-POST staging only. Prefer webaudio/wav/whole → simple POSTs.
+  // "whole" compressed uses the single-request server ffmpeg path (no stage/run).
+  if (opts.method === "server-mp3") {
     const named = opts.parts.find((p) =>
       looksCompressedUploadName(p.name || "", p.type || ""),
     );
@@ -541,25 +535,34 @@ export async function diarizePartsParallel(opts: {
       });
     } catch (err) {
       if (!is413(err)) throw err;
-      // Gateway still rejected — rebuild opaque slices at retry size and resend.
       opts.onProgress?.(
-        "Passerelle 413 — nouvel envoi avec morceaux plus petits…",
+        "Passerelle 413 — nouvel essai avec morceaux WAV plus petits…",
       );
       const merged = new Blob(opts.parts, {
         type: named?.type || "application/octet-stream",
       });
+      // Prefer WebAudio re-prepare over opaque restage.
       const smaller = await ensureGatewayParts(
         merged,
         named?.name || opts.parts[0]?.name || "audio.bin",
         CHUNK_RETRY_BYTES,
       );
-      return diarizeServerMp3Parts({
+      if (smaller.method === "server-mp3") {
+        return diarizeServerMp3Parts({
+          parts: smaller.parts,
+          title: opts.title,
+          engine: opts.engine,
+          onProgress: opts.onProgress,
+          originalName: named?.name,
+          originalMime: named?.type,
+        });
+      }
+      return diarizePartsParallel({
+        ...opts,
         parts: smaller.parts,
-        title: opts.title,
-        engine: opts.engine,
-        onProgress: opts.onProgress,
-        originalName: named?.name,
-        originalMime: named?.type,
+        partStartsSec: smaller.partStartsSec,
+        overlapSec: smaller.overlapSec,
+        method: smaller.method,
       });
     }
   }
