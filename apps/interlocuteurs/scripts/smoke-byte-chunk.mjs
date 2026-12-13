@@ -273,7 +273,7 @@ const PART = Math.floor(2.5 * 1024 * 1024);
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-phone-audit-2026-12-13f/);
+  assert.match(status, /interlocuteurs-phone-audit-2026-12-13g/);
   assert.match(status, /setupHint = openaiReady/);
   assert.match(status, /ffmpegReady/);
   console.log("ok status build …12-13f + OpenAI-only setupHint + ffmpeg");
@@ -303,7 +303,8 @@ const PART = Math.floor(2.5 * 1024 * 1024);
   const apiFetchSrc = readFileSync(join(root, "src/lib/api-fetch.ts"), "utf8");
   assert.match(apiFetchSrc, /credentials:\s*"include"/);
   assert.match(apiFetchSrc, /Accept/);
-  assert.match(apiFetchSrc, /redirect:\s*init\.redirect\s*\?\?\s*"manual"/);
+  assert.match(apiFetchSrc, /redirect:\s*rest\.redirect\s*\?\?\s*"manual"/);
+  assert.match(apiFetchSrc, /timeoutMs/);
   assert.match(apiFetchSrc, /AuthSessionError/);
   const chunks = readFileSync(join(root, "src/lib/diarize-chunks.ts"), "utf8");
   assert.match(chunks, /apiFetch/);

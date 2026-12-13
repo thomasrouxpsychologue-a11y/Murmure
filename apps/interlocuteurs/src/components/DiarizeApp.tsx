@@ -2,7 +2,6 @@
 
 import Link from "next/link";
 import { useRef, useState } from "react";
-import { snapshotPickedAudioFile } from "../lib/audio-file";
 import { MURMURE_LIVE_URL } from "../lib/murmure-link";
 import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
 import { useDiarize, type Engine } from "../lib/use-diarize";
@@ -31,21 +30,12 @@ export function DiarizeApp({ surface }: Props) {
    * iOS Safari invalidates `input.files[0]` as soon as `value` is cleared.
    * Byte-copy first, then clear — otherwise import flashes and diarize reads empty.
    */
-  async function onFileInputChange(input: HTMLInputElement) {
+  function onFileInputChange(input: HTMLInputElement) {
     const file = input.files?.[0];
     if (!file) return;
-    try {
-      const snapped = await snapshotPickedAudioFile(file);
+    void d.importPickedFile(file, () => {
       input.value = "";
-      void d.runDiarize(snapped, { alreadySnapshotted: true });
-    } catch (err) {
-      input.value = "";
-      d.reportError(
-        err instanceof Error
-          ? err.message
-          : "Fichier audio vide ou illisible (Safari). Réessayez.",
-      );
-    }
+    });
   }
 
   const precisionUp = Boolean(d.apiStatus?.precisionReady);

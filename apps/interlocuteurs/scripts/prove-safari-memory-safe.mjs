@@ -35,7 +35,7 @@ function staticContract() {
   const client = readFileSync(join(root, "src/lib/client-audio-chunk.ts"), "utf8");
   const limits = readFileSync(join(root, "src/lib/audio-limits.ts"), "utf8");
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-phone-audit-2026-12-13f/);
+  assert.match(status, /interlocuteurs-phone-audit-2026-12-13g/);
   assert.match(limits, /CLIENT_UPLOAD_BYTES\s*=\s*192\s*\*\s*1024/);
   assert.match(client, /never decodeAudioData|never full-file WebAudio/i);
   assert.match(client, /splitOpaqueForServerReassemblyFromBlob/);

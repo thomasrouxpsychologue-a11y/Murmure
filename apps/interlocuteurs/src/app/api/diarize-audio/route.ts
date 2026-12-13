@@ -238,9 +238,10 @@ export async function POST(request: Request) {
         );
       }
       // Tighter throttle for staging writes (bytes, not only request count).
-      if (!rateLimit(`diarize-stage:${identity.sub}`, 60)) {
+      // One Plaud can need up to STAGE_MAX_PARTS (160) stage POSTs in <1 min.
+      if (!rateLimit(`diarize-stage:${identity.sub}`, 200)) {
         return jsonError(
-          "Trop d’envois audio fragmentés. Attendez une minute, puis réessayez.",
+          "Trop d’envois audio fragmentés en peu de temps. Attendez une minute, puis relancez l’import (le fichier est conservé côté serveur quelques minutes).",
           429,
         );
       }

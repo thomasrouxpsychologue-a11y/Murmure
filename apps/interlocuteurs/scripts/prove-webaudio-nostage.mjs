@@ -16,7 +16,7 @@ const root = join(__dirname, "..");
   assert.match(limits, /CLIENT_UPLOAD_BYTES\s*=\s*192\s*\*\s*1024/);
   assert.match(limits, /GATEWAY_MAX_BYTES\s*=\s*512\s*\*\s*1024/);
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-phone-audit-2026-12-13f/);
+  assert.match(status, /interlocuteurs-phone-audit-2026-12-13g/);
   const ff = readFileSync(join(root, "src/lib/ffmpeg-normalize.ts"), "utf8");
   assert.match(ff, /pipe:0/);
   assert.match(ff, /needsSeekableFile|runFfmpegTempFiles/);
