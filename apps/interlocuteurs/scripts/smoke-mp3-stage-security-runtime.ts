@@ -58,7 +58,7 @@ async function main() {
     });
   } catch (err) {
     partsDenied =
-      err instanceof Error && /max 40|Index de morceau/i.test(err.message);
+      err instanceof Error && /max 160|Index de morceau/i.test(err.message);
   }
   assert.ok(partsDenied, "must reject > STAGE_MAX_PARTS");
 

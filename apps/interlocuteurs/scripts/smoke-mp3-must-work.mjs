@@ -83,7 +83,7 @@ function resolveFfmpeg() {
   assert.match(pipe, /normalizeToPcmWav16k/);
   assert.match(pipe, /planWavChunks/);
   assert.match(pipe, /STAGE_MAX_TOTAL_BYTES/);
-  assert.match(pipe, /STAGE_MAX_PARTS\s*=\s*40/);
+  assert.match(pipe, /STAGE_MAX_PARTS\s*=\s*160/);
   assert.match(pipe, /STAGE_TTL_MS/);
   assert.match(pipe, /assertStageOwner/);
   assert.match(pipe, /STAGE_MAX_UPLOADS_PER_VIEWER/);
@@ -106,8 +106,8 @@ function resolveFfmpeg() {
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-all-formats-413-2026-12-13a/);
-  console.log("ok build chip …12-13a");
+  assert.match(status, /interlocuteurs-anti413-512k-2026-12-13b/);
+  console.log("ok build chip …12-13b");
 }
 
 {

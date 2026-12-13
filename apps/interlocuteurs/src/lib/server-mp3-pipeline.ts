@@ -14,8 +14,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CHUNK_OVERLAP_SECONDS,
-  CHUNK_PART_BYTES,
   GATEWAY_MAX_BYTES,
+  OPENAI_WAV_PART_BYTES,
 } from "./audio-limits";
 import { buildDiarizationResult, resultToTurns } from "./diarization-build";
 import type { RawDiarizedSegment } from "./diarization-types";
@@ -33,19 +33,19 @@ const STAGE_ROOT = join(tmpdir(), "interlocuteurs-mp3-stage");
  * SECURITY HARD CAPS — staged compressed audio (Plaud MP3/M4A/…).
  * NEVER allow 400 parts or ~1 GB staging. Literals duplicated in the route.
  * - total bytes ≤ 83886080 (80 Mo) — long Plaud sessions at ~128 kbps
- * - parts ≤ 40
- * - part ≤ GATEWAY (~3 Mo)
+ * - parts ≤ 160 (512 KiB gateway → need more parts than the old 40×3 Mo scheme)
+ * - part ≤ GATEWAY (512 KiB)
  * - uploads per viewer ≤ 2
  * - TTL 10 minutes
  * - path always includes sanitized identity.sub
  */
 export const STAGE_MAX_TOTAL_BYTES = 80 * 1024 * 1024; // 83886080
-export const STAGE_MAX_PARTS = 40; // hard ceiling — not 400
-export const STAGE_MAX_PART_BYTES = GATEWAY_MAX_BYTES; // ≤ 3 * 1024 * 1024
+export const STAGE_MAX_PARTS = 160; // hard ceiling — not 400 / not unbounded
+export const STAGE_MAX_PART_BYTES = GATEWAY_MAX_BYTES; // ≤ 512 * 1024
 /** Short TTL — incomplete uploads vanish quickly (not 30 minutes). */
 export const STAGE_TTL_MS = 10 * 60 * 1000;
 /** Concurrent in-flight uploadIds per viewer. */
-export const STAGE_MAX_UPLOADS_PER_VIEWER = 2;
+export const STAGE_MAX_UPLOADS_PER_VIEWER = 4;
 
 type StageMeta = {
   total: number;
@@ -221,7 +221,7 @@ export async function stageAudioChunk(opts: {
   }
   if (bytes.length > STAGE_MAX_PART_BYTES) {
     throw new Error(
-      `Morceau trop volumineux (max ${Math.round(STAGE_MAX_PART_BYTES / (1024 * 1024))} Mo).`,
+      `Morceau trop volumineux (max ${Math.round(STAGE_MAX_PART_BYTES / 1024)} Ko).`,
     );
   }
 
@@ -236,10 +236,35 @@ export async function stageAudioChunk(opts: {
   }
 
   if (!meta) {
-    const open = await countViewerUploads(sub);
+    // Drop oldest incomplete uploads so retries never sticky-413 at the cap.
+    let open = await countViewerUploads(sub);
+    while (open >= STAGE_MAX_UPLOADS_PER_VIEWER) {
+      const root = viewerRoot(sub);
+      let oldestName: string | null = null;
+      let oldestAt = Number.POSITIVE_INFINITY;
+      try {
+        const entries = await fs.readdir(root, { withFileTypes: true });
+        for (const ent of entries) {
+          if (!ent.isDirectory()) continue;
+          if (ent.name === assertUploadId(uploadId)) continue;
+          const m = await readMeta(join(root, ent.name));
+          const created = m?.createdAt ?? 0;
+          if (created < oldestAt) {
+            oldestAt = created;
+            oldestName = ent.name;
+          }
+        }
+      } catch {
+        break;
+      }
+      if (!oldestName) break;
+      await clearStagedAudio(sub, oldestName);
+      open = await countViewerUploads(sub);
+    }
+    open = await countViewerUploads(sub);
     if (open >= STAGE_MAX_UPLOADS_PER_VIEWER) {
       throw new Error(
-        `Trop d’envois MP3 en cours (max ${STAGE_MAX_UPLOADS_PER_VIEWER}). Attendez la fin ou réessayez dans quelques minutes.`,
+        `Trop d’envois audio en cours (max ${STAGE_MAX_UPLOADS_PER_VIEWER}). Attendez la fin ou réessayez dans une minute.`,
       );
     }
     const viewerBytes = await dirSizeBytes(viewerRoot(sub));
@@ -412,7 +437,8 @@ export async function normalizeAndSplitForOpenAi(
     normalized = true;
   }
 
-  const budget = Math.min(CHUNK_PART_BYTES, GATEWAY_MAX_BYTES - 64 * 1024);
+  // OpenAI path is server-side — use WAV part budget, NOT the apps gateway cap.
+  const budget = OPENAI_WAV_PART_BYTES;
   const plan = planWavChunks(pcm, budget, CHUNK_OVERLAP_SECONDS);
   const parts = plan.chunks.map(
     (c, i) =>
