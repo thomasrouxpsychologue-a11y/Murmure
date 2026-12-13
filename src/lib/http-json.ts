@@ -13,6 +13,12 @@ export async function readJsonResponse<T>(
       );
     }
 
+    if (res.status === 413) {
+      throw new Error(
+        "Charge utile trop volumineuse (HTTP 413). Réduisez le texte envoyé — Murmure n’accepte plus d’audio.",
+      );
+    }
+
     const contentType = res.headers.get("content-type") || "";
     const looksHtml =
       /text\/html|application\/xhtml\+xml/i.test(contentType) ||

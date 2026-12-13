@@ -831,9 +831,25 @@ button {
   white-space: pre-wrap;
   border-radius: 12px;
   border: 1px solid var(--line);
-  background: rgba(14, 26, 20, 0.45);
-  color: var(--ink);
+  background: rgba(14, 26, 20, 0.55);
+  color: var(--text);
+  caret-color: var(--lichen);
   font-family: var(--font-sans), system-ui, sans-serif;
+}
+
+.raw-full-editor::placeholder {
+  color: var(--muted);
+  opacity: 0.9;
+}
+
+.field textarea {
+  color: var(--text);
+  caret-color: var(--lichen);
+}
+
+.field textarea::placeholder {
+  color: var(--muted);
+  opacity: 0.9;
 }
 
 .doc-preview {
