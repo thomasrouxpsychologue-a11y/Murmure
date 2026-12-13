@@ -22,7 +22,8 @@
     "prove:ios-picker-hang": "node scripts/prove-ios-picker-hang.mjs",
     "prove:int49-run-json": "node scripts/prove-int49-run-json.mjs",
     "prove:plaud-openai-formats": "npx --yes tsx scripts/prove-plaud-openai-formats-runtime.ts",
-    "prove:shared-stage": "npx --yes tsx scripts/prove-shared-stage-runtime.ts"
+    "prove:shared-stage": "npx --yes tsx scripts/prove-shared-stage-runtime.ts",
+    "prove:stage-db": "npx --yes tsx scripts/prove-stage-db-runtime.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.3",

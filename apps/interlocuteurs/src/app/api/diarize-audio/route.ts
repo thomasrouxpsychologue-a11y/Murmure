@@ -273,10 +273,82 @@ export async function POST(request: Request) {
             413,
           );
         }
+      } else if (phase === "stage") {
+        return jsonError("Morceau audio manquant.", 400);
+      }
+
+      // One-shot run (chunkTotal=1): ffmpeg+OpenAI from this body — no SQL staging.
+      if (
+        phase === "run" &&
+        safeTotal === 1 &&
+        rawFiles[0] &&
+        rawFiles[0].size
+      ) {
+        if (!hasOpenAiKey()) {
+          return jsonError(
+            "OPENAI_API_KEY manquante — diarisation OpenAI indisponible.",
+            503,
+          );
+        }
+        try {
+          const only = new Uint8Array(await rawFiles[0].arrayBuffer());
+          const sniffName =
+            originalName ||
+            (sniffAudioExt(only)
+              ? `audio.${sniffAudioExt(only)}`
+              : "audio.bin");
+          const sniffMime =
+            originalMime ||
+            (sniffName.endsWith(".mp3")
+              ? "audio/mpeg"
+              : sniffName.endsWith(".m4a") || sniffName.endsWith(".mp4")
+                ? "audio/mp4"
+                : "application/octet-stream");
+          const out = await diarizeCompressedAudioBuffer({
+            bytes: only,
+            filename: sniffName,
+            mime: sniffMime,
+            title,
+            createdAt,
+          });
+          return NextResponse.json(
+            {
+              markdown: out.markdown,
+              result: out.result,
+              raw: out.raw,
+              demoMode: false,
+              method: out.method,
+              segments: out.result.rawSegmentCount,
+              turns: resultToTurns(out.result).length,
+              overlaps: out.result.segments.filter((s) => s.overlap).length,
+              shortTurns: out.result.segments.filter((s) => s.shortTurn)
+                .length,
+              precision: false,
+              durationSec: out.durationSec,
+              serverMp3: true,
+              normalized: out.normalized,
+              parts: out.parts,
+              directRun: true,
+            },
+            { headers: { "cache-control": "private, no-store" } },
+          );
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : "unknown";
+          console.error("diarize-audio directRun failed", detail);
+          const friendly =
+            /OPENAI_API_KEY|OpenAI|Plaud|429|413|quota|Clé OpenAI|morceau|WAV 16 kHz|ffmpeg|audio lisible|M4A|FLAC|MP3|upload|timeout|Diarisation vocale|incomplet|expiré|manquante|indisponible/i.test(
+              detail,
+            )
+              ? detail
+              : `Échec de la diarisation. ${detail.slice(0, 180)}`;
+          return jsonError(friendly, 502, detail);
+        }
+      }
+
+      if (rawFiles[0] && rawFiles[0].size) {
         const buf = new Uint8Array(await rawFiles[0].arrayBuffer());
         try {
-          // Ownership: stageAudioChunk stores meta.sub = viewerSub under
-          // tmp/.../<viewerSub>/<uploadId>/ — other viewers get 403.
+          // Shared SQL staging (multi-instance). Runtime migrate if needed.
           await stageAudioChunk({
             sub: viewerSub,
             uploadId,
@@ -297,7 +369,11 @@ export async function POST(request: Request) {
                     msg,
                   )
                 ? 413
-                : 400;
+                : /DATABASE_URL|staging|relation|audio_stage|does not exist/i.test(
+                      msg,
+                    )
+                  ? 503
+                  : 400;
           return jsonError(msg, status, msg);
         }
       } else if (phase === "stage") {
@@ -317,7 +393,7 @@ export async function POST(request: Request) {
         );
       }
 
-      // phase=run → reassemble + ffmpeg + split + OpenAI
+      // phase=run (multi-chunk) → reassemble from SQL + ffmpeg + OpenAI
       if (!hasOpenAiKey()) {
         await clearStagedAudio(viewerSub, uploadId);
         return jsonError(
@@ -386,7 +462,7 @@ export async function POST(request: Request) {
         const detail = err instanceof Error ? err.message : "unknown";
         console.error("diarize-audio phase=run failed", detail);
         const friendly =
-          /OPENAI_API_KEY|OpenAI|Plaud|429|413|quota|Clé OpenAI|morceau|WAV 16 kHz|ffmpeg|audio lisible|M4A|FLAC|MP3|upload|timeout|Diarisation vocale|incomplet|expiré|manquante|indisponible/i.test(
+          /OPENAI_API_KEY|OpenAI|Plaud|429|413|quota|Clé OpenAI|morceau|WAV 16 kHz|ffmpeg|audio lisible|M4A|FLAC|MP3|upload|timeout|Diarisation vocale|incomplet|expiré|manquante|indisponible|DATABASE_URL|staging|relation|audio_stage|does not exist/i.test(
             detail,
           )
             ? detail

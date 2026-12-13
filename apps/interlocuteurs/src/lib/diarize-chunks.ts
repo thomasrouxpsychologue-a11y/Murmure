@@ -546,15 +546,10 @@ export async function diarizePartsParallel(opts: {
   method: string;
   precision: boolean;
 }> {
-  // Safari / phone compressed: opaque staging → server ffmpeg (no WebAudio OOM).
-  // Desktop "whole" compressed → single-request server ffmpeg (no stage/run).
-  const wholeLooksCompressed =
-    opts.method === "whole" &&
-    opts.parts.length >= 1 &&
-    opts.parts.some((p) =>
-      looksCompressedUploadName(p.name || "", p.type || ""),
-    );
-  if (opts.method === "server-mp3" || wholeLooksCompressed) {
+  // Safari / phone multi-chunk: opaque staging → shared SQL → server ffmpeg.
+  // "whole" compressed (≤ gateway): single POST without phase=stage|run —
+  // never touch staging DB (avoids false 502 when DB/migrate is cold).
+  if (opts.method === "server-mp3") {
     const named = opts.parts.find((p) =>
       looksCompressedUploadName(p.name || "", p.type || ""),
     );

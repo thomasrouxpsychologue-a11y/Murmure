@@ -9,8 +9,14 @@ const nextConfig = {
   // Ship the static ffmpeg binary with API routes (published host has no apt ffmpeg).
   serverExternalPackages: ["ffmpeg-static", "@electric-sql/pglite"],
   outputFileTracingIncludes: {
-    "/api/diarize-audio": ["./node_modules/ffmpeg-static/**/*"],
-    "/api/status": ["./node_modules/ffmpeg-static/**/*"],
+    "/api/diarize-audio": [
+      "./node_modules/ffmpeg-static/**/*",
+      "./migrations/**/*",
+    ],
+    "/api/status": [
+      "./node_modules/ffmpeg-static/**/*",
+      "./migrations/**/*",
+    ],
   },
   webpack: (config) => {
     config.resolve.extensionAlias = {
