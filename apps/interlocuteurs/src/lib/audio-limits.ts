@@ -1,31 +1,41 @@
 /**
- * Gateway-safe WAV chunks after PCM normalize.
- * Prefer fewer larger parts (better diarize) under the ~3 Mo POST cap.
+ * Upload vs OpenAI budgets are SEPARATE.
+ * Cursor apps gateway returns bare JSON 413 well below the old ~3 Mo guess
+ * → every client POST must stay under GATEWAY_MAX_BYTES (proven hard cap).
+ * Server→OpenAI WAV parts can stay larger (Whisper allows 25 Mo).
  */
-/** Target WAV part (~2.5 Mo @ 16 kHz mono ≈ ~75–80 s). */
-export const CHUNK_PART_BYTES = Math.floor(2.5 * 1024 * 1024);
-/** Split as soon as the original exceeds one safe part. */
-export const SPLIT_THRESHOLD_BYTES = CHUNK_PART_BYTES;
+
+/** Hard max bytes for one HTTP POST to /api/diarize-audio (Cursor apps). */
+export const GATEWAY_MAX_BYTES = 512 * 1024;
+/**
+ * Target client upload slice (opaque compressed or WAV RIFF) with FormData
+ * framing headroom under GATEWAY_MAX_BYTES.
+ */
+export const CLIENT_UPLOAD_BYTES = 384 * 1024;
+/** Split as soon as the original exceeds one safe client upload. */
+export const SPLIT_THRESHOLD_BYTES = CLIENT_UPLOAD_BYTES;
+/** After a gateway 413: even smaller slices. */
+export const CHUNK_RETRY_BYTES = 192 * 1024;
+/**
+ * Server→OpenAI PCM WAV parts after ffmpeg (never crosses the apps gateway).
+ * ~2.5 Mo @ 16 kHz mono ≈ ~75–80 s.
+ */
+export const OPENAI_WAV_PART_BYTES = Math.floor(2.5 * 1024 * 1024);
+/** @deprecated alias — client upload target (not OpenAI). */
+export const CHUNK_PART_BYTES = CLIENT_UPLOAD_BYTES;
 /** Whisper absolute max for a single OpenAI API call. */
 export const WHISPER_MAX_BYTES = 25 * 1024 * 1024;
-/**
- * Max body for one HTTP POST to the published app gateway (Cursor / edge).
- * Typical limit ~4.5 Mo — leave headroom for multipart framing.
- */
-export const GATEWAY_MAX_BYTES = 3 * 1024 * 1024;
-/** Retry after 413: smaller pieces. */
-export const CHUNK_RETRY_BYTES = 768 * 1024;
 /** Parallel diarize requests (wall-clock vs rate limits). */
 export const DIARIZE_PARALLEL = 4;
 /** @deprecated aliases */
-export const WHISPER_CHUNK_BYTES = CHUNK_PART_BYTES;
-export const CLIENT_CHUNK_BYTES = CHUNK_PART_BYTES;
+export const WHISPER_CHUNK_BYTES = OPENAI_WAV_PART_BYTES;
+export const CLIENT_CHUNK_BYTES = CLIENT_UPLOAD_BYTES;
 /** Max accepted on one POST to /api/diarize-audio (gateway-safe). */
 export const REQUEST_MAX_BYTES = GATEWAY_MAX_BYTES;
 /** Hard limit for the original file (will be split into many parts). */
 export const UPLOAD_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 /**
- * Wall-clock cap per WAV part after 16 kHz mono remux.
+ * Wall-clock cap per OpenAI WAV part after 16 kHz mono remux.
  * Longer parts → fewer boundaries → better ASR / speaker continuity.
  */
 export const SEGMENT_SECONDS = 80;

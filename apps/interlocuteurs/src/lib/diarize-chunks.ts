@@ -4,8 +4,8 @@
 
 import {
   CHUNK_OVERLAP_SECONDS,
-  CHUNK_PART_BYTES,
   CHUNK_RETRY_BYTES,
+  CLIENT_UPLOAD_BYTES,
   DIARIZE_PARALLEL,
   GATEWAY_MAX_BYTES,
 } from "./audio-limits";
@@ -69,9 +69,13 @@ function is413(err: unknown): boolean {
 export async function ensureGatewayParts(
   blob: Blob,
   fileName: string,
-  partBytes = CHUNK_PART_BYTES,
+  partBytes = CLIENT_UPLOAD_BYTES,
 ): Promise<GatewayParts> {
-  const budget = Math.min(partBytes, GATEWAY_MAX_BYTES - 64 * 1024);
+  const budget = Math.min(
+    partBytes,
+    CLIENT_UPLOAD_BYTES,
+    GATEWAY_MAX_BYTES - 48 * 1024,
+  );
   const prepared = await prepareClientWhisperParts(blob, fileName, {
     force: blob.size > budget,
     partBytes: budget,
@@ -109,7 +113,7 @@ export async function ensureGatewayParts(
     }
     const again = await prepareClientWhisperParts(p, p.name || fileName, {
       force: true,
-      partBytes: Math.min(CHUNK_RETRY_BYTES, GATEWAY_MAX_BYTES - 64 * 1024),
+      partBytes: Math.min(CHUNK_RETRY_BYTES, GATEWAY_MAX_BYTES - 48 * 1024),
     });
     if (again.method === "server-mp3") method = "server-mp3";
     for (let j = 0; j < again.parts.length; j++) {
@@ -243,6 +247,12 @@ export async function diarizeServerMp3Parts(opts: {
           "Diarisation audio impossible",
         );
         if (!res.ok) {
+          if (res.status === 413) {
+            throw new Error(
+              json.error ||
+                "Fichier trop lourd pour la passerelle (413). Nouvel essai avec morceaux plus petits…",
+            );
+          }
           throw new Error(
             json.error || `Diarisation audio impossible (${res.status})`,
           );
@@ -349,6 +359,12 @@ async function postOnePartOnce(opts: {
       throw new Error(
         data.error ||
           "Trop de parties envoyées d’un coup. Attendez une minute puis réessayez.",
+      );
+    }
+    if (res.status === 413) {
+      throw new Error(
+        data.error ||
+          "Fichier trop lourd pour la passerelle (413). Nouvel essai avec morceaux plus petits…",
       );
     }
     throw new Error(data.error || `Diarisation impossible (${res.status})`);
@@ -514,14 +530,38 @@ export async function diarizePartsParallel(opts: {
     const named = opts.parts.find((p) =>
       looksCompressedUploadName(p.name || "", p.type || ""),
     );
-    return diarizeServerMp3Parts({
-      parts: opts.parts,
-      title: opts.title,
-      engine: opts.engine,
-      onProgress: opts.onProgress,
-      originalName: named?.name,
-      originalMime: named?.type,
-    });
+    try {
+      return await diarizeServerMp3Parts({
+        parts: opts.parts,
+        title: opts.title,
+        engine: opts.engine,
+        onProgress: opts.onProgress,
+        originalName: named?.name,
+        originalMime: named?.type,
+      });
+    } catch (err) {
+      if (!is413(err)) throw err;
+      // Gateway still rejected — rebuild opaque slices at retry size and resend.
+      opts.onProgress?.(
+        "Passerelle 413 — nouvel envoi avec morceaux plus petits…",
+      );
+      const merged = new Blob(opts.parts, {
+        type: named?.type || "application/octet-stream",
+      });
+      const smaller = await ensureGatewayParts(
+        merged,
+        named?.name || opts.parts[0]?.name || "audio.bin",
+        CHUNK_RETRY_BYTES,
+      );
+      return diarizeServerMp3Parts({
+        parts: smaller.parts,
+        title: opts.title,
+        engine: opts.engine,
+        onProgress: opts.onProgress,
+        originalName: named?.name,
+        originalMime: named?.type,
+      });
+    }
   }
 
   const createdAt = new Date().toISOString();

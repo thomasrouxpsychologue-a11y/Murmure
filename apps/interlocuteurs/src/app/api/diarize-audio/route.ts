@@ -37,16 +37,16 @@ export const maxDuration = 300;
 /**
  * SECURITY HARD CAPS (staged compressed audio / OpenAI path) — enforced here
  * AND in server-mp3-pipeline. Do not raise without a security review.
- * - Max parts per upload / request: 40 (never 400)
+ * - Max parts per upload / request: 160 (never 400) — 512 KiB gateway slices
  * - Max total staged bytes per viewer upload: 80 * 1024 * 1024 (80 Mo)
- * - Max bytes per part: GATEWAY (~3 Mo)
+ * - Max bytes per part: GATEWAY (512 KiB)
  * - Max concurrent staged uploads per identity.sub: 2
  * - Staging dirs are always under identity.sub; foreign sub → 403
  */
-const MAX_AUDIO_PARTS = 40; // === STAGE_MAX_PARTS — literal 40 for static review
+const MAX_AUDIO_PARTS = 160; // === STAGE_MAX_PARTS — literal for static review
 /** Route-level mirrors (must stay ≤ pipeline caps). */
 const MAX_STAGE_TOTAL_BYTES = 80 * 1024 * 1024; // 83886080
-const MAX_STAGE_PART_BYTES = 3 * 1024 * 1024;
+const MAX_STAGE_PART_BYTES = 512 * 1024;
 
 function jsonError(error: string, status: number, detail?: string) {
   return NextResponse.json(
@@ -228,12 +228,12 @@ export async function POST(request: Request) {
         safeTotal < 1 ||
         safeTotal > MAX_AUDIO_PARTS ||
         safeTotal > STAGE_MAX_PARTS ||
-        safeTotal > 40 ||
+        safeTotal > 160 ||
         safeIndex < 0 ||
         safeIndex >= safeTotal
       ) {
         return jsonError(
-          "Trop de morceaux audio (max 40) ou index invalide.",
+          "Trop de morceaux audio (max 160) ou index invalide.",
           413,
         );
       }
@@ -265,10 +265,10 @@ export async function POST(request: Request) {
           rawFiles[0].size > maxAudioBytes() ||
           rawFiles[0].size > MAX_STAGE_PART_BYTES ||
           rawFiles[0].size > STAGE_MAX_PART_BYTES ||
-          rawFiles[0].size > 3 * 1024 * 1024
+          rawFiles[0].size > 512 * 1024
         ) {
           return jsonError(
-            "Partie trop volumineuse pour la passerelle (max 3 Mo).",
+            "Partie trop volumineuse pour la passerelle (max 512 Ko).",
             413,
           );
         }
@@ -290,11 +290,13 @@ export async function POST(request: Request) {
             err instanceof Error ? err.message : "Échec staging audio.";
           const status = /appartient à une autre session/i.test(msg)
             ? 403
-            : /trop volumineux|Quota|Trop d’envois|hors limites|max \d+ Mo|max 40/i.test(
-                  msg,
-                )
-              ? 413
-              : 400;
+            : /Trop d’envois|en cours \(max/i.test(msg)
+              ? 429
+              : /trop volumineux|Quota|hors limites|max \d+ Mo|max 160|max 512|passerelle/i.test(
+                    msg,
+                  )
+                ? 413
+                : 400;
           return jsonError(msg, status, msg);
         }
       } else if (phase === "stage") {
@@ -329,11 +331,11 @@ export async function POST(request: Request) {
           staged.bytes.length > MAX_STAGE_TOTAL_BYTES ||
           staged.bytes.length > STAGE_MAX_TOTAL_BYTES ||
           staged.bytes.length > 80 * 1024 * 1024 ||
-          staged.chunkTotal > 40
+          staged.chunkTotal > 160
         ) {
           await clearStagedAudio(viewerSub, uploadId);
           return jsonError(
-            "Fichier audio hors limites (max 80 Mo, 40 parties).",
+            "Fichier audio hors limites (max 80 Mo, 160 parties).",
             413,
           );
         }

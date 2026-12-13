@@ -9,6 +9,7 @@ import {
   CHUNK_PART_BYTES,
   CHUNK_RETRY_BYTES,
   CLIENT_CHUNK_BYTES,
+  CLIENT_UPLOAD_BYTES,
   GATEWAY_MAX_BYTES,
   REQUEST_MAX_BYTES,
   SEGMENT_SECONDS,
@@ -25,6 +26,7 @@ export {
   CHUNK_PART_BYTES,
   CHUNK_RETRY_BYTES,
   CLIENT_CHUNK_BYTES,
+  CLIENT_UPLOAD_BYTES,
   GATEWAY_MAX_BYTES,
   REQUEST_MAX_BYTES,
   SPLIT_THRESHOLD_BYTES,
@@ -196,9 +198,10 @@ function splitOpaqueForServerReassembly(
   fileName: string,
   mime?: string,
 ): ClientChunkResult {
+  // Never exceed gateway — Cursor apps returns bare JSON 413 above ~512 KiB.
   const budget = Math.max(
-    256 * 1024,
-    Math.min(partBytes, GATEWAY_MAX_BYTES - 64 * 1024),
+    64 * 1024,
+    Math.min(partBytes, CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES - 48 * 1024),
   );
   const parts: File[] = [];
   for (let off = 0; off < bytes.length; off += budget) {
@@ -345,9 +348,15 @@ export async function prepareClientWhisperParts(
 ): Promise<ClientChunkResult> {
   const force = Boolean(opts?.force);
   const overlapSec = opts?.overlapSec ?? CHUNK_OVERLAP_SECONDS;
+  // Floor must stay UNDER gateway — never Math.max(1 Mo, …) (that caused perpetual 413).
   let partBytes = Math.max(
-    1024 * 1024,
-    Math.min(opts?.partBytes ?? CHUNK_PART_BYTES, WHISPER_MAX_BYTES),
+    64 * 1024,
+    Math.min(
+      opts?.partBytes ?? CLIENT_UPLOAD_BYTES,
+      CLIENT_UPLOAD_BYTES,
+      GATEWAY_MAX_BYTES - 48 * 1024,
+      WHISPER_MAX_BYTES,
+    ),
   );
   const name = fileName || (blob instanceof File ? blob.name : "audio");
   const type = blob.type || "";
@@ -380,8 +389,11 @@ export async function prepareClientWhisperParts(
       /wav|wave/i.test(type) ||
       (await blobLooksLikeWav(blob)));
 
-  // Keep multipart under gateway (~3 Mo) with Safari FormData framing headroom.
-  const gatewayBudget = GATEWAY_MAX_BYTES - 128 * 1024;
+  // Single-POST only when the whole file fits under the hard gateway cap.
+  const gatewayBudget = Math.min(
+    CLIENT_UPLOAD_BYTES,
+    GATEWAY_MAX_BYTES - 48 * 1024,
+  );
 
   // All compressed containers on phone (and MP3 everywhere): server ffmpeg.
   // Never rely on phone Web Audio OOM / never send raw compressed slices to OpenAI.
@@ -425,7 +437,7 @@ export async function prepareClientWhisperParts(
   }
 
   if (force && blob.size <= partBytes) {
-    if (blob.size <= 1024 * 1024) {
+    if (blob.size <= gatewayBudget) {
       return {
         parts: [asFile()],
         chunked: false,
@@ -434,7 +446,7 @@ export async function prepareClientWhisperParts(
         overlapSec: 0,
       };
     }
-    partBytes = Math.max(1024 * 1024, Math.floor(blob.size / 2));
+    partBytes = Math.max(64 * 1024, Math.min(gatewayBudget, Math.floor(blob.size / 2)));
   } else if (blob.size <= partBytes) {
     return {
       parts: [asFile()],

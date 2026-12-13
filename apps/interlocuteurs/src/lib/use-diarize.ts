@@ -317,7 +317,7 @@ export function useDiarize(
         for (const p of parts) {
           if (p.size > GATEWAY_MAX_BYTES) {
             throw new Error(
-              `Une partie dépasse encore ~${Math.round(GATEWAY_MAX_BYTES / (1024 * 1024))} Mo. Exportez en WAV mono 16 kHz plus court.`,
+              `Une partie dépasse encore ~${Math.round(GATEWAY_MAX_BYTES / 1024)} Ko (limite passerelle). Réessayez.`,
             );
           }
         }
