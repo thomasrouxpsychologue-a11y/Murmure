@@ -298,7 +298,7 @@ export function useDiarize(
           effectiveEngine === "openai" && engine === "precision"
             ? "Précision non prête — découpage puis OpenAI (secours)…"
             : compressed
-              ? "MP3 → envoi serveur (ffmpeg → WAV)…"
+              ? "Audio → envoi serveur (ffmpeg → WAV 16 kHz)…"
               : "Découpage WAV sous limite passerelle…",
         );
         // MP3: whole file or opaque chunks → server ffmpeg (no phone Web Audio).

@@ -30,16 +30,16 @@ import { planWavChunks } from "./wav-split";
 const STAGE_ROOT = join(tmpdir(), "interlocuteurs-mp3-stage");
 
 /**
- * SECURITY HARD CAPS — staged MP3 only (Plaud sessions usually ≪ 40 Mo).
+ * SECURITY HARD CAPS — staged compressed audio (Plaud MP3/M4A/…).
  * NEVER allow 400 parts or ~1 GB staging. Literals duplicated in the route.
- * - total bytes ≤ 41943040 (40 Mo)
+ * - total bytes ≤ 83886080 (80 Mo) — long Plaud sessions at ~128 kbps
  * - parts ≤ 40
  * - part ≤ GATEWAY (~3 Mo)
  * - uploads per viewer ≤ 2
  * - TTL 10 minutes
  * - path always includes sanitized identity.sub
  */
-export const STAGE_MAX_TOTAL_BYTES = 40 * 1024 * 1024; // 41943040
+export const STAGE_MAX_TOTAL_BYTES = 80 * 1024 * 1024; // 83886080
 export const STAGE_MAX_PARTS = 40; // hard ceiling — not 400
 export const STAGE_MAX_PART_BYTES = GATEWAY_MAX_BYTES; // ≤ 3 * 1024 * 1024
 /** Short TTL — incomplete uploads vanish quickly (not 30 minutes). */
@@ -52,7 +52,9 @@ type StageMeta = {
   sub: string;
   createdAt: number;
   bytesSoFar: number;
+  /** Original container name (audio.m4a, audio.flac…) for ffmpeg sniff fallback. */
   name?: string;
+  mime?: string;
 };
 
 function safeSubDir(sub: string): string {
@@ -194,6 +196,9 @@ export async function stageAudioChunk(opts: {
   chunkIndex: number;
   chunkTotal: number;
   bytes: Uint8Array;
+  /** Original filename / mime — preserved across opaque chunks for ffmpeg. */
+  filename?: string;
+  mime?: string;
 }): Promise<{ staged: number; total: number; bytesSoFar: number }> {
   const { sub, uploadId, chunkIndex, chunkTotal, bytes } = opts;
   if (!sub?.trim()) {
@@ -249,11 +254,15 @@ export async function stageAudioChunk(opts: {
       sub,
       createdAt: Date.now(),
       bytesSoFar: 0,
+      name: opts.filename?.trim() || undefined,
+      mime: opts.mime?.trim() || undefined,
     };
   } else {
     if (meta.total !== chunkTotal) {
       throw new Error("Nombre de morceaux MP3 incohérent — réimportez.");
     }
+    if (!meta.name && opts.filename?.trim()) meta.name = opts.filename.trim();
+    if (!meta.mime && opts.mime?.trim()) meta.mime = opts.mime.trim();
     const age = Date.now() - meta.createdAt;
     if (age > STAGE_TTL_MS) {
       await clearStagedAudio(sub, uploadId);
@@ -306,6 +315,8 @@ export async function readStagedAudio(
 ): Promise<{
   bytes: Uint8Array;
   chunkTotal: number;
+  filename?: string;
+  mime?: string;
 }> {
   const dir = stageDir(sub, uploadId);
   const meta = await assertStageOwner(sub, uploadId);
@@ -347,6 +358,8 @@ export async function readStagedAudio(
   return {
     bytes: new Uint8Array(Buffer.concat(chunks)),
     chunkTotal: meta.total,
+    filename: meta.name,
+    mime: meta.mime,
   };
 }
 
@@ -466,7 +479,7 @@ export async function diarizeCompressedAudioBuffer(opts: {
 }> {
   if (opts.bytes.length > STAGE_MAX_TOTAL_BYTES) {
     throw new Error(
-      `MP3 trop volumineux (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo).`,
+      `Audio trop volumineux (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo).`,
     );
   }
 
@@ -503,7 +516,9 @@ export async function diarizeCompressedAudioBuffer(opts: {
     split.overlapSec,
   );
   if (!raw.length) {
-    throw new Error("Aucun segment locuteur détecté après conversion MP3.");
+    throw new Error(
+      "Aucun segment locuteur détecté après conversion audio (ffmpeg).",
+    );
   }
 
   const result = buildDiarizationResult({

@@ -187,13 +187,14 @@ export function preferServerMp3Pipeline(): boolean {
 }
 
 /**
- * Opaque byte slices of the original MP3 for server reassembly.
- * NOT MPEG-frame-sliced for OpenAI — server concatenates then ffmpeg.
+ * Opaque byte slices of the original compressed file for server reassembly.
+ * NOT frame/container-sliced for OpenAI — server concatenates then ffmpeg.
  */
 function splitOpaqueForServerReassembly(
   bytes: Uint8Array,
   partBytes: number,
   fileName: string,
+  mime?: string,
 ): ClientChunkResult {
   const budget = Math.max(
     256 * 1024,
@@ -206,14 +207,16 @@ function splitOpaqueForServerReassembly(
     parts.push(
       new File(
         [slice],
-        `mp3-chunk-${String(i).padStart(3, "0")}.bin`,
+        `audio-chunk-${String(i).padStart(3, "0")}.bin`,
         { type: "application/octet-stream" },
       ),
     );
   }
   if (!parts.length) {
     parts.push(
-      new File([bytes], fileName || "audio.mp3", { type: "audio/mpeg" }),
+      new File([bytes], fileName || "audio.bin", {
+        type: mime || "application/octet-stream",
+      }),
     );
   }
   return {
@@ -366,7 +369,10 @@ export async function prepareClientWhisperParts(
     sniffedExt === "mp3" ||
     /\.(mp3|mpeg)$/i.test(name) ||
     /mpeg|mp3/i.test(type);
-  const compressed = isLikelyCompressedAudio(name, type) || looksMp3;
+  const sniffedCompressed =
+    Boolean(sniffedExt) && sniffedExt !== "wav";
+  const compressed =
+    isLikelyCompressedAudio(name, type) || looksMp3 || sniffedCompressed;
   const looksWav =
     !compressed &&
     (sniffedExt === "wav" ||
@@ -374,25 +380,30 @@ export async function prepareClientWhisperParts(
       /wav|wave/i.test(type) ||
       (await blobLooksLikeWav(blob)));
 
-  const gatewayBudget = GATEWAY_MAX_BYTES - 64 * 1024;
+  // Keep multipart under gateway (~3 Mo) with Safari FormData framing headroom.
+  const gatewayBudget = GATEWAY_MAX_BYTES - 128 * 1024;
 
-  // MP3 / compressed on phone (or always for MP3): server ffmpeg pipeline.
-  // Skip early "return raw under partBytes" so we still tag method correctly
-  // and never rely on client-only convert.
-  if (looksMp3 || (compressed && preferServerMp3Pipeline())) {
-    const mp3Name = /\.mp3$/i.test(name)
+  // All compressed containers on phone (and MP3 everywhere): server ffmpeg.
+  // Never rely on phone Web Audio OOM / never send raw compressed slices to OpenAI.
+  if (looksMp3 || sniffedCompressed || (compressed && preferServerMp3Pipeline())) {
+    const safeExt =
+      sniffedExt ||
+      (looksMp3
+        ? "mp3"
+        : name.match(/\.([a-z0-9]{1,5})$/i)?.[1]?.toLowerCase() || "bin");
+    const safeName = /\.[a-z0-9]{1,5}$/i.test(name)
       ? name
-      : looksMp3
-        ? `${name.replace(/\.[^.]+$/, "") || "audio"}.mp3`
-        : name;
-    const mp3File = (): File =>
-      new File([blob], mp3Name || "audio.mp3", {
-        type: looksMp3 ? "audio/mpeg" : type || "application/octet-stream",
-      });
+      : `audio.${safeExt}`;
+    const safeMime =
+      looksMp3 || safeExt === "mp3"
+        ? "audio/mpeg"
+        : type || "application/octet-stream";
+    const wholeFile = (): File =>
+      new File([blob], safeName || "audio.bin", { type: safeMime });
 
     if (blob.size <= gatewayBudget) {
       return {
-        parts: [mp3File()],
+        parts: [wholeFile()],
         chunked: false,
         method: "whole",
         partStartsSec: [0],
@@ -400,7 +411,7 @@ export async function prepareClientWhisperParts(
       };
     }
     const bytes = new Uint8Array(await blob.arrayBuffer());
-    return splitOpaqueForServerReassembly(bytes, partBytes, mp3Name);
+    return splitOpaqueForServerReassembly(bytes, partBytes, safeName, safeMime);
   }
 
   if (blob.size <= partBytes && !force) {

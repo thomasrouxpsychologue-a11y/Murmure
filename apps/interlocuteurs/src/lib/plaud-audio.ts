@@ -270,4 +270,6 @@ export const PLAUD_FILE_ACCEPT = [
   ".caf",
   ".aiff",
   ".aif",
+  ".amr",
+  ".3gp",
 ].join(",");

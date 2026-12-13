@@ -63,7 +63,7 @@ async function main() {
   assert.ok(partsDenied, "must reject > STAGE_MAX_PARTS");
 
   // Reject oversized single part via total budget simulation: many small ok.
-  assert.ok(STAGE_MAX_TOTAL_BYTES >= 40 * 1024 * 1024);
+  assert.ok(STAGE_MAX_TOTAL_BYTES >= 80 * 1024 * 1024);
 
   await clearStagedAudio(subA, uploadId);
   let gone = false;

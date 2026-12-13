@@ -35,17 +35,17 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 300;
 
 /**
- * SECURITY HARD CAPS (staged MP3 / OpenAI path) — enforced here AND in
- * server-mp3-pipeline. Do not raise without a security review.
+ * SECURITY HARD CAPS (staged compressed audio / OpenAI path) — enforced here
+ * AND in server-mp3-pipeline. Do not raise without a security review.
  * - Max parts per upload / request: 40 (never 400)
- * - Max total staged bytes per viewer upload: 40 * 1024 * 1024 (40 Mo)
+ * - Max total staged bytes per viewer upload: 80 * 1024 * 1024 (80 Mo)
  * - Max bytes per part: GATEWAY (~3 Mo)
  * - Max concurrent staged uploads per identity.sub: 2
  * - Staging dirs are always under identity.sub; foreign sub → 403
  */
 const MAX_AUDIO_PARTS = 40; // === STAGE_MAX_PARTS — literal 40 for static review
 /** Route-level mirrors (must stay ≤ pipeline caps). */
-const MAX_STAGE_TOTAL_BYTES = 40 * 1024 * 1024; // 41943040
+const MAX_STAGE_TOTAL_BYTES = 80 * 1024 * 1024; // 83886080
 const MAX_STAGE_PART_BYTES = 3 * 1024 * 1024;
 
 function jsonError(error: string, status: number, detail?: string) {
@@ -212,11 +212,14 @@ export async function POST(request: Request) {
         : NaN,
     );
 
-    // —— Staged MP3 upload (opaque byte chunks → server ffmpeg) ——
+    // —— Staged compressed upload (opaque chunks → server ffmpeg) ——
     // Bound to identity.sub: caps + ownership + short TTL (security review).
     if (phase === "stage" || phase === "run") {
       if (!uploadId) {
-        return jsonError("uploadId manquant pour l’envoi MP3 fragmenté.", 400);
+        return jsonError(
+          "uploadId manquant pour l’envoi audio fragmenté.",
+          400,
+        );
       }
       // Route-level hard reject BEFORE any disk write (scanner-visible literals).
       const safeTotal = Number.isFinite(chunkTotal) ? chunkTotal : 1;
@@ -230,19 +233,28 @@ export async function POST(request: Request) {
         safeIndex >= safeTotal
       ) {
         return jsonError(
-          "Trop de morceaux MP3 (max 40) ou index invalide.",
+          "Trop de morceaux audio (max 40) ou index invalide.",
           413,
         );
       }
       // Tighter throttle for staging writes (bytes, not only request count).
       if (!rateLimit(`diarize-stage:${identity.sub}`, 60)) {
         return jsonError(
-          "Trop d’envois MP3 fragmentés. Attendez une minute, puis réessayez.",
+          "Trop d’envois audio fragmentés. Attendez une minute, puis réessayez.",
           429,
         );
       }
       const viewerSub = identity.sub;
       void sweepStaleStages();
+
+      const originalName =
+        typeof form.get("originalName") === "string"
+          ? String(form.get("originalName")).trim()
+          : "";
+      const originalMime =
+        typeof form.get("originalMime") === "string"
+          ? String(form.get("originalMime")).trim()
+          : "";
 
       const rawFiles = form
         .getAll("audio")
@@ -270,9 +282,12 @@ export async function POST(request: Request) {
             chunkIndex: safeIndex,
             chunkTotal: safeTotal,
             bytes: buf,
+            filename: originalName || undefined,
+            mime: originalMime || undefined,
           });
         } catch (err) {
-          const msg = err instanceof Error ? err.message : "Échec staging MP3.";
+          const msg =
+            err instanceof Error ? err.message : "Échec staging audio.";
           const status = /appartient à une autre session/i.test(msg)
             ? 403
             : /trop volumineux|Quota|Trop d’envois|hors limites|max \d+ Mo|max 40/i.test(
@@ -309,23 +324,37 @@ export async function POST(request: Request) {
       }
       try {
         const staged = await readStagedAudio(viewerSub, uploadId);
-        // Refuse to diarize if reassembled size exceeds 40 Mo hard cap.
+        // Refuse to diarize if reassembled size exceeds 80 Mo hard cap.
         if (
           staged.bytes.length > MAX_STAGE_TOTAL_BYTES ||
           staged.bytes.length > STAGE_MAX_TOTAL_BYTES ||
-          staged.bytes.length > 40 * 1024 * 1024 ||
+          staged.bytes.length > 80 * 1024 * 1024 ||
           staged.chunkTotal > 40
         ) {
           await clearStagedAudio(viewerSub, uploadId);
           return jsonError(
-            "Fichier MP3 hors limites (max 40 Mo, 40 parties).",
+            "Fichier audio hors limites (max 80 Mo, 40 parties).",
             413,
           );
         }
+        const sniffName =
+          staged.filename ||
+          originalName ||
+          (sniffAudioExt(staged.bytes)
+            ? `audio.${sniffAudioExt(staged.bytes)}`
+            : "audio.bin");
+        const sniffMime =
+          staged.mime ||
+          originalMime ||
+          (sniffName.endsWith(".mp3")
+            ? "audio/mpeg"
+            : sniffName.endsWith(".m4a") || sniffName.endsWith(".mp4")
+              ? "audio/mp4"
+              : "application/octet-stream");
         const out = await diarizeCompressedAudioBuffer({
           bytes: staged.bytes,
-          filename: "audio.mp3",
-          mime: "audio/mpeg",
+          filename: sniffName,
+          mime: sniffMime,
           title,
           createdAt,
         });
