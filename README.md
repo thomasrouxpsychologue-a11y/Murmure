@@ -1,20 +1,25 @@
-# Murmure — journal audio → texte
+# Murmure — écriture à partir de la diarisation texte
 
-Application web mobile-first (UI française) pour **importer** un audio (Plaud Note Pro, téléphone, tout fichier), le transcrire (OpenAI Whisper), et le classer dans un journal par jour.
+Application web mobile-first (UI française) pour **importer une diarisation texte** (Interlocuteurs, Markdown, collage) et **rédiger** un compte rendu (séance / réunion / dipôle).
 
-**Pas d’enregistrement micro** — Murmure retranscrit uniquement.
+**Pas d’audio dans Murmure.** L’étape 1 (audio → diarisation précise) se fait dans l’app sœur **Interlocuteurs**.
+
+## Chaîne produit
+
+1. **Interlocuteurs** — import audio (Plaud…) → diarisation par interlocuteur → export Markdown / handoff
+2. **Murmure** — import / collage / JSON diarisé → choix du plan → rédaction CR → journal
 
 ## Fonctionnalités
 
-- Import fichier audio local
-- Transcription via Whisper (`OPENAI_API_KEY`) ou **mode démo** explicite si la clé manque
-- **Diarisation** structurée (qui parle quand) : frise, renommage des locuteurs, export JSON / SRT / Markdown
-- Entrées de journal : date/heure, titre éditable, transcription, résumé court optionnel
-- Liste par jour, détail, recherche dans les transcriptions
-- Persistance **IndexedDB** dans le navigateur (v1 — pas de sync multi-appareil)
-- Export JSON local du journal (onglet Compte)
-- App dédiée **Interlocuteurs** (`apps/interlocuteurs`) — étape 1 Plaud → diarisation OpenAI → narration → texte pour Murmure ; surfaces `/mobile` (PWA) et `/desktop`
-- Lien produit : Interlocuteurs → **Enregistrer le texte pour l’étape 2** ; Murmure → lien vers `interlocuteurs.apps.grok.bot`
+- Import fichier texte (`.md`, `.txt`) ou JSON handoff Interlocuteurs ; collage direct
+- Fil exact : 1 texte → 2 prêt → 3 plan → 4 document → 5 validation
+- Plans : CR séance, CR réunion, CR dipôle
+- Journal IndexedDB, export JSON local, export .docx / .md
+- Lien vers [interlocuteurs.apps.grok.bot](https://interlocuteurs.apps.grok.bot)
+
+## HTTP 413 (Payload Too Large)
+
+Sur l’hébergement Cursor, un **413** signifie que la requête dépasse la limite de taille de la passerelle. Historiquement, Murmure le déclenchait en envoyant de l’**audio** (`/api/transcribe`, `/api/diarize-audio`). Ces routes ont été **retirées** : plus d’upload audio, donc plus de 413 « fichier trop lourd » côté Murmure. Les routes texte (`/api/report`, `/api/diarize`) refusent aussi les corps excessifs avec un message clair.
 
 ## Démarrage local
 
@@ -25,23 +30,20 @@ npm run dev
 
 Ouvrir [http://127.0.0.1:3000](http://127.0.0.1:3000).
 
-Sans `OPENAI_API_KEY`, l’app fonctionne en mode démo et enregistre tout de même une entrée placeholder.
+Sans `OPENAI_API_KEY`, l’app fonctionne en mode démo (squelettes Markdown).
 
 ## Secrets (app publiée Cursor)
 
 | Nom | Rôle |
 |-----|------|
-| `OPENAI_API_KEY` | Whisper + résumé + diarisation Interlocuteurs |
-
-Ne jamais committer les secrets. Ils ne sont lus que côté serveur.
+| `OPENAI_API_KEY` | Rédaction CR + diarisation texte optionnelle |
 
 ## Structure
 
-- `src/app` — pages et routes API
-- `src/components` — UI (import, journal, détail, frise diarisation)
-- `src/lib` — IndexedDB, helpers OpenAI, diarisation structurée, types
-- `apps/interlocuteurs` — app diarisation dédiée (OpenAI ; package publié sans sidecar)
-- `services/interlocuteurs-precision-sidecar` — sidecar GPU optionnel (hors publish)
+- `src/app` — pages et routes API (report, diarize texte, status, summarize)
+- `src/components` — UI (import texte, journal, détail)
+- `src/lib` — IndexedDB, OpenAI texte, templates CR, ingest texte
+- `apps/interlocuteurs` — app diarisation audio dédiée
 - `cursor/identity.ts` — identité viewer (apps privées / équipe)
 
 ## Licence

@@ -24,9 +24,9 @@ const sans = localFont({
 });
 
 export const metadata: Metadata = {
-  title: "Murmure — Journal vocal",
+  title: "Murmure — Écriture à partir de la diarisation",
   description:
-    "Importez un audio (Plaud, téléphone…) et retrouvez-le en texte dans votre journal.",
+    "Importez une diarisation texte (Interlocuteurs / Markdown) et rédigez le compte rendu.",
   applicationName: "Murmure",
   icons: {
     icon: [
