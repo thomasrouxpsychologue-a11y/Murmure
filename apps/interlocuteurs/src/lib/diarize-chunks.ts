@@ -77,12 +77,12 @@ export async function ensureGatewayParts(
     partBytes: budget,
   });
 
-  // Server MP3 pipeline: opaque chunks already sized for the gateway.
+  // Server compressed pipeline: opaque chunks already sized for the gateway.
   if (prepared.method === "server-mp3" || prepared.method === "whole") {
     for (const p of prepared.parts) {
       if (p.size > GATEWAY_MAX_BYTES) {
         throw new Error(
-          "Morceau MP3 encore trop lourd pour la passerelle. Réessayez, ou exportez en WAV mono 16 kHz depuis Plaud.",
+          "Morceau audio encore trop lourd pour la passerelle. Réessayez, ou exportez en WAV mono 16 kHz depuis Plaud.",
         );
       }
     }
@@ -142,20 +142,32 @@ export async function ensureGatewayParts(
 
 function newUploadId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return `mp3_${crypto.randomUUID().replace(/-/g, "")}`;
+    return `audio_${crypto.randomUUID().replace(/-/g, "")}`;
   }
-  return `mp3_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  return `audio_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function looksCompressedUploadName(name: string, type: string): boolean {
+  return (
+    /\.(mp3|mpeg|m4a|mp4|aac|alac|flac|ogg|opus|webm|caf)$/i.test(name) ||
+    /mpeg|mp3|mp4|m4a|aac|flac|ogg|opus|webm|caf/i.test(type) ||
+    /^(mp3|audio)-chunk-/i.test(name)
+  );
 }
 
 /**
- * Upload opaque MP3 byte chunks for server reassembly + ffmpeg + diarize.
+ * Upload opaque compressed byte chunks for server reassembly + ffmpeg + diarize.
  * Last request (phase=run) returns the full narration payload.
+ * Works for MP3, M4A, FLAC, OGG, CAF, WEBM… (not just MP3).
  */
 export async function diarizeServerMp3Parts(opts: {
   parts: File[];
   title: string;
   engine: DiarizeEngine;
   onProgress?: (msg: string) => void;
+  /** Original container name/mime (before opaque chunking). */
+  originalName?: string;
+  originalMime?: string;
 }): Promise<{
   result: DiarizationResult;
   markdown: string;
@@ -165,12 +177,23 @@ export async function diarizeServerMp3Parts(opts: {
   const createdAt = new Date().toISOString();
   const uploadId = newUploadId();
   const total = opts.parts.length;
-  if (!total) throw new Error("Aucun morceau MP3 à envoyer.");
+  if (!total) throw new Error("Aucun morceau audio à envoyer.");
+
+  const originalName =
+    opts.originalName ||
+    opts.parts.find((p) => looksCompressedUploadName(p.name || "", p.type || ""))
+      ?.name ||
+    "audio.bin";
+  const originalMime =
+    opts.originalMime ||
+    opts.parts.find((p) => p.type && p.type !== "application/octet-stream")
+      ?.type ||
+    "";
 
   opts.onProgress?.(
     total > 1
-      ? `Envoi MP3 au serveur (${total} morceaux) — conversion ffmpeg…`
-      : "Envoi MP3 — conversion ffmpeg serveur…",
+      ? `Envoi audio au serveur (${total} morceaux) — conversion ffmpeg…`
+      : "Envoi audio — conversion ffmpeg serveur…",
   );
 
   let last: PartResponse | null = null;
@@ -179,8 +202,8 @@ export async function diarizeServerMp3Parts(opts: {
     const isLast = i === total - 1;
     opts.onProgress?.(
       total > 1
-        ? `MP3 ${i + 1}/${total} → serveur${isLast ? " · diarisation…" : "…"}`
-        : "MP3 → serveur · diarisation…",
+        ? `Audio ${i + 1}/${total} → serveur${isLast ? " · diarisation…" : "…"}`
+        : "Audio → serveur · diarisation…",
     );
 
     const form = new FormData();
@@ -191,7 +214,9 @@ export async function diarizeServerMp3Parts(opts: {
     form.append("uploadId", uploadId);
     form.append("chunkIndex", String(i));
     form.append("chunkTotal", String(total));
-    form.append("audio", part, part.name || `mp3-chunk-${i}.bin`);
+    form.append("originalName", originalName);
+    if (originalMime) form.append("originalMime", originalMime);
+    form.append("audio", part, part.name || `audio-chunk-${i}.bin`);
 
     const data = await withBackgroundRetries(
       async () => {
@@ -211,15 +236,15 @@ export async function diarizeServerMp3Parts(opts: {
           if (isTransientNetworkError(err)) throw err;
           throw err instanceof Error
             ? err
-            : new Error("Envoi MP3 impossible (réseau).");
+            : new Error("Envoi audio impossible (réseau).");
         }
         const json = await readJsonResponse<PartResponse & { ok?: boolean }>(
           res,
-          "Diarisation MP3 impossible",
+          "Diarisation audio impossible",
         );
         if (!res.ok) {
           throw new Error(
-            json.error || `Diarisation MP3 impossible (${res.status})`,
+            json.error || `Diarisation audio impossible (${res.status})`,
           );
         }
         return json;
@@ -243,7 +268,7 @@ export async function diarizeServerMp3Parts(opts: {
   if (!last?.result && !last?.raw?.length) {
     throw new Error(
       last?.error ||
-        "Diarisation MP3 vide après conversion serveur. Réessayez ou exportez en WAV depuis Plaud.",
+        "Diarisation vide après conversion serveur. Réessayez ou exportez en WAV depuis Plaud.",
     );
   }
 
@@ -477,23 +502,25 @@ export async function diarizePartsParallel(opts: {
   method: string;
   precision: boolean;
 }> {
-  // Phone MP3: opaque chunks or whole file → server ffmpeg (never MPEG→OpenAI).
-  if (
-    opts.method === "server-mp3" ||
-    (opts.method === "whole" &&
-      opts.parts.length >= 1 &&
-      opts.parts.some(
-        (p) =>
-          /\.mp3$/i.test(p.name || "") ||
-          /mpeg|mp3/i.test(p.type || "") ||
-          /^mp3-chunk-/i.test(p.name || ""),
-      ))
-  ) {
+  // Phone compressed (MP3/M4A/FLAC/…): opaque chunks or whole → server ffmpeg
+  // (never raw compressed slices / never phone Web Audio OOM).
+  const wholeLooksCompressed =
+    opts.method === "whole" &&
+    opts.parts.length >= 1 &&
+    opts.parts.some((p) =>
+      looksCompressedUploadName(p.name || "", p.type || ""),
+    );
+  if (opts.method === "server-mp3" || wholeLooksCompressed) {
+    const named = opts.parts.find((p) =>
+      looksCompressedUploadName(p.name || "", p.type || ""),
+    );
     return diarizeServerMp3Parts({
       parts: opts.parts,
       title: opts.title,
       engine: opts.engine,
       onProgress: opts.onProgress,
+      originalName: named?.name,
+      originalMime: named?.type,
     });
   }
 

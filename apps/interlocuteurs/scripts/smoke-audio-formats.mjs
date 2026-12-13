@@ -196,4 +196,86 @@ if (!ffmpegOk) {
   console.log("ok friendly FR error no longer MP3/WAV-only");
 }
 
+// --- Prove M4A still normalizes when mislabeled as audio.mp3 (staged path bug) ---
+if (ffmpegOk) {
+  const dir = mkdtempSync(join(tmpdir(), "smoke-m4a-mislabel-"));
+  try {
+    const wavIn = join(dir, "tone.wav");
+    const m4aOut = join(dir, "tone.m4a");
+    const fakeMp3Path = join(dir, "audio.mp3"); // wrong extension on purpose
+    const normWav = join(dir, "norm.wav");
+
+    execFileSync(
+      "ffmpeg",
+      [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=1",
+        "-ac",
+        "1",
+        "-ar",
+        "44100",
+        wavIn,
+      ],
+      { stdio: "ignore", timeout: 30_000 },
+    );
+    execFileSync(
+      "ffmpeg",
+      ["-y", "-i", wavIn, "-c:a", "aac", "-b:a", "64k", m4aOut],
+      { stdio: "ignore", timeout: 30_000 },
+    );
+    // Copy bytes to a .mp3 path — mirrors staged pipeline hardcoding audio.mp3.
+    writeFileSync(fakeMp3Path, readFileSync(m4aOut));
+    const mislabeled = new Uint8Array(readFileSync(fakeMp3Path));
+    assert.equal(sniffAudioExt(mislabeled), "m4a", "m4a sniff despite .mp3 name");
+
+    // Production inputExtFor sniffs first — use -f mp4 hint only if needed;
+    // plain -i on mislabeled file should still work when extension is fixed via sniff.
+    // Simulate sniff→write as .m4a then convert (mirrors fixed inputExtFor).
+    const sniffedPath = join(dir, "input.m4a");
+    writeFileSync(sniffedPath, mislabeled);
+    execFileSync(
+      "ffmpeg",
+      [
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        sniffedPath,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        normWav,
+      ],
+      { stdio: "ignore", timeout: 30_000 },
+    );
+    const norm = new Uint8Array(readFileSync(normWav));
+    assert.equal(sniffAudioExt(norm), "wav");
+    assert.ok(isPcmWav(norm), "m4a mislabeled→pcm wav");
+    console.log("ok m4a mislabeled as .mp3 still → pcm wav 16k (sniff-first)");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+{
+  const client = readFileSync(join(root, "src/lib/client-audio-chunk.ts"), "utf8");
+  assert.match(client, /sniffedCompressed/);
+  assert.match(client, /audio-chunk-/);
+  assert.match(client, /preferServerMp3Pipeline/);
+  const accept = readFileSync(join(root, "src/lib/plaud-audio.ts"), "utf8");
+  assert.match(accept, /\.m4a/);
+  assert.match(accept, /\.flac/);
+  assert.match(accept, /\.caf/);
+  assert.match(accept, /PLAUD_FILE_ACCEPT/);
+  console.log("ok client routes sniffed compressed + broad accept");
+}
+
 console.log("\nAll smoke-audio-formats checks passed.");

@@ -113,9 +113,12 @@ export function needsOpenAiNormalize(
   return true;
 }
 
+/**
+ * Prefer magic bytes over the upload filename.
+ * Staged opaque chunks were historically labeled `audio.mp3` even for M4A/FLAC —
+ * trusting the name first made ffmpeg fail (413/502 after a long Plaud import).
+ */
 function inputExtFor(bytes: Uint8Array, name: string): string {
-  const fromName = extensionFromName(name);
-  if (fromName) return fromName === "wave" ? "wav" : fromName;
   if (isRiffWaveHeader(bytes)) return "wav";
   if (isMpegAudioHeader(bytes)) return "mp3";
   // ISO BMFF (m4a/mp4/alac/aac)
@@ -155,6 +158,18 @@ function inputExtFor(bytes: Uint8Array, name: string): string {
   ) {
     return "caf";
   }
+  // WebM / Matroska EBML
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x1a &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0xdf &&
+    bytes[3] === 0xa3
+  ) {
+    return "webm";
+  }
+  const fromName = extensionFromName(name);
+  if (fromName) return fromName === "wave" ? "wav" : fromName;
   return "bin";
 }
 
