@@ -273,10 +273,10 @@ const PART = Math.floor(2.5 * 1024 * 1024);
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-safari-no-webaudio-2026-12-13e/);
+  assert.match(status, /interlocuteurs-phone-audit-2026-12-13f/);
   assert.match(status, /setupHint = openaiReady/);
   assert.match(status, /ffmpegReady/);
-  console.log("ok status build …12-13e + OpenAI-only setupHint + ffmpeg");
+  console.log("ok status build …12-13f + OpenAI-only setupHint + ffmpeg");
 }
 
 {
