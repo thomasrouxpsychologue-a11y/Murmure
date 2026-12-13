@@ -383,7 +383,15 @@ export async function POST(request: Request) {
         );
       } catch (err) {
         await clearStagedAudio(viewerSub, uploadId);
-        throw err;
+        const detail = err instanceof Error ? err.message : "unknown";
+        console.error("diarize-audio phase=run failed", detail);
+        const friendly =
+          /OPENAI_API_KEY|OpenAI|Plaud|429|413|quota|Clé OpenAI|morceau|WAV 16 kHz|ffmpeg|audio lisible|M4A|FLAC|MP3|upload|timeout|Diarisation vocale|incomplet|expiré|manquante|indisponible/i.test(
+            detail,
+          )
+            ? detail
+            : `Échec de la diarisation après envoi des morceaux. ${detail.slice(0, 180)}`;
+        return jsonError(friendly, 502, detail);
       }
     }
 
