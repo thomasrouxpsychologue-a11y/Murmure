@@ -530,7 +530,10 @@ export async function POST(request: Request) {
     }
 
     if (!raw.length) {
-      return jsonError("Aucun segment locuteur détecté.", 502);
+      return jsonError(
+        "OpenAI n’a détecté aucune parole (fichier trop court, silence, ou séance trop bruitée). Réessayez avec un enregistrement plus long, ou exportez en WAV depuis Plaud.",
+        502,
+      );
     }
 
     const result = buildDiarizationResult({

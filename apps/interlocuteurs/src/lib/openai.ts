@@ -12,9 +12,7 @@ const DIARIZE_FIELDS = {
   response_format: "diarized_json",
   chunking_strategy: "auto",
   language: "fr",
-  // Bias ASR toward French clinical dialogue (Plaud séances).
-  prompt:
-    "Entretien clinique en français entre un thérapeute et un patient. Transcrire fidèlement, sans résumer, en distinguant clairement les locuteurs.",
+  // gpt-4o-transcribe-diarize rejects `prompt` (400 invalid_value).
   temperature: "0",
 } as const;
 

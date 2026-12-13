@@ -20,6 +20,6 @@ const chunks = readFileSync(join(root, "src/lib/diarize-chunks.ts"), "utf8");
 assert.match(chunks, /json\.error \|\|\s*\n\s*json\.detail/);
 
 const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-assert.match(status, /interlocuteurs-phone-audit-2026-12-13h/);
+assert.match(status, /interlocuteurs-phone-audit-2026-12-13i/);
 
 console.log("ok INT-49 phase=run returns JSON 502, chip …13h");

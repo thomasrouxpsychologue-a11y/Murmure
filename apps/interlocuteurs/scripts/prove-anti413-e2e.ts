@@ -101,7 +101,7 @@ async function main() {
     buildId?: string;
     openaiReady?: boolean;
   };
-  assert.match(status.buildId || "", /interlocuteurs-phone-audit-2026-12-13h/);
+  assert.match(status.buildId || "", /interlocuteurs-phone-audit-2026-12-13i/);
   console.log("ok chip", status.buildId, "openaiReady=", status.openaiReady);
 
   // Unit: oversize rejected
