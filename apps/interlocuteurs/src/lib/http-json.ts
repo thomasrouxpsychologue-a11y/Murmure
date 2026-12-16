@@ -78,7 +78,11 @@ export async function readJsonResponse<T>(
       res.status === 524;
 
     if (!res.ok && gateway) {
-      throw new Error(`Serveur indisponible (${res.status}). Réessayez dans un moment.`);
+      throw new Error(
+        res.status === 502 || res.status === 504 || res.status === 524
+          ? `Le serveur a coupé la requête (${res.status}) — souvent un délai trop long sur un gros Plaud. Réimportez : l’app découpe maintenant en requêtes courtes.`
+          : `Serveur indisponible (${res.status}). Réessayez dans un moment.`,
+      );
     }
 
     throw new Error(

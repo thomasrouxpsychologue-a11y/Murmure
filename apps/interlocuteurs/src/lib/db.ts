@@ -42,6 +42,11 @@ create table if not exists audio_stage_parts (
 create index if not exists audio_stage_uploads_created_at
   on audio_stage_uploads (created_at);`,
   },
+  {
+    name: "002_audio_stage_meta.sql",
+    sql: `alter table audio_stage_uploads add column if not exists kind text;
+alter table audio_stage_uploads add column if not exists meta_json text;`,
+  },
 ];
 
 const cache = globalThis as unknown as {

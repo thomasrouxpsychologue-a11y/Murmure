@@ -46,6 +46,8 @@ type StageMeta = {
   bytesSoFar: number;
   name?: string;
   mime?: string;
+  kind?: string;
+  metaJson?: string;
 };
 
 function safeSubDir(sub: string): string {
@@ -121,8 +123,10 @@ async function loadUpload(
     filename: string | null;
     mime: string | null;
     created_at: unknown;
+    kind: string | null;
+    meta_json: string | null;
   }>(
-    `select sub, upload_id, chunk_total, filename, mime, created_at
+    `select sub, upload_id, chunk_total, filename, mime, created_at, kind, meta_json
      from audio_stage_uploads where sub = $1 and upload_id = $2`,
     [sub, uploadId],
   );
@@ -135,6 +139,8 @@ async function loadUpload(
     bytesSoFar: await uploadBytesSoFar(sub, uploadId),
     name: row.filename || undefined,
     mime: row.mime || undefined,
+    kind: row.kind || undefined,
+    metaJson: row.meta_json || undefined,
   };
 }
 
@@ -413,6 +419,147 @@ export async function clearStagedAudio(
   } catch {
     /* ignore */
   }
+}
+
+export type PreparedWavJob = {
+  uploadId: string;
+  partCount: number;
+  partStartsSec: number[];
+  overlapSec: number;
+  normalized: boolean;
+};
+
+/**
+ * Replace compressed staging with PCM WAV parts for short per-part OpenAI POSTs.
+ * Avoids one mega phase=run that the host kills with HTML 502.
+ */
+export async function storeWavPartsForDiarize(opts: {
+  sub: string;
+  uploadId: string;
+  parts: File[];
+  partStartsSec: number[];
+  overlapSec: number;
+  filename?: string;
+  normalized: boolean;
+}): Promise<PreparedWavJob> {
+  const sub = safeSubDir(opts.sub);
+  const uploadId = assertUploadId(opts.uploadId);
+  if (!opts.parts.length) {
+    throw new Error("Aucune partie WAV après conversion ffmpeg.");
+  }
+  if (opts.parts.length > STAGE_MAX_PARTS) {
+    throw new Error(
+      `Trop de parties WAV après découpe (max ${STAGE_MAX_PARTS}).`,
+    );
+  }
+  await deleteUpload(sub, uploadId);
+  const metaJson = JSON.stringify({
+    partStartsSec: opts.partStartsSec,
+    overlapSec: opts.overlapSec,
+    normalized: opts.normalized,
+  });
+  await sql(
+    `insert into audio_stage_uploads
+       (sub, upload_id, chunk_total, filename, mime, kind, meta_json)
+     values ($1, $2, $3, $4, $5, $6, $7)`,
+    [
+      sub,
+      uploadId,
+      opts.parts.length,
+      opts.filename || "audio.wav",
+      "audio/wav",
+      "wav",
+      metaJson,
+    ],
+  );
+  for (let i = 0; i < opts.parts.length; i++) {
+    const part = opts.parts[i]!;
+    const bytes = new Uint8Array(await part.arrayBuffer());
+    if (bytes.length > STAGE_MAX_TOTAL_BYTES) {
+      await deleteUpload(sub, uploadId);
+      throw new Error("Partie WAV hors limites après conversion.");
+    }
+    await sql(
+      `insert into audio_stage_parts (sub, upload_id, chunk_index, bytes)
+       values ($1, $2, $3, $4)`,
+      [sub, uploadId, i, Buffer.from(bytes)],
+    );
+  }
+  return {
+    uploadId,
+    partCount: opts.parts.length,
+    partStartsSec: opts.partStartsSec,
+    overlapSec: opts.overlapSec,
+    normalized: opts.normalized,
+  };
+}
+
+export async function readPreparedWavMeta(
+  sub: string,
+  uploadId: string,
+): Promise<{
+  partCount: number;
+  partStartsSec: number[];
+  overlapSec: number;
+  normalized: boolean;
+}> {
+  const meta = await assertStageOwner(sub, uploadId);
+  if (!meta || meta.kind !== "wav") {
+    throw new Error(
+      "Préparation audio expirée ou incomplete. Réimportez le fichier Plaud.",
+    );
+  }
+  let partStartsSec: number[] = [];
+  let overlapSec = 0;
+  let normalized = false;
+  try {
+    const parsed = JSON.parse(meta.metaJson || "{}") as {
+      partStartsSec?: number[];
+      overlapSec?: number;
+      normalized?: boolean;
+    };
+    partStartsSec = Array.isArray(parsed.partStartsSec)
+      ? parsed.partStartsSec.map(Number)
+      : [];
+    overlapSec = Number(parsed.overlapSec) || 0;
+    normalized = Boolean(parsed.normalized);
+  } catch {
+    /* keep defaults */
+  }
+  return {
+    partCount: meta.total,
+    partStartsSec,
+    overlapSec,
+    normalized,
+  };
+}
+
+export async function readWavPartFile(
+  sub: string,
+  uploadId: string,
+  index: number,
+): Promise<File> {
+  const meta = await readPreparedWavMeta(sub, uploadId);
+  if (!Number.isInteger(index) || index < 0 || index >= meta.partCount) {
+    throw new Error(`Index de partie WAV invalide (${index + 1}).`);
+  }
+  const safeSub = safeSubDir(sub);
+  const id = assertUploadId(uploadId);
+  const rows = await sql<{ bytes: unknown }>(
+    `select bytes from audio_stage_parts
+     where sub = $1 and upload_id = $2 and chunk_index = $3`,
+    [safeSub, id, index],
+  );
+  const row = rows[0];
+  if (!row) {
+    throw new Error(
+      `Partie WAV manquante (${index + 1}/${meta.partCount}). Réimportez.`,
+    );
+  }
+  const bytes = asBytes(row.bytes);
+  return new File([bytes], `part-${String(index + 1).padStart(3, "0")}.wav`, {
+    type: "audio/wav",
+  });
 }
 
 /**

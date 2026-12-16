@@ -38,7 +38,7 @@ const root = join(__dirname, "..");
     "utf8",
   );
   assert.match(status, /stageDbReady/);
-  assert.match(status, /interlocuteurs-phone-audit-2026-12-13k/);
+  assert.match(status, /interlocuteurs-phone-audit-2026-12-13l/);
   console.log("ok static INT-55: embed migrate + directRun + whole no-stage");
 }
 
