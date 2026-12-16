@@ -62,6 +62,14 @@ type PartResponse = {
   error?: string;
   detail?: string;
   serverMp3?: boolean;
+  ok?: boolean;
+  prepared?: boolean;
+  uploadId?: string;
+  partCount?: number;
+  partStartsSec?: number[];
+  overlapSec?: number;
+  chunkIndex?: number;
+  chunkTotal?: number;
 };
 
 function is413(err: unknown): boolean {
@@ -209,14 +217,14 @@ export async function diarizeServerMp3Parts(opts: {
       : "Envoi audio — conversion ffmpeg serveur…",
   );
 
-  let last: PartResponse | null = null;
+  let prepared: PartResponse | null = null;
   for (let i = 0; i < total; i++) {
     const part = opts.parts[i]!;
     const isLast = i === total - 1;
     opts.onProgress?.(
       total > 1
-        ? `Audio ${i + 1}/${total} → serveur${isLast ? " · diarisation…" : "…"}`
-        : "Audio → serveur · diarisation…",
+        ? `Audio ${i + 1}/${total} → serveur${isLast ? " · conversion…" : "…"}`
+        : "Audio → serveur · conversion ffmpeg…",
     );
 
     const form = new FormData();
@@ -252,7 +260,7 @@ export async function diarizeServerMp3Parts(opts: {
             ? err
             : new Error("Envoi audio impossible (réseau).");
         }
-        const json = await readJsonResponse<PartResponse & { ok?: boolean }>(
+        const json = await readJsonResponse<PartResponse>(
           res,
           "Diarisation audio impossible",
         );
@@ -290,47 +298,133 @@ export async function diarizeServerMp3Parts(opts: {
     );
 
     if (!isLast) continue;
-    last = data;
+    prepared = data;
   }
 
-  if (!last?.result && !last?.raw?.length) {
-    throw new Error(
-      last?.error ||
-        "Diarisation vide après conversion serveur. Réessayez ou exportez en WAV depuis Plaud.",
-    );
-  }
-
-  if (last.result && last.markdown) {
+  // Short audio: run returned full narration already.
+  if (prepared?.result && prepared.markdown) {
     return {
-      result: last.result,
-      markdown: last.markdown,
-      method: last.method || "gpt-4o-transcribe-diarize",
-      precision: Boolean(last.precision),
+      result: prepared.result,
+      markdown: prepared.markdown,
+      method: prepared.method || "gpt-4o-transcribe-diarize",
+      precision: Boolean(prepared.precision),
+    };
+  }
+  if (prepared?.raw?.length && !prepared.prepared) {
+    const result = buildDiarizationResult({
+      title: opts.title,
+      createdAt,
+      method: prepared.method || "gpt-4o-transcribe-diarize",
+      raw: prepared.raw,
+    });
+    const turns = resultToTurns(result).map((t) => ({
+      speaker: t.speaker,
+      text: t.text,
+    }));
+    return {
+      result,
+      markdown: turnsToMarkdown({ title: opts.title, createdAt, turns }),
+      method: result.method,
+      precision: false,
     };
   }
 
-  // Reconstruct from raw if needed.
-  const raw = last.raw || [];
+  const partCount = prepared?.partCount || 0;
+  const wavUploadId = prepared?.uploadId || uploadId;
+  const partStartsSec = prepared?.partStartsSec || [];
+  const overlapSec = prepared?.overlapSec || 0;
+  if (!prepared?.prepared || partCount < 1) {
+    throw new Error(
+      prepared?.error ||
+        "Préparation audio incomplète. Réessayez ou exportez en WAV depuis Plaud.",
+    );
+  }
+
+  opts.onProgress?.(
+    `Diarisation OpenAI · ${partCount} parties (requêtes courtes)…`,
+  );
+  const partRaws: RawDiarizedSegment[][] = [];
+  for (let i = 0; i < partCount; i++) {
+    opts.onProgress?.(`Diarisation ${i + 1}/${partCount}…`);
+    const form = new FormData();
+    form.append("title", opts.title);
+    form.append("createdAt", createdAt);
+    form.append("engine", opts.engine);
+    form.append("phase", "part");
+    form.append("uploadId", wavUploadId);
+    form.append("chunkIndex", String(i));
+    form.append("chunkTotal", String(partCount));
+
+    const data = await withBackgroundRetries(
+      async () => {
+        const res = await apiFetch("/api/diarize-audio", {
+          method: "POST",
+          body: form,
+          timeoutMs: RUN_POST_TIMEOUT_MS,
+        });
+        const json = await readJsonResponse<PartResponse>(
+          res,
+          "Diarisation partie impossible",
+        );
+        if (!res.ok) {
+          throw new Error(
+            json.error ||
+              json.detail ||
+              `Diarisation partie ${i + 1}/${partCount} échouée (${res.status}).`,
+          );
+        }
+        return json;
+      },
+      {
+        maxAttempts: 4,
+        onWaiting: ({ attempt }) => {
+          opts.onProgress?.(
+            `Partie ${i + 1}/${partCount} — nouvel essai ${attempt}…`,
+          );
+        },
+      },
+    );
+    partRaws.push(data.raw || []);
+  }
+
+  const halfOverlap = overlapSec / 2;
+  const raw: RawDiarizedSegment[] = [];
+  for (let i = 0; i < partRaws.length; i++) {
+    const off = partStartsSec[i] ?? 0;
+    for (const s of partRaws[i]!) {
+      const localStart = s.start ?? 0;
+      if (i > 0 && halfOverlap > 0 && localStart < halfOverlap) continue;
+      const text = (s.text || "").trim();
+      if (!text) continue;
+      raw.push({
+        speaker: s.speaker,
+        text,
+        start: localStart + off,
+        end: (s.end ?? s.start ?? 0) + off,
+        confidence: s.confidence,
+      });
+    }
+  }
+  if (!raw.length) {
+    throw new Error(
+      "OpenAI n’a détecté aucune parole (fichier trop court, silence, ou séance trop bruitée). Réessayez avec un enregistrement plus long, ou exportez en WAV depuis Plaud.",
+    );
+  }
   const result = buildDiarizationResult({
     title: opts.title,
     createdAt,
-    method: last.method || "gpt-4o-transcribe-diarize",
+    method: "gpt-4o-transcribe-diarize",
     raw,
   });
   const turns = resultToTurns(result).map((t) => ({
     speaker: t.speaker,
     text: t.text,
   }));
-  const markdown = turnsToMarkdown({
-    title: opts.title,
-    createdAt,
-    turns,
-  });
   return {
     result,
-    markdown,
+    markdown: turnsToMarkdown({ title: opts.title, createdAt, turns }),
     method: result.method,
-    precision: Boolean(last.precision),
+    precision: false,
   };
 }
 
@@ -546,10 +640,15 @@ export async function diarizePartsParallel(opts: {
   method: string;
   precision: boolean;
 }> {
-  // Safari / phone multi-chunk: opaque staging → shared SQL → server ffmpeg.
-  // "whole" compressed (≤ gateway): single POST without phase=stage|run —
-  // never touch staging DB (avoids false 502 when DB/migrate is cold).
-  if (opts.method === "server-mp3") {
+  // Compressed (phone opaque or whole ≤ gateway): stage/prepare then short
+  // phase=part OpenAI calls — never one mega run the host kills with HTML 502.
+  const wholeCompressed =
+    opts.method === "whole" &&
+    opts.parts.length >= 1 &&
+    opts.parts.some((p) =>
+      looksCompressedUploadName(p.name || "", p.type || ""),
+    );
+  if (opts.method === "server-mp3" || wholeCompressed) {
     const named = opts.parts.find((p) =>
       looksCompressedUploadName(p.name || "", p.type || ""),
     );
