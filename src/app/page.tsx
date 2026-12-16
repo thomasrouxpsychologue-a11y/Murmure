@@ -1,5 +1,5 @@
-import { AppShell } from "../components/AppShell";
+import { LaunchChooser } from "../components/LaunchChooser";
 
 export default function Home() {
-  return <AppShell />;
+  return <LaunchChooser />;
 }

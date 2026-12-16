@@ -4,7 +4,7 @@ import { hasOpenAiKey } from "../../../lib/openai";
 export const runtime = "nodejs";
 
 /** Bump when shipping UI users must not confuse with cache. */
-const BUILD_ID = "precision-diarization-2026-12-05a";
+const BUILD_ID = "murmure-resume-2026-12-16a";
 
 export async function GET() {
   const ready = hasOpenAiKey();
@@ -13,7 +13,7 @@ export async function GET() {
       whisperReady: ready,
       llmReady: ready,
       buildId: BUILD_ID,
-      product: "import-only",
+      product: "resume-only",
     },
     { headers: { "cache-control": "private, no-store" } },
   );

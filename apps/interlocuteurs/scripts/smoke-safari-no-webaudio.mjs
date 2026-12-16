@@ -27,10 +27,12 @@ const root = join(__dirname, "..");
 
 {
   const chunks = readFileSync(join(root, "src/lib/diarize-chunks.ts"), "utf8");
-  assert.match(chunks, /wholeLooksCompressed/);
+  // INT-57: whole compressed → server-mp3 path (prepare + phase=part), not WebAudio.
+  assert.match(chunks, /wholeCompressed|method === \"whole\"/);
   assert.match(chunks, /server-mp3/);
+  assert.match(chunks, /phase\", \"part\"/);
   assert.match(chunks, /isAppleWebKit\(\) \? 1/);
-  console.log("ok diarize-chunks: server-mp3 + whole compressed, serial on WebKit");
+  console.log("ok diarize-chunks: server-mp3 + whole→prepare+part, serial on WebKit");
 }
 
 {

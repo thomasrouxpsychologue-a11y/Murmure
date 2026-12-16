@@ -269,6 +269,9 @@ export async function POST(request: Request) {
       } catch (err) {
         const detail = err instanceof Error ? err.message : "unknown";
         console.error("diarize-audio phase=part failed", detail);
+        if (/aucune parole|silence/i.test(detail)) {
+          return jsonError(detail, 422, detail);
+        }
         return jsonError(
           /OpenAI|ffmpeg|WAV|expiré|manquante|Préparation|partie/i.test(detail)
             ? detail
@@ -433,6 +436,9 @@ export async function POST(request: Request) {
         } catch (err) {
           const detail = err instanceof Error ? err.message : "unknown";
           console.error("diarize-audio directRun/prepare failed", detail);
+          if (/aucune parole|silence/i.test(detail)) {
+            return jsonError(detail, 422, detail);
+          }
           const friendly =
             /OPENAI_API_KEY|OpenAI|Plaud|429|413|quota|Clé OpenAI|morceau|WAV 16 kHz|ffmpeg|audio lisible|M4A|FLAC|MP3|upload|timeout|Diarisation vocale|incomplet|expiré|manquante|indisponible|DATABASE_URL|staging/i.test(
               detail,
@@ -771,6 +777,9 @@ export async function POST(request: Request) {
   } catch (err) {
     const detail = err instanceof Error ? err.message : "unknown";
     console.error("diarize-audio failed", detail);
+    if (/aucune parole|silence/i.test(detail)) {
+      return jsonError(detail, 422, detail);
+    }
     // Prefer actionable French messages already thrown by openai / ffmpeg / pipeline.
     const friendly =
       /OPENAI_API_KEY|OpenAI|Plaud|429|413|quota|Clé OpenAI|morceau audio|WAV 16 kHz|ffmpeg|audio lisible|M4A|FLAC|MP3|upload/i.test(

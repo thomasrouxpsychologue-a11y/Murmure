@@ -154,6 +154,8 @@ async function main() {
 
   rmSync(dir, { recursive: true, force: true });
   console.log(`PROOF_OK webaudio-nostage pipeOk=${pipeOk}`);
+  // PGlite / pool keep the event loop alive — exit explicitly for audit:phone.
+  process.exit(0);
 }
 
 main().catch((err) => {

@@ -36,6 +36,7 @@ export function isMurmureOrigin(origin: string): boolean {
     const u = new URL(origin);
     return (
       u.origin === new URL(MURMURE_LIVE_URL).origin ||
+      /^murmure([a-z0-9-]*)\.apps\.grok\.bot$/i.test(u.hostname) ||
       u.hostname === "localhost" ||
       u.hostname === "127.0.0.1"
     );

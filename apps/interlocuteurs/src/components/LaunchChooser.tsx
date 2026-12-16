@@ -47,11 +47,11 @@ export function LaunchChooser() {
       <main className="main main-chooser">
         <section className="chooser-hero" aria-label="Interlocuteurs">
           <p className="brand">Interlocuteurs</p>
-          <h1 className="headline">Étape 1 · Plaud → texte</h1>
+          <h1 className="headline">Diarisation Plaud → texte</h1>
           <p className="lede">
-            Importez un export <strong>Plaud Note</strong> (WAV, MP3, M4A, ALAC, FLAC…), obtenez
-            une narration diarisée, puis enregistrez le texte pour l’étape 2
-            (Murmure).
+            Une seule chose : importer un export <strong>Plaud Note</strong>{" "}
+            (WAV, MP3, M4A, ALAC, FLAC…) et obtenir une narration diarisée.
+            Le résumé se fait dans Murmure.
           </p>
 
           <div className="chooser-cards">
@@ -59,8 +59,8 @@ export function LaunchChooser() {
               <span className="chooser-kicker">Téléphone</span>
               <span className="chooser-title">OpenAI seul</span>
               <span className="chooser-copy">
-                Import Plaud → diarisation OpenAI → narration → enregistrer pour
-                l’étape 2. Sans sidecar ni réglages GPU.
+                Import Plaud → diarisation OpenAI → narration. Sans sidecar ni
+                réglages GPU.
               </span>
             </Link>
             <Link href="/desktop" className="chooser-card chooser-desktop">
@@ -74,13 +74,11 @@ export function LaunchChooser() {
           </div>
 
           <p className="lede sister-lede">
-            Après diarisation,{" "}
-            <strong>Enregistrer le texte pour l’étape 2</strong> envoie la
-            narration vers{" "}
+            Pour le résumé, ouvrez{" "}
             <a href={MURMURE_LIVE_URL} target="_blank" rel="noopener noreferrer">
-              murmure.apps.grok.bot
-            </a>
-            .
+              Murmure
+            </a>{" "}
+            après la narration (ou via « Ouvrir Murmure · résumé »).
           </p>
 
           <p className="build-chip" role="status">

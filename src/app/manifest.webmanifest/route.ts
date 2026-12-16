@@ -7,11 +7,13 @@ export function GET() {
     {
       name: "Murmure",
       short_name: "Murmure",
-      description: "Journal audio privé — import, transcription Whisper, notes.",
-      start_url: "/",
+      description:
+        "Résumé clinique — texte diarisé → plan → document. Diarisation dans Interlocuteurs.",
+      start_url: "/mobile",
       display: "standalone",
       background_color: "#102018",
       theme_color: "#102018",
+      lang: "fr",
       icons: [
         {
           src: "/icons/icon-192.png",
@@ -24,6 +26,20 @@ export function GET() {
           sizes: "512x512",
           type: "image/png",
           purpose: "any maskable",
+        },
+      ],
+      shortcuts: [
+        {
+          name: "Téléphone",
+          short_name: "Mobile",
+          description: "Résumé sur téléphone",
+          url: "/mobile",
+        },
+        {
+          name: "Ordinateur",
+          short_name: "Bureau",
+          description: "Résumé sur ordinateur",
+          url: "/desktop",
         },
       ],
     },

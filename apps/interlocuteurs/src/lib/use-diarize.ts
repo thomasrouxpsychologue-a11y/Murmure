@@ -395,7 +395,7 @@ export function useDiarize(
             .join(" · "),
         );
         setStatusMsg(
-          "Narration prête — enregistrez le texte pour l’étape 2.",
+          "Narration prête — ouvrez Murmure pour le résumé.",
         );
       } catch (err) {
         if (isAuthSessionError(err)) {

@@ -24,9 +24,9 @@ const sans = localFont({
 });
 
 export const metadata: Metadata = {
-  title: "Murmure — Journal vocal",
+  title: "Murmure — Résumé",
   description:
-    "Importez un audio (Plaud, téléphone…) et retrouvez-le en texte dans votre journal.",
+    "Résumé clinique : partir d’une narration (Interlocuteurs) pour produire un compte rendu. Téléphone et ordinateur.",
   applicationName: "Murmure",
   icons: {
     icon: [
