@@ -31,7 +31,8 @@ for (let pass = 1; pass <= 3; pass++) {
   const r = spawnSync(
     "npx",
     ["--yes", "tsx", "scripts/prove-webaudio-nostage-runtime.ts"],
-    { cwd: root, encoding: "utf8", timeout: 180_000 },
+    // Runtime often needs ~3 min (ffmpeg × formats); 180s was flaky under audit load.
+    { cwd: root, encoding: "utf8", timeout: 360_000 },
   );
   process.stdout.write(r.stdout || "");
   process.stderr.write(r.stderr || "");

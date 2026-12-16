@@ -274,9 +274,12 @@ const PART = Math.floor(2.5 * 1024 * 1024);
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
   assert.match(status, /interlocuteurs-phone-audit-2026-12-13l/);
-  assert.match(status, /setupHint = openaiReady/);
+  // Phone setupHint is OpenAI / stageDb only (precision lives in precisionSetupHint).
+  assert.match(status, /setupHint = !openaiReady/);
+  assert.match(status, /OPENAI_API_KEY manquante/);
+  assert.match(status, /precisionSetupHint/);
   assert.match(status, /ffmpegReady/);
-  console.log("ok status build …12-13h + OpenAI-only setupHint + ffmpeg");
+  console.log("ok status build …13l + phone OpenAI setupHint + ffmpeg");
 }
 
 {
@@ -331,7 +334,7 @@ const PART = Math.floor(2.5 * 1024 * 1024);
     "utf8",
   );
   assert.match(panel, /Copier le texte/);
-  assert.match(panel, /Enregistrer le texte pour l’étape 2/);
+  assert.match(panel, /Ouvrir Murmure · résumé/);
   const link = readFileSync(join(root, "src/lib/murmure-link.ts"), "utf8");
   assert.match(link, /https:\/\/murmure\.apps\.grok\.bot/);
   assert.doesNotMatch(link, /murmure-5075/);

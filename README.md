@@ -1,20 +1,22 @@
-# Murmure — journal audio → texte
+# Murmure — résumé clinique
 
-Application web mobile-first (UI française) pour **importer** un audio (Plaud Note Pro, téléphone, tout fichier), le transcrire (OpenAI Whisper), et le classer dans un journal par jour.
+Application web (téléphone + ordinateur) pour **résumer** une narration : plan → document → journal.
 
-**Pas d’enregistrement micro** — Murmure retranscrit uniquement.
+La **diarisation Plaud** vit dans l’app sœur **Interlocuteurs** (`apps/interlocuteurs`).
 
-## Fonctionnalités
+## Deux apps
 
-- Import fichier audio local
-- Transcription via Whisper (`OPENAI_API_KEY`) ou **mode démo** explicite si la clé manque
-- **Diarisation** structurée (qui parle quand) : frise, renommage des locuteurs, export JSON / SRT / Markdown
-- Entrées de journal : date/heure, titre éditable, transcription, résumé court optionnel
-- Liste par jour, détail, recherche dans les transcriptions
-- Persistance **IndexedDB** dans le navigateur (v1 — pas de sync multi-appareil)
-- Export JSON local du journal (onglet Compte)
-- App dédiée **Interlocuteurs** (`apps/interlocuteurs`) — étape 1 Plaud → diarisation OpenAI → narration → texte pour Murmure ; surfaces `/mobile` (PWA) et `/desktop`
-- Lien produit : Interlocuteurs → **Enregistrer le texte pour l’étape 2** ; Murmure → lien vers `interlocuteurs.apps.grok.bot`
+| App | Rôle | Surfaces |
+|-----|------|----------|
+| **Interlocuteurs** | Diarisation Plaud → texte | `/mobile`, `/desktop` |
+| **Murmure** | Résumé / compte rendu | `/mobile`, `/desktop` |
+
+## Fonctionnalités Murmure
+
+- Recevoir une narration depuis Interlocuteurs (handoff / presse-papiers / JSON Compte)
+- Choisir un plan de compte rendu, rédiger, valider dans le journal
+- Persistance IndexedDB (v1 — pas de sync multi-appareil)
+- Import audio optionnel (Whisper) si besoin — préférer Interlocuteurs pour Plaud
 
 ## Démarrage local
 
@@ -23,26 +25,21 @@ npm install
 npm run dev
 ```
 
-Ouvrir [http://127.0.0.1:3000](http://127.0.0.1:3000).
+Ouvrir [http://127.0.0.1:3000](http://127.0.0.1:3000) → choisir Téléphone ou Ordinateur.
 
-Sans `OPENAI_API_KEY`, l’app fonctionne en mode démo et enregistre tout de même une entrée placeholder.
+Interlocuteurs en local : `cd apps/interlocuteurs && npm run dev` → port 3010.
 
-## Secrets (app publiée Cursor)
+## Secrets (apps publiées Cursor)
 
 | Nom | Rôle |
 |-----|------|
-| `OPENAI_API_KEY` | Whisper + résumé + diarisation Interlocuteurs |
-
-Ne jamais committer les secrets. Ils ne sont lus que côté serveur.
+| `OPENAI_API_KEY` | Whisper / résumé / diarisation Interlocuteurs |
 
 ## Structure
 
-- `src/app` — pages et routes API
-- `src/components` — UI (import, journal, détail, frise diarisation)
-- `src/lib` — IndexedDB, helpers OpenAI, diarisation structurée, types
-- `apps/interlocuteurs` — app diarisation dédiée (OpenAI ; package publié sans sidecar)
+- `src/app` — Murmure (pages + API résumé / report)
+- `apps/interlocuteurs` — diarisation dédiée
 - `services/interlocuteurs-precision-sidecar` — sidecar GPU optionnel (hors publish)
-- `cursor/identity.ts` — identité viewer (apps privées / équipe)
 
 ## Licence
 
