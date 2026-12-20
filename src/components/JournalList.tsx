@@ -28,7 +28,7 @@ export function JournalList({
         <span className="sr-only">Rechercher</span>
         <input
           type="search"
-          placeholder="Rechercher dans les transcriptions…"
+          placeholder="Rechercher dans les textes…"
           value={query}
           onChange={(e) => onQuery(e.target.value)}
           enterKeyHint="search"
@@ -39,7 +39,7 @@ export function JournalList({
         <p className="empty">
           {query
             ? "Aucune note ne correspond à cette recherche."
-            : "Votre journal est vide. Importez un premier audio."}
+            : "Votre journal est vide. Importez une première diarisation texte."}
         </p>
       ) : (
         groups.map((g) => (
