@@ -2,7 +2,6 @@
 
 import Link from "next/link";
 import { useRef, useState } from "react";
-import { snapshotPickedAudioFile } from "../lib/audio-file";
 import { MURMURE_LIVE_URL } from "../lib/murmure-link";
 import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
 import { useDiarize, type Engine } from "../lib/use-diarize";
@@ -31,21 +30,12 @@ export function DiarizeApp({ surface }: Props) {
    * iOS Safari invalidates `input.files[0]` as soon as `value` is cleared.
    * Byte-copy first, then clear — otherwise import flashes and diarize reads empty.
    */
-  async function onFileInputChange(input: HTMLInputElement) {
+  function onFileInputChange(input: HTMLInputElement) {
     const file = input.files?.[0];
     if (!file) return;
-    try {
-      const snapped = await snapshotPickedAudioFile(file);
+    void d.importPickedFile(file, () => {
       input.value = "";
-      void d.runDiarize(snapped, { alreadySnapshotted: true });
-    } catch (err) {
-      input.value = "";
-      d.reportError(
-        err instanceof Error
-          ? err.message
-          : "Fichier audio vide ou illisible (Safari). Réessayez.",
-      );
-    }
+    });
   }
 
   const precisionUp = Boolean(d.apiStatus?.precisionReady);
@@ -81,7 +71,7 @@ export function DiarizeApp({ surface }: Props) {
             target="_blank"
             rel="noopener noreferrer"
           >
-            Étape 2 · Murmure
+            Murmure · résumé
           </a>
         </nav>
 
@@ -94,14 +84,14 @@ export function DiarizeApp({ surface }: Props) {
             <h1 className="headline">
               {isMobile
                 ? "Import Plaud → narration"
-                : "Plaud → narration pour l’étape 2"}
+                : "Plaud → narration diarisée"}
             </h1>
             <p className="lede">
               {isMobile
-                ? "Importez un audio Plaud depuis Fichiers (WAV, MP3, M4A, ALAC, FLAC…). Diarisation OpenAI, texte seul — puis enregistrez pour l’étape 2."
+                ? "Importez un audio Plaud depuis Fichiers (WAV, MP3, M4A, ALAC, FLAC…). Envoi par morceaux sans décodage lourd Safari — diarisation OpenAI, texte seul. Résumé : Murmure."
                 : precisionUp
-                  ? "Glissez un export Plaud (tous formats audio courants). Pipeline pyannote + Whisper — ou OpenAI en secours."
-                  : "Glissez un export Plaud (WAV, MP3, M4A, ALAC, FLAC…). OpenAI actif ; le chemin précision (pyannote) se configure plus tard."}
+                  ? "Glissez un export Plaud (tous formats audio courants). Pipeline pyannote + Whisper — ou OpenAI en secours. Résumé dans Murmure."
+                  : "Glissez un export Plaud (WAV, MP3, M4A, ALAC, FLAC…). OpenAI actif ; le chemin précision (pyannote) se configure plus tard. Résumé dans Murmure."}
             </p>
           </div>
 
@@ -141,7 +131,7 @@ export function DiarizeApp({ surface }: Props) {
                 : "Glissez-déposez un export Plaud Note Pro (tous formats audio courants). .wave / sans extension / octet-stream : détection automatique."}
             </p>
             <p className="plaud-badge" role="note">
-              Étape 1 · Plaud → texte
+              Diarisation · Plaud → texte
             </p>
 
             {!isMobile ? (

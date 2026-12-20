@@ -1320,3 +1320,108 @@ code {
   margin: 0;
   line-height: 1.5;
 }
+
+/* Surface switcher (phone / desktop) */
+.surface-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.55rem;
+  margin: 0.75rem 0 0;
+  font-size: 0.88rem;
+  color: var(--muted);
+}
+
+.nav-home {
+  color: var(--sand-bright);
+  text-decoration: none;
+  font-family: var(--font-display);
+  font-weight: 600;
+}
+
+.nav-switch {
+  margin-left: auto;
+  color: var(--muted);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.nav-switch.nav-sister {
+  margin-left: 0.75rem;
+}
+
+.nav-current {
+  color: var(--text);
+}
+
+.nav-sep {
+  opacity: 0.5;
+}
+
+/* Launch chooser */
+.shell-chooser {
+  max-width: none;
+}
+
+.main-chooser {
+  width: min(720px, calc(100% - 2rem));
+  margin: 0 auto;
+  padding-top: 3rem;
+}
+
+.chooser-hero {
+  display: grid;
+  gap: 1rem;
+  animation: rise 700ms ease-out both;
+}
+
+.chooser-cards {
+  display: grid;
+  gap: 0.85rem;
+  margin-top: 1.25rem;
+}
+
+.chooser-card {
+  display: grid;
+  gap: 0.35rem;
+  padding: 1.25rem 1.2rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: rgba(16, 32, 24, 0.55);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 160ms ease, background 160ms ease;
+}
+
+.chooser-card:hover,
+.chooser-card:focus-visible {
+  border-color: rgba(143, 191, 154, 0.45);
+  background: rgba(22, 48, 36, 0.72);
+  outline: none;
+}
+
+.chooser-kicker {
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--lichen);
+}
+
+.chooser-title {
+  font-family: var(--font-display);
+  font-size: 1.35rem;
+  font-weight: 600;
+  color: var(--sand-bright);
+}
+
+.chooser-copy {
+  font-size: 0.95rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+@media (min-width: 640px) {
+  .chooser-cards {
+    grid-template-columns: 1fr 1fr;
+  }
+}

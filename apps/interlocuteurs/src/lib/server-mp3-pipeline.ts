@@ -1,22 +1,19 @@
 /**
- * Server path for Plaud MP3 (and other compressed audio):
- * stage opaque byte chunks → reassemble → ffmpeg PCM WAV 16 kHz mono →
- * RIFF-split with overlap → OpenAI diarize → stitch.
+ * Server path for Plaud compressed audio (stage/run + single-buffer):
+ * reassembled bytes → ffmpeg PCM WAV 16 kHz mono → RIFF-split → OpenAI.
  *
- * Never trusts client-only decode; never sends raw MPEG frame-slices to OpenAI.
- *
- * Security: staging is bound to the signed-in viewer (`sub`), capped in
- * bytes/parts, short TTL, cleaned on run complete/fail.
+ * Staging is shared SQL (Postgres when published via cursor-app.json;
+ * PGlite locally). In-memory Map fails on multi-instance Cursor hosts —
+ * stage POSTs and phase=run often land on different processes →
+ * "Upload MP3 incomplet ou expiré" JSON 502.
  */
 
-import { promises as fs } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import {
   CHUNK_OVERLAP_SECONDS,
   GATEWAY_MAX_BYTES,
   OPENAI_WAV_PART_BYTES,
 } from "./audio-limits";
+import { sql } from "./db";
 import { buildDiarizationResult, resultToTurns } from "./diarization-build";
 import type { RawDiarizedSegment } from "./diarization-types";
 import { turnsToMarkdown } from "./diarize-md";
@@ -27,24 +24,19 @@ import {
 import { whisperTranscribeDiarized } from "./openai";
 import { planWavChunks } from "./wav-split";
 
-const STAGE_ROOT = join(tmpdir(), "interlocuteurs-mp3-stage");
-
 /**
  * SECURITY HARD CAPS — staged compressed audio (Plaud MP3/M4A/…).
  * NEVER allow 400 parts or ~1 GB staging. Literals duplicated in the route.
- * - total bytes ≤ 83886080 (80 Mo) — long Plaud sessions at ~128 kbps
- * - parts ≤ 160 (512 KiB gateway → need more parts than the old 40×3 Mo scheme)
+ * - total bytes ≤ 83886080 (80 Mo)
+ * - parts ≤ 160 (512 KiB gateway)
  * - part ≤ GATEWAY (512 KiB)
- * - uploads per viewer ≤ 2
+ * - uploads per viewer ≤ 4
  * - TTL 10 minutes
- * - path always includes sanitized identity.sub
  */
 export const STAGE_MAX_TOTAL_BYTES = 80 * 1024 * 1024; // 83886080
-export const STAGE_MAX_PARTS = 160; // hard ceiling — not 400 / not unbounded
+export const STAGE_MAX_PARTS = 160;
 export const STAGE_MAX_PART_BYTES = GATEWAY_MAX_BYTES; // ≤ 512 * 1024
-/** Short TTL — incomplete uploads vanish quickly (not 30 minutes). */
 export const STAGE_TTL_MS = 10 * 60 * 1000;
-/** Concurrent in-flight uploadIds per viewer. */
 export const STAGE_MAX_UPLOADS_PER_VIEWER = 4;
 
 type StageMeta = {
@@ -52,9 +44,10 @@ type StageMeta = {
   sub: string;
   createdAt: number;
   bytesSoFar: number;
-  /** Original container name (audio.m4a, audio.flac…) for ffmpeg sniff fallback. */
   name?: string;
   mime?: string;
+  kind?: string;
+  metaJson?: string;
 };
 
 function safeSubDir(sub: string): string {
@@ -70,124 +63,143 @@ function assertUploadId(uploadId: string): string {
   return uploadId;
 }
 
-function viewerRoot(sub: string): string {
-  return join(STAGE_ROOT, safeSubDir(sub));
-}
-
-function stageDir(sub: string, uploadId: string): string {
-  return join(viewerRoot(sub), assertUploadId(uploadId));
-}
-
-async function ensureDir(path: string): Promise<void> {
-  await fs.mkdir(path, { recursive: true });
-}
-
-async function dirSizeBytes(dir: string): Promise<number> {
-  try {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-    let total = 0;
-    for (const ent of entries) {
-      const p = join(dir, ent.name);
-      if (ent.isDirectory()) {
-        total += await dirSizeBytes(p);
-      } else if (ent.isFile()) {
-        const st = await fs.stat(p);
-        total += st.size;
-      }
-    }
-    return total;
-  } catch {
-    return 0;
+function asBytes(value: unknown): Uint8Array {
+  if (value instanceof Uint8Array) return value;
+  if (Buffer.isBuffer(value)) return new Uint8Array(value);
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (typeof value === "string") {
+    // PGlite / some drivers may return hex `\x…` or base64 — prefer Buffer.
+    return new Uint8Array(Buffer.from(value));
   }
+  throw new Error("Données audio staging illisibles.");
 }
 
-async function countViewerUploads(sub: string): Promise<number> {
-  try {
-    const root = viewerRoot(sub);
-    const entries = await fs.readdir(root, { withFileTypes: true });
-    return entries.filter((e) => e.isDirectory()).length;
-  } catch {
-    return 0;
+function createdAtMs(value: unknown): number {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "string" || typeof value === "number") {
+    const t = new Date(value).getTime();
+    if (Number.isFinite(t)) return t;
   }
+  return Date.now();
 }
 
-async function readMeta(dir: string): Promise<StageMeta | null> {
-  try {
-    return JSON.parse(
-      await fs.readFile(join(dir, "meta.json"), "utf8"),
-    ) as StageMeta;
-  } catch {
-    return null;
-  }
+async function viewerUploadCount(sub: string): Promise<number> {
+  const rows = await sql<{ n: number | string }>(
+    `select count(*)::int as n from audio_stage_uploads where sub = $1`,
+    [sub],
+  );
+  return Number(rows[0]?.n ?? 0);
 }
 
-async function writeMeta(dir: string, meta: StageMeta): Promise<void> {
-  await fs.writeFile(join(dir, "meta.json"), JSON.stringify(meta));
+async function viewerBytes(sub: string): Promise<number> {
+  const rows = await sql<{ total: number | string | null }>(
+    `select coalesce(sum(octet_length(bytes)), 0)::bigint as total
+     from audio_stage_parts where sub = $1`,
+    [sub],
+  );
+  return Number(rows[0]?.total ?? 0);
 }
 
-/** Best-effort cleanup of stale staging dirs (all viewers). */
+async function uploadBytesSoFar(
+  sub: string,
+  uploadId: string,
+): Promise<number> {
+  const rows = await sql<{ total: number | string | null }>(
+    `select coalesce(sum(octet_length(bytes)), 0)::bigint as total
+     from audio_stage_parts where sub = $1 and upload_id = $2`,
+    [sub, uploadId],
+  );
+  return Number(rows[0]?.total ?? 0);
+}
+
+async function loadUpload(
+  sub: string,
+  uploadId: string,
+): Promise<StageMeta | null> {
+  const rows = await sql<{
+    sub: string;
+    upload_id: string;
+    chunk_total: number;
+    filename: string | null;
+    mime: string | null;
+    created_at: unknown;
+    kind: string | null;
+    meta_json: string | null;
+  }>(
+    `select sub, upload_id, chunk_total, filename, mime, created_at, kind, meta_json
+     from audio_stage_uploads where sub = $1 and upload_id = $2`,
+    [sub, uploadId],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    sub: row.sub,
+    total: Number(row.chunk_total),
+    createdAt: createdAtMs(row.created_at),
+    bytesSoFar: await uploadBytesSoFar(sub, uploadId),
+    name: row.filename || undefined,
+    mime: row.mime || undefined,
+    kind: row.kind || undefined,
+    metaJson: row.meta_json || undefined,
+  };
+}
+
+/** Best-effort cleanup of stale staging rows (TTL). */
 export async function sweepStaleStages(): Promise<void> {
-  try {
-    await ensureDir(STAGE_ROOT);
-    const viewers = await fs.readdir(STAGE_ROOT, { withFileTypes: true });
-    const now = Date.now();
-    await Promise.all(
-      viewers.map(async (viewer) => {
-        if (!viewer.isDirectory()) return;
-        const vdir = join(STAGE_ROOT, viewer.name);
-        let uploads: { name: string; isDirectory: () => boolean }[];
-        try {
-          uploads = await fs.readdir(vdir, { withFileTypes: true });
-        } catch {
-          return;
-        }
-        await Promise.all(
-          uploads.map(async (ent) => {
-            if (!ent.isDirectory()) return;
-            const dir = join(vdir, ent.name);
-            try {
-              const meta = await readMeta(dir);
-              const st = await fs.stat(dir);
-              const age = now - (meta?.createdAt ?? st.mtimeMs);
-              if (age > STAGE_TTL_MS) {
-                await fs.rm(dir, { recursive: true, force: true });
-              }
-            } catch {
-              /* ignore */
-            }
-          }),
-        );
-        // Drop empty viewer dirs.
-        try {
-          const left = await fs.readdir(vdir);
-          if (!left.length) await fs.rmdir(vdir).catch(() => undefined);
-        } catch {
-          /* ignore */
-        }
-      }),
-    );
-  } catch {
-    /* ignore */
-  }
+  const cutoff = new Date(Date.now() - STAGE_TTL_MS).toISOString();
+  await sql(
+    `delete from audio_stage_parts
+     where (sub, upload_id) in (
+       select sub, upload_id from audio_stage_uploads where created_at < $1::timestamptz
+     )`,
+    [cutoff],
+  );
+  await sql(
+    `delete from audio_stage_uploads where created_at < $1::timestamptz`,
+    [cutoff],
+  );
 }
 
-/**
- * Assert the signed-in viewer owns this uploadId (or it does not exist yet).
- * Throws FR Error on mismatch.
- */
 export async function assertStageOwner(
   sub: string,
   uploadId: string,
 ): Promise<StageMeta | null> {
-  const dir = stageDir(sub, uploadId);
-  const meta = await readMeta(dir);
+  const safeSub = safeSubDir(sub);
+  const id = assertUploadId(uploadId);
+  const meta = await loadUpload(safeSub, id);
   if (!meta) return null;
-  if (meta.sub !== sub) {
+  if (meta.sub !== safeSub) {
     throw new Error(
       "Ce dépôt MP3 appartient à une autre session. Réimportez le fichier.",
     );
   }
   return meta;
+}
+
+async function deleteUpload(sub: string, uploadId: string): Promise<void> {
+  await sql(
+    `delete from audio_stage_parts where sub = $1 and upload_id = $2`,
+    [sub, uploadId],
+  );
+  await sql(
+    `delete from audio_stage_uploads where sub = $1 and upload_id = $2`,
+    [sub, uploadId],
+  );
+}
+
+async function evictOldestUploads(sub: string): Promise<void> {
+  let open = await viewerUploadCount(sub);
+  while (open >= STAGE_MAX_UPLOADS_PER_VIEWER) {
+    const oldest = await sql<{ upload_id: string }>(
+      `select upload_id from audio_stage_uploads
+       where sub = $1 order by created_at asc limit 1`,
+      [sub],
+    );
+    const id = oldest[0]?.upload_id;
+    if (!id) break;
+    await deleteUpload(sub, id);
+    open = await viewerUploadCount(sub);
+  }
 }
 
 export async function stageAudioChunk(opts: {
@@ -196,14 +208,13 @@ export async function stageAudioChunk(opts: {
   chunkIndex: number;
   chunkTotal: number;
   bytes: Uint8Array;
-  /** Original filename / mime — preserved across opaque chunks for ffmpeg. */
   filename?: string;
   mime?: string;
 }): Promise<{ staged: number; total: number; bytesSoFar: number }> {
-  const { sub, uploadId, chunkIndex, chunkTotal, bytes } = opts;
-  if (!sub?.trim()) {
-    throw new Error("Session requise pour l’envoi MP3 fragmenté.");
-  }
+  const sub = safeSubDir(opts.sub);
+  const uploadId = assertUploadId(opts.uploadId);
+  const { chunkIndex, chunkTotal, bytes } = opts;
+
   if (
     !Number.isInteger(chunkIndex) ||
     !Number.isInteger(chunkTotal) ||
@@ -226,57 +237,34 @@ export async function stageAudioChunk(opts: {
   }
 
   await sweepStaleStages();
-  const dir = stageDir(sub, uploadId);
-  let meta = await readMeta(dir);
-
-  if (meta && meta.sub !== sub) {
-    throw new Error(
-      "Ce dépôt MP3 appartient à une autre session. Réimportez le fichier.",
-    );
-  }
+  let meta = await loadUpload(sub, uploadId);
 
   if (!meta) {
-    // Drop oldest incomplete uploads so retries never sticky-413 at the cap.
-    let open = await countViewerUploads(sub);
-    while (open >= STAGE_MAX_UPLOADS_PER_VIEWER) {
-      const root = viewerRoot(sub);
-      let oldestName: string | null = null;
-      let oldestAt = Number.POSITIVE_INFINITY;
-      try {
-        const entries = await fs.readdir(root, { withFileTypes: true });
-        for (const ent of entries) {
-          if (!ent.isDirectory()) continue;
-          if (ent.name === assertUploadId(uploadId)) continue;
-          const m = await readMeta(join(root, ent.name));
-          const created = m?.createdAt ?? 0;
-          if (created < oldestAt) {
-            oldestAt = created;
-            oldestName = ent.name;
-          }
-        }
-      } catch {
-        break;
-      }
-      if (!oldestName) break;
-      await clearStagedAudio(sub, oldestName);
-      open = await countViewerUploads(sub);
-    }
-    open = await countViewerUploads(sub);
-    if (open >= STAGE_MAX_UPLOADS_PER_VIEWER) {
+    await evictOldestUploads(sub);
+    if ((await viewerUploadCount(sub)) >= STAGE_MAX_UPLOADS_PER_VIEWER) {
       throw new Error(
         `Trop d’envois audio en cours (max ${STAGE_MAX_UPLOADS_PER_VIEWER}). Attendez la fin ou réessayez dans une minute.`,
       );
     }
-    const viewerBytes = await dirSizeBytes(viewerRoot(sub));
-    if (viewerBytes + bytes.length > STAGE_MAX_TOTAL_BYTES) {
+    if ((await viewerBytes(sub)) + bytes.length > STAGE_MAX_TOTAL_BYTES) {
       throw new Error(
         `Quota disque staging dépassé (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo). Réimportez un fichier plus court.`,
       );
     }
-    await ensureDir(dir);
+    await sql(
+      `insert into audio_stage_uploads (sub, upload_id, chunk_total, filename, mime)
+       values ($1, $2, $3, $4, $5)`,
+      [
+        sub,
+        uploadId,
+        chunkTotal,
+        opts.filename?.trim() || null,
+        opts.mime?.trim() || null,
+      ],
+    );
     meta = {
-      total: chunkTotal,
       sub,
+      total: chunkTotal,
       createdAt: Date.now(),
       bytesSoFar: 0,
       name: opts.filename?.trim() || undefined,
@@ -286,51 +274,68 @@ export async function stageAudioChunk(opts: {
     if (meta.total !== chunkTotal) {
       throw new Error("Nombre de morceaux MP3 incohérent — réimportez.");
     }
-    if (!meta.name && opts.filename?.trim()) meta.name = opts.filename.trim();
-    if (!meta.mime && opts.mime?.trim()) meta.mime = opts.mime.trim();
     const age = Date.now() - meta.createdAt;
     if (age > STAGE_TTL_MS) {
-      await clearStagedAudio(sub, uploadId);
+      await clearStagedAudio(opts.sub, opts.uploadId);
       throw new Error(
         "Upload MP3 expiré. Réimportez le fichier (garder l’écran allumé).",
       );
     }
+    if (opts.filename?.trim() || opts.mime?.trim()) {
+      await sql(
+        `update audio_stage_uploads
+         set filename = coalesce($3, filename),
+             mime = coalesce($4, mime)
+         where sub = $1 and upload_id = $2`,
+        [
+          sub,
+          uploadId,
+          opts.filename?.trim() || null,
+          opts.mime?.trim() || null,
+        ],
+      );
+    }
   }
 
-  if (meta.bytesSoFar + bytes.length > STAGE_MAX_TOTAL_BYTES) {
+  const existing = await sql<{ n: number | string }>(
+    `select coalesce(octet_length(bytes), 0)::int as n
+     from audio_stage_parts where sub = $1 and upload_id = $2 and chunk_index = $3`,
+    [sub, uploadId, chunkIndex],
+  );
+  const replaced = Number(existing[0]?.n ?? 0);
+  if (meta.bytesSoFar - replaced + bytes.length > STAGE_MAX_TOTAL_BYTES) {
     throw new Error(
       `Fichier MP3 trop volumineux pour l’envoi fragmenté (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo). Exportez un fichier plus court, ou en WAV mono 16 kHz depuis Plaud.`,
     );
   }
 
-  const partPath = join(dir, `${String(chunkIndex).padStart(4, "0")}.part`);
-  // Overwrite same index is OK (retry); adjust bytesSoFar if replacing.
-  let replaced = 0;
-  try {
-    const prev = await fs.stat(partPath);
-    replaced = prev.size;
-  } catch {
-    /* new part */
-  }
+  const payload = Buffer.from(bytes);
+  await sql(
+    `insert into audio_stage_parts (sub, upload_id, chunk_index, bytes)
+     values ($1, $2, $3, $4)
+     on conflict (sub, upload_id, chunk_index)
+     do update set bytes = excluded.bytes`,
+    [sub, uploadId, chunkIndex, payload],
+  );
 
-  await writeMeta(dir, meta);
-  await fs.writeFile(partPath, bytes);
-  meta.bytesSoFar = Math.max(0, meta.bytesSoFar - replaced) + bytes.length;
-  meta.total = chunkTotal;
-  await writeMeta(dir, meta);
-
-  const parts = (await fs.readdir(dir)).filter((n) => n.endsWith(".part"));
-  if (parts.length > STAGE_MAX_PARTS) {
-    await clearStagedAudio(sub, uploadId);
+  const partCount = await sql<{ n: number | string }>(
+    `select count(*)::int as n from audio_stage_parts
+     where sub = $1 and upload_id = $2`,
+    [sub, uploadId],
+  );
+  const staged = Number(partCount[0]?.n ?? 0);
+  if (staged > STAGE_MAX_PARTS) {
+    await clearStagedAudio(opts.sub, opts.uploadId);
     throw new Error(
       `Trop de morceaux MP3 (max ${STAGE_MAX_PARTS}). Réimportez un fichier plus court.`,
     );
   }
 
+  const bytesSoFar = await uploadBytesSoFar(sub, uploadId);
   return {
-    staged: parts.length,
+    staged,
     total: chunkTotal,
-    bytesSoFar: meta.bytesSoFar,
+    bytesSoFar,
   };
 }
 
@@ -343,13 +348,15 @@ export async function readStagedAudio(
   filename?: string;
   mime?: string;
 }> {
-  const dir = stageDir(sub, uploadId);
   const meta = await assertStageOwner(sub, uploadId);
   if (!meta) {
     throw new Error(
       "Upload MP3 incomplet ou expiré. Réimportez le fichier (garder l’écran allumé).",
     );
   }
+  const safeSub = safeSubDir(sub);
+  const id = assertUploadId(uploadId);
+
   if (meta.bytesSoFar > STAGE_MAX_TOTAL_BYTES || meta.total > STAGE_MAX_PARTS) {
     await clearStagedAudio(sub, uploadId);
     throw new Error(
@@ -357,31 +364,44 @@ export async function readStagedAudio(
     );
   }
 
-  const chunks: Buffer[] = [];
+  const rows = await sql<{ chunk_index: number; bytes: unknown }>(
+    `select chunk_index, bytes from audio_stage_parts
+     where sub = $1 and upload_id = $2
+     order by chunk_index asc`,
+    [safeSub, id],
+  );
+  const byIndex = new Map<number, Uint8Array>();
+  for (const row of rows) {
+    byIndex.set(Number(row.chunk_index), asBytes(row.bytes));
+  }
+
+  const chunks: Uint8Array[] = [];
   let totalBytes = 0;
   for (let i = 0; i < meta.total; i++) {
-    const path = join(dir, `${String(i).padStart(4, "0")}.part`);
-    try {
-      const buf = await fs.readFile(path);
-      totalBytes += buf.length;
-      if (totalBytes > STAGE_MAX_TOTAL_BYTES) {
-        await clearStagedAudio(sub, uploadId);
-        throw new Error(
-          `Fichier MP3 trop volumineux (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo).`,
-        );
-      }
-      chunks.push(buf);
-    } catch (err) {
-      if (err instanceof Error && /trop volumineux|hors limites/i.test(err.message)) {
-        throw err;
-      }
+    const part = byIndex.get(i);
+    if (!part) {
       throw new Error(
         `Morceau MP3 manquant (${i + 1}/${meta.total}). Réimportez le fichier.`,
       );
     }
+    totalBytes += part.length;
+    if (totalBytes > STAGE_MAX_TOTAL_BYTES) {
+      await clearStagedAudio(sub, uploadId);
+      throw new Error(
+        `Fichier MP3 trop volumineux (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo).`,
+      );
+    }
+    chunks.push(part);
+  }
+
+  const out = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
   }
   return {
-    bytes: new Uint8Array(Buffer.concat(chunks)),
+    bytes: out,
     chunkTotal: meta.total,
     filename: meta.name,
     mime: meta.mime,
@@ -393,15 +413,157 @@ export async function clearStagedAudio(
   uploadId: string,
 ): Promise<void> {
   try {
-    // Only delete under this viewer's tree (path includes safeSubDir(sub)).
-    await fs.rm(stageDir(sub, uploadId), { recursive: true, force: true });
+    const safeSub = safeSubDir(sub);
+    const id = assertUploadId(uploadId);
+    await deleteUpload(safeSub, id);
   } catch {
     /* ignore */
   }
 }
 
+export type PreparedWavJob = {
+  uploadId: string;
+  partCount: number;
+  partStartsSec: number[];
+  overlapSec: number;
+  normalized: boolean;
+};
+
 /**
- * ffmpeg → PCM WAV 16 kHz mono when needed, then split under gateway budget.
+ * Replace compressed staging with PCM WAV parts for short per-part OpenAI POSTs.
+ * Avoids one mega phase=run that the host kills with HTML 502.
+ */
+export async function storeWavPartsForDiarize(opts: {
+  sub: string;
+  uploadId: string;
+  parts: File[];
+  partStartsSec: number[];
+  overlapSec: number;
+  filename?: string;
+  normalized: boolean;
+}): Promise<PreparedWavJob> {
+  const sub = safeSubDir(opts.sub);
+  const uploadId = assertUploadId(opts.uploadId);
+  if (!opts.parts.length) {
+    throw new Error("Aucune partie WAV après conversion ffmpeg.");
+  }
+  if (opts.parts.length > STAGE_MAX_PARTS) {
+    throw new Error(
+      `Trop de parties WAV après découpe (max ${STAGE_MAX_PARTS}).`,
+    );
+  }
+  await deleteUpload(sub, uploadId);
+  const metaJson = JSON.stringify({
+    partStartsSec: opts.partStartsSec,
+    overlapSec: opts.overlapSec,
+    normalized: opts.normalized,
+  });
+  await sql(
+    `insert into audio_stage_uploads
+       (sub, upload_id, chunk_total, filename, mime, kind, meta_json)
+     values ($1, $2, $3, $4, $5, $6, $7)`,
+    [
+      sub,
+      uploadId,
+      opts.parts.length,
+      opts.filename || "audio.wav",
+      "audio/wav",
+      "wav",
+      metaJson,
+    ],
+  );
+  for (let i = 0; i < opts.parts.length; i++) {
+    const part = opts.parts[i]!;
+    const bytes = new Uint8Array(await part.arrayBuffer());
+    if (bytes.length > STAGE_MAX_TOTAL_BYTES) {
+      await deleteUpload(sub, uploadId);
+      throw new Error("Partie WAV hors limites après conversion.");
+    }
+    await sql(
+      `insert into audio_stage_parts (sub, upload_id, chunk_index, bytes)
+       values ($1, $2, $3, $4)`,
+      [sub, uploadId, i, Buffer.from(bytes)],
+    );
+  }
+  return {
+    uploadId,
+    partCount: opts.parts.length,
+    partStartsSec: opts.partStartsSec,
+    overlapSec: opts.overlapSec,
+    normalized: opts.normalized,
+  };
+}
+
+export async function readPreparedWavMeta(
+  sub: string,
+  uploadId: string,
+): Promise<{
+  partCount: number;
+  partStartsSec: number[];
+  overlapSec: number;
+  normalized: boolean;
+}> {
+  const meta = await assertStageOwner(sub, uploadId);
+  if (!meta || meta.kind !== "wav") {
+    throw new Error(
+      "Préparation audio expirée ou incomplete. Réimportez le fichier Plaud.",
+    );
+  }
+  let partStartsSec: number[] = [];
+  let overlapSec = 0;
+  let normalized = false;
+  try {
+    const parsed = JSON.parse(meta.metaJson || "{}") as {
+      partStartsSec?: number[];
+      overlapSec?: number;
+      normalized?: boolean;
+    };
+    partStartsSec = Array.isArray(parsed.partStartsSec)
+      ? parsed.partStartsSec.map(Number)
+      : [];
+    overlapSec = Number(parsed.overlapSec) || 0;
+    normalized = Boolean(parsed.normalized);
+  } catch {
+    /* keep defaults */
+  }
+  return {
+    partCount: meta.total,
+    partStartsSec,
+    overlapSec,
+    normalized,
+  };
+}
+
+export async function readWavPartFile(
+  sub: string,
+  uploadId: string,
+  index: number,
+): Promise<File> {
+  const meta = await readPreparedWavMeta(sub, uploadId);
+  if (!Number.isInteger(index) || index < 0 || index >= meta.partCount) {
+    throw new Error(`Index de partie WAV invalide (${index + 1}).`);
+  }
+  const safeSub = safeSubDir(sub);
+  const id = assertUploadId(uploadId);
+  const rows = await sql<{ bytes: unknown }>(
+    `select bytes from audio_stage_parts
+     where sub = $1 and upload_id = $2 and chunk_index = $3`,
+    [safeSub, id, index],
+  );
+  const row = rows[0];
+  if (!row) {
+    throw new Error(
+      `Partie WAV manquante (${index + 1}/${meta.partCount}). Réimportez.`,
+    );
+  }
+  const bytes = asBytes(row.bytes);
+  return new File([bytes], `part-${String(index + 1).padStart(3, "0")}.wav`, {
+    type: "audio/wav",
+  });
+}
+
+/**
+ * ffmpeg → PCM WAV 16 kHz mono when needed, then split for OpenAI (not gateway).
  */
 export async function normalizeAndSplitForOpenAi(
   bytes: Uint8Array,
@@ -437,7 +599,6 @@ export async function normalizeAndSplitForOpenAi(
     normalized = true;
   }
 
-  // OpenAI path is server-side — use WAV part budget, NOT the apps gateway cap.
   const budget = OPENAI_WAV_PART_BYTES;
   const plan = planWavChunks(pcm, budget, CHUNK_OVERLAP_SECONDS);
   const parts = plan.chunks.map(
@@ -485,7 +646,7 @@ function stitchOpenAiParts(
 }
 
 /**
- * Full server pipeline for one MP3 (or other compressed) buffer.
+ * Full server pipeline for one compressed buffer (single-request path).
  */
 export async function diarizeCompressedAudioBuffer(opts: {
   bytes: Uint8Array;
@@ -543,7 +704,7 @@ export async function diarizeCompressedAudioBuffer(opts: {
   );
   if (!raw.length) {
     throw new Error(
-      "Aucun segment locuteur détecté après conversion audio (ffmpeg).",
+      "OpenAI n’a détecté aucune parole (fichier trop court, silence, ou séance trop bruitée). Réessayez avec un enregistrement plus long, ou exportez en WAV depuis Plaud.",
     );
   }
 

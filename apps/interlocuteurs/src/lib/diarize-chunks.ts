@@ -25,7 +25,10 @@ import {
   isAuthSessionError,
   rememberAuthorizeUrl,
 } from "./api-fetch";
-import { prepareClientWhisperParts } from "./client-audio-chunk";
+import {
+  type ClientChunkProgress,
+  prepareClientWhisperParts,
+} from "./client-audio-chunk";
 import { readJsonResponse } from "./http-json";
 import {
   isTransientNetworkError,
@@ -57,7 +60,16 @@ type PartResponse = {
   precision?: boolean;
   durationSec?: number;
   error?: string;
+  detail?: string;
   serverMp3?: boolean;
+  ok?: boolean;
+  prepared?: boolean;
+  uploadId?: string;
+  partCount?: number;
+  partStartsSec?: number[];
+  overlapSec?: number;
+  chunkIndex?: number;
+  chunkTotal?: number;
 };
 
 function is413(err: unknown): boolean {
@@ -66,19 +78,24 @@ function is413(err: unknown): boolean {
 }
 
 /** Ensure every part fits under the gateway body cap (re-split if needed). */
+const STAGE_POST_TIMEOUT_MS = 90_000;
+const RUN_POST_TIMEOUT_MS = 280_000;
+
 export async function ensureGatewayParts(
   blob: Blob,
   fileName: string,
   partBytes = CLIENT_UPLOAD_BYTES,
+  onProgress?: ClientChunkProgress,
 ): Promise<GatewayParts> {
   const budget = Math.min(
     partBytes,
     CLIENT_UPLOAD_BYTES,
-    GATEWAY_MAX_BYTES - 48 * 1024,
+    GATEWAY_MAX_BYTES - 96 * 1024,
   );
   const prepared = await prepareClientWhisperParts(blob, fileName, {
     force: blob.size > budget,
     partBytes: budget,
+    onProgress,
   });
 
   // Server compressed pipeline: opaque chunks already sized for the gateway.
@@ -113,7 +130,7 @@ export async function ensureGatewayParts(
     }
     const again = await prepareClientWhisperParts(p, p.name || fileName, {
       force: true,
-      partBytes: Math.min(CHUNK_RETRY_BYTES, GATEWAY_MAX_BYTES - 48 * 1024),
+      partBytes: Math.min(CHUNK_RETRY_BYTES, GATEWAY_MAX_BYTES - 96 * 1024),
     });
     if (again.method === "server-mp3") method = "server-mp3";
     for (let j = 0; j < again.parts.length; j++) {
@@ -200,14 +217,14 @@ export async function diarizeServerMp3Parts(opts: {
       : "Envoi audio — conversion ffmpeg serveur…",
   );
 
-  let last: PartResponse | null = null;
+  let prepared: PartResponse | null = null;
   for (let i = 0; i < total; i++) {
     const part = opts.parts[i]!;
     const isLast = i === total - 1;
     opts.onProgress?.(
       total > 1
-        ? `Audio ${i + 1}/${total} → serveur${isLast ? " · diarisation…" : "…"}`
-        : "Audio → serveur · diarisation…",
+        ? `Audio ${i + 1}/${total} → serveur${isLast ? " · conversion…" : "…"}`
+        : "Audio → serveur · conversion ffmpeg…",
     );
 
     const form = new FormData();
@@ -229,6 +246,7 @@ export async function diarizeServerMp3Parts(opts: {
           res = await apiFetch("/api/diarize-audio", {
             method: "POST",
             body: form,
+            timeoutMs: isLast ? RUN_POST_TIMEOUT_MS : STAGE_POST_TIMEOUT_MS,
           });
         } catch (err) {
           if (isAuthSessionError(err)) {
@@ -242,7 +260,7 @@ export async function diarizeServerMp3Parts(opts: {
             ? err
             : new Error("Envoi audio impossible (réseau).");
         }
-        const json = await readJsonResponse<PartResponse & { ok?: boolean }>(
+        const json = await readJsonResponse<PartResponse>(
           res,
           "Diarisation audio impossible",
         );
@@ -253,8 +271,16 @@ export async function diarizeServerMp3Parts(opts: {
                 "Fichier trop lourd pour la passerelle (413). Nouvel essai avec morceaux plus petits…",
             );
           }
+          if (res.status === 429) {
+            throw new Error(
+              json.error ||
+                `Limite d’envoi fragmenté (${i + 1}/${total} morceaux). Attendez 1 min puis réimportez le même fichier Plaud.`,
+            );
+          }
           throw new Error(
-            json.error || `Diarisation audio impossible (${res.status})`,
+            json.error ||
+              json.detail ||
+              `Diarisation audio impossible (${res.status}, morceau ${i + 1}/${total}).`,
           );
         }
         return json;
@@ -272,47 +298,133 @@ export async function diarizeServerMp3Parts(opts: {
     );
 
     if (!isLast) continue;
-    last = data;
+    prepared = data;
   }
 
-  if (!last?.result && !last?.raw?.length) {
-    throw new Error(
-      last?.error ||
-        "Diarisation vide après conversion serveur. Réessayez ou exportez en WAV depuis Plaud.",
-    );
-  }
-
-  if (last.result && last.markdown) {
+  // Short audio: run returned full narration already.
+  if (prepared?.result && prepared.markdown) {
     return {
-      result: last.result,
-      markdown: last.markdown,
-      method: last.method || "gpt-4o-transcribe-diarize",
-      precision: Boolean(last.precision),
+      result: prepared.result,
+      markdown: prepared.markdown,
+      method: prepared.method || "gpt-4o-transcribe-diarize",
+      precision: Boolean(prepared.precision),
+    };
+  }
+  if (prepared?.raw?.length && !prepared.prepared) {
+    const result = buildDiarizationResult({
+      title: opts.title,
+      createdAt,
+      method: prepared.method || "gpt-4o-transcribe-diarize",
+      raw: prepared.raw,
+    });
+    const turns = resultToTurns(result).map((t) => ({
+      speaker: t.speaker,
+      text: t.text,
+    }));
+    return {
+      result,
+      markdown: turnsToMarkdown({ title: opts.title, createdAt, turns }),
+      method: result.method,
+      precision: false,
     };
   }
 
-  // Reconstruct from raw if needed.
-  const raw = last.raw || [];
+  const partCount = prepared?.partCount || 0;
+  const wavUploadId = prepared?.uploadId || uploadId;
+  const partStartsSec = prepared?.partStartsSec || [];
+  const overlapSec = prepared?.overlapSec || 0;
+  if (!prepared?.prepared || partCount < 1) {
+    throw new Error(
+      prepared?.error ||
+        "Préparation audio incomplète. Réessayez ou exportez en WAV depuis Plaud.",
+    );
+  }
+
+  opts.onProgress?.(
+    `Diarisation OpenAI · ${partCount} parties (requêtes courtes)…`,
+  );
+  const partRaws: RawDiarizedSegment[][] = [];
+  for (let i = 0; i < partCount; i++) {
+    opts.onProgress?.(`Diarisation ${i + 1}/${partCount}…`);
+    const form = new FormData();
+    form.append("title", opts.title);
+    form.append("createdAt", createdAt);
+    form.append("engine", opts.engine);
+    form.append("phase", "part");
+    form.append("uploadId", wavUploadId);
+    form.append("chunkIndex", String(i));
+    form.append("chunkTotal", String(partCount));
+
+    const data = await withBackgroundRetries(
+      async () => {
+        const res = await apiFetch("/api/diarize-audio", {
+          method: "POST",
+          body: form,
+          timeoutMs: RUN_POST_TIMEOUT_MS,
+        });
+        const json = await readJsonResponse<PartResponse>(
+          res,
+          "Diarisation partie impossible",
+        );
+        if (!res.ok) {
+          throw new Error(
+            json.error ||
+              json.detail ||
+              `Diarisation partie ${i + 1}/${partCount} échouée (${res.status}).`,
+          );
+        }
+        return json;
+      },
+      {
+        maxAttempts: 4,
+        onWaiting: ({ attempt }) => {
+          opts.onProgress?.(
+            `Partie ${i + 1}/${partCount} — nouvel essai ${attempt}…`,
+          );
+        },
+      },
+    );
+    partRaws.push(data.raw || []);
+  }
+
+  const halfOverlap = overlapSec / 2;
+  const raw: RawDiarizedSegment[] = [];
+  for (let i = 0; i < partRaws.length; i++) {
+    const off = partStartsSec[i] ?? 0;
+    for (const s of partRaws[i]!) {
+      const localStart = s.start ?? 0;
+      if (i > 0 && halfOverlap > 0 && localStart < halfOverlap) continue;
+      const text = (s.text || "").trim();
+      if (!text) continue;
+      raw.push({
+        speaker: s.speaker,
+        text,
+        start: localStart + off,
+        end: (s.end ?? s.start ?? 0) + off,
+        confidence: s.confidence,
+      });
+    }
+  }
+  if (!raw.length) {
+    throw new Error(
+      "OpenAI n’a détecté aucune parole (fichier trop court, silence, ou séance trop bruitée). Réessayez avec un enregistrement plus long, ou exportez en WAV depuis Plaud.",
+    );
+  }
   const result = buildDiarizationResult({
     title: opts.title,
     createdAt,
-    method: last.method || "gpt-4o-transcribe-diarize",
+    method: "gpt-4o-transcribe-diarize",
     raw,
   });
   const turns = resultToTurns(result).map((t) => ({
     speaker: t.speaker,
     text: t.text,
   }));
-  const markdown = turnsToMarkdown({
-    title: opts.title,
-    createdAt,
-    turns,
-  });
   return {
     result,
-    markdown,
+    markdown: turnsToMarkdown({ title: opts.title, createdAt, turns }),
     method: result.method,
-    precision: Boolean(last.precision),
+    precision: false,
   };
 }
 
@@ -335,6 +447,7 @@ async function postOnePartOnce(opts: {
     res = await apiFetch("/api/diarize-audio", {
       method: "POST",
       body: form,
+      timeoutMs: RUN_POST_TIMEOUT_MS,
     });
   } catch (err) {
     // Auth gate / opaque redirect — do not retry as a flaky network blip.
@@ -342,6 +455,12 @@ async function postOnePartOnce(opts: {
       if (err instanceof AuthSessionError && err.authorizeUrl) {
         rememberAuthorizeUrl(err.authorizeUrl);
       }
+      throw err;
+    }
+    if (
+      err instanceof Error &&
+      /Délai dépassé en attendant le serveur/i.test(err.message)
+    ) {
       throw err;
     }
     // Keep TypeError / Load failed so withBackgroundRetries can retry.
@@ -512,21 +631,24 @@ export async function diarizePartsParallel(opts: {
   partStartsSec?: number[];
   overlapSec?: number;
   method?: GatewayParts["method"];
+  /** Plaud container before opaque `.bin` chunk names (required for ffmpeg). */
+  originalName?: string;
+  originalMime?: string;
 }): Promise<{
   result: DiarizationResult;
   markdown: string;
   method: string;
   precision: boolean;
 }> {
-  // Phone compressed (MP3/M4A/FLAC/…): opaque chunks or whole → server ffmpeg
-  // (never raw compressed slices / never phone Web Audio OOM).
-  const wholeLooksCompressed =
+  // Compressed (phone opaque or whole ≤ gateway): stage/prepare then short
+  // phase=part OpenAI calls — never one mega run the host kills with HTML 502.
+  const wholeCompressed =
     opts.method === "whole" &&
     opts.parts.length >= 1 &&
     opts.parts.some((p) =>
       looksCompressedUploadName(p.name || "", p.type || ""),
     );
-  if (opts.method === "server-mp3" || wholeLooksCompressed) {
+  if (opts.method === "server-mp3" || wholeCompressed) {
     const named = opts.parts.find((p) =>
       looksCompressedUploadName(p.name || "", p.type || ""),
     );
@@ -536,30 +658,39 @@ export async function diarizePartsParallel(opts: {
         title: opts.title,
         engine: opts.engine,
         onProgress: opts.onProgress,
-        originalName: named?.name,
-        originalMime: named?.type,
+        originalName: opts.originalName || named?.name,
+        originalMime: opts.originalMime || named?.type,
       });
     } catch (err) {
       if (!is413(err)) throw err;
-      // Gateway still rejected — rebuild opaque slices at retry size and resend.
       opts.onProgress?.(
-        "Passerelle 413 — nouvel envoi avec morceaux plus petits…",
+        "Passerelle 413 — nouvel essai avec morceaux WAV plus petits…",
       );
       const merged = new Blob(opts.parts, {
         type: named?.type || "application/octet-stream",
       });
+      // Prefer WebAudio re-prepare over opaque restage.
       const smaller = await ensureGatewayParts(
         merged,
         named?.name || opts.parts[0]?.name || "audio.bin",
         CHUNK_RETRY_BYTES,
       );
-      return diarizeServerMp3Parts({
+      if (smaller.method === "server-mp3") {
+        return diarizeServerMp3Parts({
+          parts: smaller.parts,
+          title: opts.title,
+          engine: opts.engine,
+          onProgress: opts.onProgress,
+          originalName: opts.originalName || named?.name,
+          originalMime: opts.originalMime || named?.type,
+        });
+      }
+      return diarizePartsParallel({
+        ...opts,
         parts: smaller.parts,
-        title: opts.title,
-        engine: opts.engine,
-        onProgress: opts.onProgress,
-        originalName: named?.name,
-        originalMime: named?.type,
+        partStartsSec: smaller.partStartsSec,
+        overlapSec: smaller.overlapSec,
+        method: smaller.method,
       });
     }
   }

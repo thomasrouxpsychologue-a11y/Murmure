@@ -251,18 +251,18 @@ export function toWhisperFile(blob: Blob, rawName?: string | null): File {
  * Safari iOS invalidates `input.files[0]` when `input.value = ""` — without a
  * byte copy the import "flashes" then the Blob reads empty / fails.
  */
-export async function snapshotPickedAudioFile(file: File): Promise<File> {
-  const buf = await file.arrayBuffer();
-  if (!buf.byteLength) {
-    throw new Error("Fichier audio vide ou illisible (Safari). Réessayez.");
-  }
-  const copy = buf.slice(0);
+/** iOS pickers often omit MIME — fix name/type from magic bytes (head only). */
+export async function sniffPickedAudioMeta(
+  file: File,
+  headBytes?: ArrayBuffer,
+): Promise<{ name: string; type: string }> {
   let name = file.name?.trim() || "audio";
-  // iOS Files / share often omit MIME — sniff so MP3 is not treated as opaque
-  // and later mis-routed away from the server ffmpeg path.
   let type = (file.type || "").split(";")[0]?.trim() || "";
+  const head =
+    headBytes ??
+    (await file.slice(0, Math.min(file.size, 32)).arrayBuffer());
+  const sniffed = sniffAudioExt(head);
   if (!type || type === "application/octet-stream") {
-    const sniffed = sniffAudioExt(copy);
     if (sniffed === "wav") type = "audio/wav";
     else if (sniffed === "mp3") {
       type = "audio/mpeg";
@@ -276,6 +276,28 @@ export async function snapshotPickedAudioFile(file: File): Promise<File> {
       type = "application/octet-stream";
     }
   }
+  return { name, type };
+}
+
+/**
+ * Wrap the picker File with sniffed name/MIME without copying bytes.
+ * Call {@link ensureGatewayParts} (opaque slice) before clearing `<input value="">`.
+ */
+export async function attachSniffedMetaToPickedFile(file: File): Promise<File> {
+  if (!file.size) {
+    throw new Error("Fichier audio vide ou illisible (Safari). Réessayez.");
+  }
+  const { name, type } = await sniffPickedAudioMeta(file);
+  return makeFile([file], name, type);
+}
+
+export async function snapshotPickedAudioFile(file: File): Promise<File> {
+  const buf = await file.arrayBuffer();
+  if (!buf.byteLength) {
+    throw new Error("Fichier audio vide ou illisible (Safari). Réessayez.");
+  }
+  const copy = buf.slice(0);
+  const { name, type } = await sniffPickedAudioMeta(file, copy);
   return makeFile([copy], name, type);
 }
 

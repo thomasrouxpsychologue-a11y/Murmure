@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { ImportPanel } from "./ImportPanel";
 import { ImportFlowStatus, type ImportPhase } from "./ImportFlowStatus";
@@ -65,7 +66,15 @@ function newId(): string {
   return `note-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-export function AppShell() {
+export type MurmureSurface = "mobile" | "desktop";
+
+type AppShellProps = {
+  /** Phone vs desktop surface (same résumé pipeline). */
+  surface?: MurmureSurface;
+};
+
+export function AppShell({ surface = "mobile" }: AppShellProps) {
+  const isMobile = surface === "mobile";
   const [view, setView] = useState<View>("home");
   const [entries, setEntries] = useState<DiaryEntry[]>([]);
   const [query, setQuery] = useState("");
@@ -535,15 +544,40 @@ export function AppShell() {
 
       <main className="main">
         {view === "home" ? (
-          <div className="home">
+          <div className={`home home-${surface}`}>
+            <nav className="surface-nav" aria-label="Surface">
+              <Link href="/" className="nav-home">
+                Murmure
+              </Link>
+              <span className="nav-sep" aria-hidden>
+                /
+              </span>
+              <span className="nav-current">
+                {isMobile ? "Téléphone" : "Ordinateur"}
+              </span>
+              <Link
+                href={isMobile ? "/desktop" : "/mobile"}
+                className="nav-switch"
+              >
+                {isMobile ? "Version bureau" : "Version téléphone"}
+              </Link>
+              <a
+                href={interlocuteursAppUrl(isMobile ? "/mobile" : "/desktop")}
+                className="nav-switch nav-sister"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Interlocuteurs · diarisation
+              </a>
+            </nav>
             <p className="brand">Murmure</p>
-            <h1 className="headline">Écriture autonome</h1>
+            <h1 className="headline">Résumé</h1>
             <p className="lede">
               1 diarisation texte → 2 texte prêt → 3 plan → 4 document → 5
               validation. Pas d’audio — l’étape 1 se fait dans Interlocuteurs.
             </p>
             <p className="lede sister-lede">
-              Diarisation audio (Plaud) :{" "}
+              Diarisation Plaud :{" "}
               <a
                 className="sister-link"
                 href={interlocuteursAppUrl("/mobile")}
@@ -551,15 +585,6 @@ export function AppShell() {
                 rel="noopener noreferrer"
               >
                 Ouvrir Interlocuteurs
-              </a>
-              {" · "}
-              <a
-                className="sister-link"
-                href={interlocuteursAppUrl()}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                interlocuteurs.apps.grok.bot
               </a>
             </p>
 

@@ -63,7 +63,7 @@ export function DiarizeResultPanel({
       const ok = await copyTextToClipboard(text);
       setHandoffMsg(
         ok
-          ? "Narration copiée — collez-la où vous voulez (étape 2 incluse)."
+          ? "Narration copiée — collez-la dans Murmure pour le résumé, ou ailleurs."
           : "Copie impossible sur ce navigateur. Utilisez « Éditer le Markdown » puis sélectionnez le texte.",
       );
     } finally {
@@ -84,16 +84,16 @@ export function DiarizeResultPanel({
       const mode = await sendToMurmureJournal(payload);
       setHandoffMsg(
         mode === "posted"
-          ? "Texte envoyé pour l’étape 2 — ouverture de Murmure."
+          ? "Narration envoyée — ouverture de Murmure (résumé)."
           : mode === "clipboard"
-            ? "Texte copié — ouverture de Murmure (étape 2) pour import presse-papiers."
-            : "Fichier JSON téléchargé — importez-le dans Murmure → Compte (étape 2).",
+            ? "Narration copiée — ouverture de Murmure pour coller et résumer."
+            : "Fichier JSON téléchargé — importez-le dans Murmure → Compte.",
       );
     } catch (err) {
       setHandoffMsg(
         err instanceof Error
           ? err.message
-          : "Enregistrement pour l’étape 2 impossible.",
+          : "Envoi vers Murmure impossible.",
       );
     } finally {
       setHandoffBusy(false);
@@ -116,8 +116,8 @@ export function DiarizeResultPanel({
             onClick={() => void onSaveForStep2()}
           >
             {handoffBusy
-              ? "Enregistrement…"
-              : "Enregistrer le texte pour l’étape 2"}
+              ? "Ouverture…"
+              : "Ouvrir Murmure · résumé"}
           </button>
           <button
             type="button"

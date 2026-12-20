@@ -146,6 +146,18 @@ export function isLikelyCompressedAudio(name: string, type: string): boolean {
   );
 }
 
+/** iPhone: slice opaque server-mp3 before full-file copy (picker clears on input reset). */
+export function shouldWebkitOpaqueFastPath(file: File): boolean {
+  if (typeof window === "undefined") return false;
+  if (!isAppleWebKit()) return false;
+  if (file.size <= CLIENT_UPLOAD_BYTES) return false;
+  const name = file.name || "";
+  const type = (file.type || "").split(";")[0]?.trim() || "";
+  if (isLikelyCompressedAudio(name, type)) return true;
+  if (!type || type === "application/octet-stream") return true;
+  return false;
+}
+
 /** Containers that must be decoded (never frame/byte-split). Includes MP3. */
 export function isUnsplittableContainer(name: string, type: string): boolean {
   const ext = (name.match(/\.([a-z0-9]{1,5})$/i)?.[1] || "").toLowerCase();
@@ -163,8 +175,9 @@ export type ClientChunkResult = {
   parts: File[];
   chunked: boolean;
   /**
-   * `server-mp3` = opaque byte slices for server reassembly + ffmpeg
-   * (never OpenAI-bound MPEG frame slices; never phone Web Audio OOM).
+   * Primary live path: `webaudio` / `wav` → small PCM WAV POSTs (no staging).
+   * `whole` = one compressed POST ≤ gateway (server ffmpeg, single request).
+   * `server-mp3` = legacy opaque slices (avoid — multi-instance /tmp fails live).
    */
   method:
     | "none"
@@ -180,9 +193,12 @@ export type ClientChunkResult = {
   overlapSec: number;
 };
 
-/** Phone / WebKit: never decode large MP3 via Web Audio (OOM). */
+/**
+ * iPhone / iPad Safari: never full-file WebAudio decode (Plaud → OOM / tab crash).
+ * Desktop: WebAudio → small WAV POSTs (no cross-request staging).
+ */
 export function preferServerMp3Pipeline(): boolean {
-  if (typeof navigator === "undefined") return true;
+  if (typeof navigator === "undefined") return false;
   if (isAppleWebKit()) return true;
   const ua = navigator.userAgent || "";
   return /Android|Mobile|iPhone|iPad|iPod/i.test(ua);
@@ -199,9 +215,10 @@ function splitOpaqueForServerReassembly(
   mime?: string,
 ): ClientChunkResult {
   // Never exceed gateway — Cursor apps returns bare JSON 413 above ~512 KiB.
+  // ≥96 KiB multipart margin under 512 KiB gateway — zero 413 first.
   const budget = Math.max(
-    64 * 1024,
-    Math.min(partBytes, CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES - 48 * 1024),
+    48 * 1024,
+    Math.min(partBytes, CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES - 96 * 1024),
   );
   const parts: File[] = [];
   for (let off = 0; off < bytes.length; off += budget) {
@@ -218,6 +235,67 @@ function splitOpaqueForServerReassembly(
   if (!parts.length) {
     parts.push(
       new File([bytes], fileName || "audio.bin", {
+        type: mime || "application/octet-stream",
+      }),
+    );
+  }
+  return {
+    parts,
+    chunked: parts.length > 1,
+    method: "server-mp3",
+    partStartsSec: parts.map(() => 0),
+    overlapSec: 0,
+  };
+}
+
+function opaqueSliceBudget(partBytes: number): number {
+  return Math.max(
+    48 * 1024,
+    Math.min(partBytes, CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES - 96 * 1024),
+  );
+}
+
+/**
+ * Opaque slices without loading the whole Blob into RAM (Safari Plaud OOM).
+ * Reads one gateway-sized slice at a time via blob.slice().
+ */
+export type ClientChunkProgress = (info: {
+  index: number;
+  total: number;
+}) => void;
+
+async function splitOpaqueForServerReassemblyFromBlob(
+  blob: Blob,
+  partBytes: number,
+  fileName: string,
+  mime?: string,
+  onProgress?: ClientChunkProgress,
+): Promise<ClientChunkResult> {
+  const budget = opaqueSliceBudget(partBytes);
+  const parts: File[] = [];
+  const total = blob.size;
+  const chunkTotal = Math.max(1, Math.ceil(total / budget));
+  for (let off = 0; off < total; off += budget) {
+    const end = Math.min(total, off + budget);
+    const slice = blob.slice(off, end);
+    onProgress?.({ index: parts.length + 1, total: chunkTotal });
+    const ab = await slice.arrayBuffer();
+    const i = parts.length;
+    parts.push(
+      new File(
+        [ab],
+        `audio-chunk-${String(i).padStart(3, "0")}.bin`,
+        { type: "application/octet-stream" },
+      ),
+    );
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+  }
+  if (!parts.length) {
+    const ab = await blob.slice(0).arrayBuffer();
+    parts.push(
+      new File([ab], fileName || "audio.bin", {
         type: mime || "application/octet-stream",
       }),
     );
@@ -344,17 +422,22 @@ async function splitViaWebAudio(
 export async function prepareClientWhisperParts(
   blob: Blob,
   fileName?: string,
-  opts?: { force?: boolean; partBytes?: number; overlapSec?: number },
+  opts?: {
+    force?: boolean;
+    partBytes?: number;
+    overlapSec?: number;
+    onProgress?: ClientChunkProgress;
+  },
 ): Promise<ClientChunkResult> {
   const force = Boolean(opts?.force);
   const overlapSec = opts?.overlapSec ?? CHUNK_OVERLAP_SECONDS;
   // Floor must stay UNDER gateway — never Math.max(1 Mo, …) (that caused perpetual 413).
   let partBytes = Math.max(
-    64 * 1024,
+    48 * 1024,
     Math.min(
       opts?.partBytes ?? CLIENT_UPLOAD_BYTES,
       CLIENT_UPLOAD_BYTES,
-      GATEWAY_MAX_BYTES - 48 * 1024,
+      GATEWAY_MAX_BYTES - 96 * 1024,
       WHISPER_MAX_BYTES,
     ),
   );
@@ -392,38 +475,67 @@ export async function prepareClientWhisperParts(
   // Single-POST only when the whole file fits under the hard gateway cap.
   const gatewayBudget = Math.min(
     CLIENT_UPLOAD_BYTES,
-    GATEWAY_MAX_BYTES - 48 * 1024,
+    GATEWAY_MAX_BYTES - 96 * 1024,
   );
 
-  // All compressed containers on phone (and MP3 everywhere): server ffmpeg.
-  // Never rely on phone Web Audio OOM / never send raw compressed slices to OpenAI.
-  if (looksMp3 || sniffedCompressed || (compressed && preferServerMp3Pipeline())) {
-    const safeExt =
-      sniffedExt ||
-      (looksMp3
-        ? "mp3"
-        : name.match(/\.([a-z0-9]{1,5})$/i)?.[1]?.toLowerCase() || "bin");
-    const safeName = /\.[a-z0-9]{1,5}$/i.test(name)
-      ? name
-      : `audio.${safeExt}`;
-    const safeMime =
-      looksMp3 || safeExt === "mp3"
-        ? "audio/mpeg"
-        : type || "application/octet-stream";
-    const wholeFile = (): File =>
-      new File([blob], safeName || "audio.bin", { type: safeMime });
+  const safeExt =
+    sniffedExt ||
+    (looksMp3
+      ? "mp3"
+      : name.match(/\.([a-z0-9]{1,5})$/i)?.[1]?.toLowerCase() || "bin");
+  const safeName = /\.[a-z0-9]{1,5}$/i.test(name) ? name : `audio.${safeExt}`;
+  const safeMime =
+    looksMp3 || safeExt === "mp3"
+      ? "audio/mpeg"
+      : type || "application/octet-stream";
+  const wholeCompressedFile = (): File =>
+    new File([blob], safeName || "audio.bin", { type: safeMime });
 
-    if (blob.size <= gatewayBudget) {
-      return {
-        parts: [wholeFile()],
-        chunked: false,
-        method: "whole",
-        partStartsSec: [0],
-        overlapSec: 0,
-      };
+  /**
+   * Compressed (Plaud MP3/M4A/FLAC/…).
+   * Safari/WebKit: opaque ≤192 KiB slices → server ffmpeg (never decodeAudioData).
+   * Desktop: WebAudio → small PCM WAV POSTs when decode succeeds.
+   */
+  if (looksMp3 || sniffedCompressed || compressed) {
+    if (preferServerMp3Pipeline()) {
+      if (blob.size <= gatewayBudget) {
+        return {
+          parts: [wholeCompressedFile()],
+          chunked: false,
+          method: "whole",
+          partStartsSec: [0],
+          overlapSec: 0,
+        };
+      }
+      const opaque = await splitOpaqueForServerReassemblyFromBlob(
+        blob,
+        partBytes,
+        safeName,
+        safeMime,
+        opts?.onProgress,
+      );
+      return opaque;
     }
-    const bytes = new Uint8Array(await blob.arrayBuffer());
-    return splitOpaqueForServerReassembly(bytes, partBytes, safeName, safeMime);
+    try {
+      return await splitViaWebAudio(blob, partBytes, overlapSec);
+    } catch (decodeErr) {
+      if (blob.size <= gatewayBudget) {
+        return {
+          parts: [wholeCompressedFile()],
+          chunked: false,
+          method: "whole",
+          partStartsSec: [0],
+          overlapSec: 0,
+        };
+      }
+      return splitOpaqueForServerReassemblyFromBlob(
+        blob,
+        partBytes,
+        safeName,
+        safeMime,
+        opts?.onProgress,
+      );
+    }
   }
 
   if (blob.size <= partBytes && !force) {

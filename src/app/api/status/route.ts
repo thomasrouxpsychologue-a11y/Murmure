@@ -4,7 +4,7 @@ import { hasOpenAiKey } from "../../../lib/openai";
 export const runtime = "nodejs";
 
 /** Bump when shipping UI users must not confuse with cache. */
-const BUILD_ID = "texte-seul-no-audio-2026-12-13a";
+const BUILD_ID = "texte-seul-resume-2026-12-20a";
 
 export async function GET() {
   const ready = hasOpenAiKey();

@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev -p 3010",
-    "build": "next build",
+    "build": "next build && node scripts/migrate.mjs",
     "start": "next start -p 3010",
     "lint": "eslint",
     "smoke:byte-chunk": "node scripts/smoke-byte-chunk.mjs",
@@ -13,11 +13,24 @@
     "smoke:mp3-must-work": "node scripts/smoke-mp3-must-work.mjs",
     "smoke:mp3-stage-security": "node scripts/smoke-mp3-stage-security.mjs && npx --yes tsx scripts/smoke-mp3-stage-security-runtime.ts",
     "smoke:anti413-hardcap": "node scripts/smoke-anti413-hardcap.mjs",
-    "smoke:session-auth": "node scripts/smoke-session-auth.mjs"
+    "prove:webaudio-nostage": "node scripts/prove-webaudio-nostage.mjs",
+    "smoke:safari-no-webaudio": "node scripts/smoke-safari-no-webaudio.mjs",
+    "prove:safari-memory-safe": "node scripts/prove-safari-memory-safe.mjs",
+    "smoke:session-auth": "node scripts/smoke-session-auth.mjs",
+    "audit:phone": "node scripts/audit-phone.mjs",
+    "prove:ios-picker-path": "node scripts/prove-ios-picker-path.mjs",
+    "prove:ios-picker-hang": "node scripts/prove-ios-picker-hang.mjs",
+    "prove:int49-run-json": "node scripts/prove-int49-run-json.mjs",
+    "prove:plaud-openai-formats": "npx --yes tsx scripts/prove-plaud-openai-formats-runtime.ts",
+    "prove:shared-stage": "npx --yes tsx scripts/prove-shared-stage-runtime.ts",
+    "prove:stage-db": "npx --yes tsx scripts/prove-stage-db-runtime.ts",
+    "prove:int57-prepare": "node scripts/prove-int57-prepare-parts.mjs"
   },
   "dependencies": {
+    "@electric-sql/pglite": "^0.6.3",
     "ffmpeg-static": "^5.3.0",
     "next": "15.5.29",
+    "pg": "^8.23.1",
     "react": "19.1.0",
     "react-dom": "19.1.0"
   },
@@ -25,6 +38,7 @@
     "@eslint/eslintrc": "^3",
     "@tailwindcss/postcss": "^4",
     "@types/node": "^20",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",

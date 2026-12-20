@@ -10,17 +10,23 @@ import {
   reopenPrivateAppSession,
 } from "./api-fetch";
 import {
+  attachSniffedMetaToPickedFile,
   displayTitleFromFileName,
   snapshotPickedAudioFile,
 } from "./audio-file";
 import {
   GATEWAY_MAX_BYTES,
   isLikelyCompressedAudio,
+  shouldWebkitOpaqueFastPath,
   UPLOAD_MAX_BYTES,
 } from "./client-audio-chunk";
 import { renameSpeaker } from "./diarization-build";
 import type { DiarizationResult } from "./diarization-types";
-import { diarizePartsParallel, ensureGatewayParts } from "./diarize-chunks";
+import {
+  diarizePartsParallel,
+  ensureGatewayParts,
+  type GatewayParts,
+} from "./diarize-chunks";
 import { diarizationToMarkdown } from "./export-diarization";
 import { readJsonResponse } from "./http-json";
 import { validatePlaudAudioFile } from "./plaud-audio";
@@ -63,8 +69,18 @@ const SESSION_LOST_STATUS: ApiStatus = {
 
 type RunDiarizeFn = (
   file: File,
-  optsRun?: { titleHint?: string; alreadySnapshotted?: boolean },
+  optsRun?: {
+    titleHint?: string;
+    alreadySnapshotted?: boolean;
+    /** Opaque slices already read from picker (before iOS input clear). */
+    gatewayPrepared?: GatewayParts;
+  },
 ) => Promise<void>;
+
+function formatPickSize(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} Ko`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
+}
 
 export function useDiarize(
   defaultEngine: Engine = "openai",
@@ -208,7 +224,9 @@ export function useDiarize(
   const runDiarize = useCallback<RunDiarizeFn>(
     async (file, optsRun) => {
       setBusy(true);
-      setStatusMsg(null);
+      if (!optsRun?.gatewayPrepared) {
+        setStatusMsg(null);
+      }
       setResult(null);
       setMarkdown("");
       setMeta(null);
@@ -298,14 +316,25 @@ export function useDiarize(
           effectiveEngine === "openai" && engine === "precision"
             ? "Précision non prête — découpage puis OpenAI (secours)…"
             : compressed
-              ? "Audio → envoi serveur (ffmpeg → WAV 16 kHz)…"
+              ? "Audio → envoi serveur par morceaux (sans décodage Safari)…"
               : "Découpage WAV sous limite passerelle…",
         );
-        // MP3: whole file or opaque chunks → server ffmpeg (no phone Web Audio).
-        // WAV: client RIFF split as before.
+        // Phone/WebKit compressed: opaque slices → server ffmpeg (never WebAudio full decode).
+        // Desktop compressed: WebAudio WAV slices when possible.
         let gateway: Awaited<ReturnType<typeof ensureGatewayParts>>;
         try {
-          gateway = await ensureGatewayParts(snapped, snapped.name);
+          gateway =
+            optsRun?.gatewayPrepared ??
+            (await ensureGatewayParts(
+              snapped,
+              snapped.name,
+              undefined,
+              (p) => {
+                setStatusMsg(
+                  `Découpage · morceau ${p.index}/${p.total} sous limite passerelle…`,
+                );
+              },
+            ));
         } catch (splitErr) {
           throw splitErr instanceof Error
             ? splitErr
@@ -340,6 +369,8 @@ export function useDiarize(
             partStartsSec,
             overlapSec,
             method: prepMethod,
+            originalName: snapped.name,
+            originalMime: snapped.type || "",
           });
 
         pendingRetryRef.current = null;
@@ -364,7 +395,7 @@ export function useDiarize(
             .join(" · "),
         );
         setStatusMsg(
-          "Narration prête — enregistrez le texte pour l’étape 2.",
+          "Narration prête — ouvrez Murmure pour le résumé.",
         );
       } catch (err) {
         if (isAuthSessionError(err)) {
@@ -396,6 +427,66 @@ export function useDiarize(
   );
 
   runDiarizeRef.current = runDiarize;
+
+  const beginImport = useCallback((message: string) => {
+    setBusy(true);
+    setStatusMsg(message);
+    setResult(null);
+    setMarkdown("");
+    setMeta(null);
+    setShowMd(false);
+  }, []);
+
+  const importPickedFile = useCallback(
+    async (file: File, clearInput: () => void) => {
+      beginImport(
+        `Fichier sélectionné (${formatPickSize(file.size)}) — préparation…`,
+      );
+      try {
+        if (shouldWebkitOpaqueFastPath(file)) {
+          setStatusMsg(
+            `iPhone : découpage sans copie complète (${formatPickSize(file.size)})…`,
+          );
+          const meta = await attachSniffedMetaToPickedFile(file);
+          const gateway = await ensureGatewayParts(
+            meta,
+            meta.name,
+            undefined,
+            (p) => {
+              setStatusMsg(
+                `Découpage iPhone · morceau ${p.index}/${p.total} (sans copie complète)…`,
+              );
+            },
+          );
+          clearInput();
+          await runDiarize(meta, {
+            alreadySnapshotted: true,
+            gatewayPrepared: gateway,
+          });
+          return;
+        }
+        setStatusMsg(
+          `Copie du fichier depuis Fichiers (${formatPickSize(file.size)})…`,
+        );
+        const snapped = await snapshotPickedAudioFile(file);
+        clearInput();
+        await runDiarize(snapped, { alreadySnapshotted: true });
+      } catch (err) {
+        clearInput();
+        const raw =
+          err instanceof Error ? err.message : "Import audio impossible.";
+        const msg = /failed to fetch|load failed|networkerror/i.test(raw)
+          ? "Connexion interrompue pendant la préparation. Gardez l’écran allumé et réessayez."
+          : raw;
+        setBusy(false);
+        if (isAuthSessionError(err)) {
+          setAuthSessionLost(true);
+        }
+        setStatusMsg(msg);
+      }
+    },
+    [beginImport, runDiarize],
+  );
 
   function onRename(speakerId: string, label: string) {
     setResult((prev) => {
@@ -434,6 +525,8 @@ export function useDiarize(
     markdown,
     setMarkdown,
     runDiarize,
+    importPickedFile,
+    beginImport,
     onRename,
     reportError,
     authSessionLost,

@@ -263,20 +263,23 @@ const PART = Math.floor(2.5 * 1024 * 1024);
 }
 
 {
-  // use-diarize must always ensureGatewayParts; MP3 → server ffmpeg
+  // use-diarize must always ensureGatewayParts; Safari → server slices without decode
   const use = readFileSync(join(root, "src/lib/use-diarize.ts"), "utf8");
   assert.match(use, /ensureGatewayParts/);
   assert.doesNotMatch(use, /safariServer/);
-  assert.match(use, /MP3 → envoi serveur|server ffmpeg|ffmpeg → WAV/i);
-  console.log("ok use-diarize MP3 server ffmpeg path");
+  assert.match(use, /envoi serveur par morceaux|sans décodage Safari/i);
+  console.log("ok use-diarize Safari server-slice path");
 }
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-anti413-512k-2026-12-13b/);
-  assert.match(status, /setupHint = openaiReady/);
+  assert.match(status, /interlocuteurs-phone-audit-2026-12-13l/);
+  // Phone setupHint is OpenAI / stageDb only (precision lives in precisionSetupHint).
+  assert.match(status, /setupHint = !openaiReady/);
+  assert.match(status, /OPENAI_API_KEY manquante/);
+  assert.match(status, /precisionSetupHint/);
   assert.match(status, /ffmpegReady/);
-  console.log("ok status build …12-13b + OpenAI-only setupHint + ffmpeg");
+  console.log("ok status build …13l + phone OpenAI setupHint + ffmpeg");
 }
 
 {
@@ -303,7 +306,8 @@ const PART = Math.floor(2.5 * 1024 * 1024);
   const apiFetchSrc = readFileSync(join(root, "src/lib/api-fetch.ts"), "utf8");
   assert.match(apiFetchSrc, /credentials:\s*"include"/);
   assert.match(apiFetchSrc, /Accept/);
-  assert.match(apiFetchSrc, /redirect:\s*init\.redirect\s*\?\?\s*"manual"/);
+  assert.match(apiFetchSrc, /redirect:\s*rest\.redirect\s*\?\?\s*"manual"/);
+  assert.match(apiFetchSrc, /timeoutMs/);
   assert.match(apiFetchSrc, /AuthSessionError/);
   const chunks = readFileSync(join(root, "src/lib/diarize-chunks.ts"), "utf8");
   assert.match(chunks, /apiFetch/);
@@ -330,7 +334,7 @@ const PART = Math.floor(2.5 * 1024 * 1024);
     "utf8",
   );
   assert.match(panel, /Copier le texte/);
-  assert.match(panel, /Enregistrer le texte pour l’étape 2/);
+  assert.match(panel, /Ouvrir Murmure · résumé/);
   const link = readFileSync(join(root, "src/lib/murmure-link.ts"), "utf8");
   assert.match(link, /https:\/\/murmure\.apps\.grok\.bot/);
   assert.doesNotMatch(link, /murmure-5075/);

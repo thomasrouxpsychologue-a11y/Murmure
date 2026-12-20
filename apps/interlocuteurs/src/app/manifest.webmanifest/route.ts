@@ -6,7 +6,7 @@ export function GET() {
       name: "Interlocuteurs",
       short_name: "Interlocuteurs",
       description:
-        "Étape 1 : import Plaud (tous formats audio) → narration diarisée → texte pour Murmure",
+        "Diarisation seule : import Plaud → narration texte. Résumé dans Murmure.",
       start_url: "/mobile",
       display: "standalone",
       orientation: "portrait-primary",
@@ -34,7 +34,7 @@ export function GET() {
         {
           name: "Ordinateur",
           short_name: "Bureau",
-          description: "Import Plaud bureau, narration pour l’étape 2",
+          description: "Import Plaud bureau → narration diarisée",
           url: "/desktop",
           icons: [{ src: "/icon.png", sizes: "512x512" }],
         },

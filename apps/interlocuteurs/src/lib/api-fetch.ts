@@ -104,23 +104,43 @@ function throwAuthRedirect(res: Response): never {
  * Relative URLs only (same-origin cookies). `redirect: "manual"` avoids following
  * the private-app login redirect into HTML (which strips multipart bodies).
  */
+export type ApiFetchInit = RequestInit & {
+  /** Abort the request if still pending after N ms (Safari “stuck” uploads). */
+  timeoutMs?: number;
+};
+
 export async function apiFetch(
   input: RequestInfo | URL,
-  init: RequestInit = {},
+  init: ApiFetchInit = {},
 ): Promise<Response> {
-  const headers = apiHeaders(init.headers);
+  const { timeoutMs, ...rest } = init;
+  const headers = apiHeaders(rest.headers);
   let res: Response;
+  const ac =
+    timeoutMs && timeoutMs > 0 ? new AbortController() : null;
+  const timer =
+    ac &&
+    setTimeout(() => {
+      ac.abort();
+    }, timeoutMs);
   try {
     res = await fetch(input, {
-      ...init,
+      ...rest,
       headers,
       credentials: "include",
-      cache: init.cache ?? "no-store",
-      redirect: init.redirect ?? "manual",
-      // Keep default mode (cors) so Sec-Fetch-Mode:cors — gate then 302s with Location.
+      cache: rest.cache ?? "no-store",
+      redirect: rest.redirect ?? "manual",
+      signal: ac?.signal ?? rest.signal,
     });
   } catch (err) {
+    if (ac?.signal.aborted) {
+      throw new Error(
+        "Délai dépassé en attendant le serveur (réseau ou conversion). Gardez l’écran allumé et réessayez.",
+      );
+    }
     throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 
   if (res.type === "opaqueredirect" || res.status === 0) {

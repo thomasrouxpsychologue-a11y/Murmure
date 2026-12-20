@@ -24,9 +24,9 @@ const sans = localFont({
 });
 
 export const metadata: Metadata = {
-  title: "Murmure — Écriture à partir de la diarisation",
+  title: "Murmure — Résumé",
   description:
-    "Importez une diarisation texte (Interlocuteurs / Markdown) et rédigez le compte rendu.",
+    "Résumé clinique : partir d’une diarisation texte (Interlocuteurs) pour produire un compte rendu. Téléphone et ordinateur. Pas d’audio.",
   applicationName: "Murmure",
   icons: {
     icon: [

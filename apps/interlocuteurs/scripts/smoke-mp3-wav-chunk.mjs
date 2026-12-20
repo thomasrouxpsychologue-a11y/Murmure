@@ -137,11 +137,11 @@ function planWavChunks(bytes, maxBytes, overlapSec = 2) {
 {
   const openai = readFileSync(join(root, "src/lib/openai.ts"), "utf8");
   assert.match(openai, /language:\s*"fr"/);
-  assert.match(openai, /prompt:/);
-  assert.match(openai, /Entretien clinique en français/);
+  assert.doesNotMatch(openai, /prompt:\s*\n?\s*"Entretien/);
+  assert.match(openai, /rejects `prompt`/);
   assert.match(openai, /temperature/);
   assert.match(openai, /OpenAI n’a pas pu lire ce MP3/);
-  console.log("ok OpenAI fr + prompt + MP3 FR error");
+  console.log("ok OpenAI fr + no diarize prompt + MP3 FR error");
 }
 
 {
@@ -153,8 +153,8 @@ function planWavChunks(bytes, maxBytes, overlapSec = 2) {
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-anti413-512k-2026-12-13b/);
-  console.log("ok build chip …12-13b");
+  assert.match(status, /interlocuteurs-phone-audit-2026-12-13l/);
+  console.log("ok build chip …12-13h");
 }
 
 {

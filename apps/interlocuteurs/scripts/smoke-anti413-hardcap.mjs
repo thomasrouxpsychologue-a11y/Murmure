@@ -44,10 +44,10 @@ function resolveFfmpeg() {
 {
   const limits = readFileSync(join(root, "src/lib/audio-limits.ts"), "utf8");
   assert.match(limits, /GATEWAY_MAX_BYTES\s*=\s*512\s*\*\s*1024/);
-  assert.match(limits, /CLIENT_UPLOAD_BYTES\s*=\s*384\s*\*\s*1024/);
+  assert.match(limits, /CLIENT_UPLOAD_BYTES\s*=\s*192\s*\*\s*1024/);
   assert.match(limits, /OPENAI_WAV_PART_BYTES/);
   assert.doesNotMatch(limits, /GATEWAY_MAX_BYTES\s*=\s*3\s*\*\s*1024/);
-  console.log("ok limits: gateway 512 KiB, client upload 384 KiB, OpenAI separate");
+  console.log("ok limits: gateway 512 KiB, client upload 192 KiB, OpenAI separate");
 }
 
 {
@@ -55,15 +55,31 @@ function resolveFfmpeg() {
   assert.doesNotMatch(client, /Math\.max\(\s*1024\s*\*\s*1024/);
   assert.match(client, /CLIENT_UPLOAD_BYTES/);
   assert.match(client, /Never exceed gateway/);
-  console.log("ok client: no 1 MiB floor (413 root cause)");
+  assert.match(client, /splitViaWebAudio/);
+  assert.match(client, /splitOpaqueForServerReassemblyFromBlob/);
+  assert.match(client, /isAppleWebKit/);
+  assert.match(client, /preferServerMp3Pipeline/);
+  console.log("ok client: WebKit server opaque + desktop WebAudio, no 1 MiB floor");
 }
 
 {
   const pipe = readFileSync(join(root, "src/lib/server-mp3-pipeline.ts"), "utf8");
   assert.match(pipe, /STAGE_MAX_PARTS\s*=\s*160/);
   assert.match(pipe, /OPENAI_WAV_PART_BYTES/);
+  assert.match(pipe, /In-process staging only|new Map|const stages = new Map/);
+  assert.doesNotMatch(pipe, /fs\.writeFile|from \"node:fs\"|interlocuteurs-mp3-stage/);
   assert.doesNotMatch(pipe, /WHISPER_SAFE_PART/);
-  console.log("ok pipeline: 160 parts + OpenAI budget decoupled");
+  console.log("ok pipeline: in-memory staging (no /tmp writeFile)");
+}
+
+{
+  const ff = readFileSync(join(root, "src/lib/ffmpeg-normalize.ts"), "utf8");
+  assert.match(ff, /pipe:0/);
+  assert.match(ff, /pipe:1/);
+  assert.match(ff, /runFfmpegPipe|spawn/);
+  assert.match(ff, /needsSeekableFile|runFfmpegTempFiles/);
+  assert.match(ff, /from \"node:fs\"/); // m4a/caf same-request /tmp only
+  console.log("ok ffmpeg: pipes + seekable temp for m4a");
 }
 
 {
@@ -77,8 +93,8 @@ function resolveFfmpeg() {
 
 {
   const status = readFileSync(join(root, "src/app/api/status/route.ts"), "utf8");
-  assert.match(status, /interlocuteurs-anti413-512k-2026-12-13b/);
-  console.log("ok chip …12-13b");
+  assert.match(status, /interlocuteurs-phone-audit-2026-12-13l/);
+  console.log("ok chip …12-13h");
 }
 
 const ffmpeg = resolveFfmpeg();
@@ -135,7 +151,7 @@ function convert(inWav, outPath, args) {
 }
 
 /** Opaque split mirror of production budget. */
-function opaqueParts(bytes, partBytes = 384 * 1024) {
+function opaqueParts(bytes, partBytes = 192 * 1024) {
   const budget = Math.max(64 * 1024, Math.min(partBytes, GATEWAY - 48 * 1024));
   const parts = [];
   for (let off = 0; off < bytes.length; off += budget) {
@@ -169,7 +185,7 @@ try {
   for (const c of cases) {
     const bytes = new Uint8Array(readFileSync(c.path));
     // Production: compressed / large → opaque; small whole under gateway.
-    const gatewayBudget = Math.min(384 * 1024, GATEWAY - 48 * 1024);
+    const gatewayBudget = Math.min(192 * 1024, GATEWAY - 48 * 1024);
     let parts;
     if (bytes.length <= gatewayBudget) {
       parts = [bytes];
