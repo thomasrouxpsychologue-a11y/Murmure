@@ -306,7 +306,10 @@ export function DiarizeApp({ surface }: Props) {
                     "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor."}
               </p>
             ) : null}
-            {canImport && d.apiStatus?.stageDbReady === false && d.apiStatus.setupHint ? (
+            {canImport &&
+            d.apiStatus?.stageDbReady === false &&
+            d.apiStatus.setupHint &&
+            d.statusMsg !== d.apiStatus.setupHint ? (
               <p className="status-line status-warn" role="status">
                 {d.apiStatus.setupHint}
               </p>
