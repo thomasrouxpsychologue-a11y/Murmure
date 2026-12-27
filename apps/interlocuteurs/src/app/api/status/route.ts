@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
-import { probeStageDb } from "../../../lib/db";
+import { MISSING_DB_MESSAGE, probeStageDb, stageDbBackend } from "../../../lib/db";
 import { hasFfmpeg } from "../../../lib/ffmpeg-normalize";
 import { hasOpenAiKey } from "../../../lib/openai";
 import {
@@ -12,8 +12,9 @@ import {
 } from "../../../lib/precision-client";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
-const BUILD_ID = "interlocuteurs-phone-audit-2026-12-13l";
+const BUILD_ID = "interlocuteurs-phone-audit-2026-12-27c";
 
 async function probePrecision(): Promise<boolean> {
   if (!hasPrecisionBackend()) return false;
@@ -56,7 +57,23 @@ function precisionSetupHint(
   );
 }
 
+function withTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return Promise.race([p, new Promise<T>((r) => setTimeout(() => r(fallback), ms))]);
+}
+
 export async function GET(request: Request) {
+  try {
+    return await status(request);
+  } catch (err) {
+    console.error("status failed", err instanceof Error ? err.message : err);
+    return NextResponse.json(
+      { error: "Statut indisponible.", retryable: true },
+      { status: 503, headers: { "cache-control": "private, no-store" } },
+    );
+  }
+}
+
+async function status(request: Request) {
   const identity = await requireIdentity(request);
   if (identity instanceof Response) {
     const body = await identity.text();
@@ -68,6 +85,12 @@ export async function GET(request: Request) {
     } catch {
       /* keep defaults */
     }
+    if (payload.reason === "issuer_unreachable") {
+      return NextResponse.json(
+        { error: "Vérification de session momentanément indisponible.", retryable: true },
+        { status: 503, headers: { "cache-control": "private, no-store" } },
+      );
+    }
     return NextResponse.json(payload, {
       status: identity.status || 401,
       headers: {
@@ -78,18 +101,22 @@ export async function GET(request: Request) {
   }
 
   const openaiReady = hasOpenAiKey();
-  const ffmpegReady = await hasFfmpeg();
-  const stageDb = await probeStageDb();
+  const [ffmpegReady, stageDb, precisionReady] = await Promise.all([
+    withTimeout(hasFfmpeg(), 8_000, false),
+    withTimeout(probeStageDb(), 10_000, { ready: false, backend: stageDbBackend(), detail: "délai dépassé" }),
+    probePrecision(),
+  ]);
   const precisionUrlSet = precisionUrlConfigured();
   const precisionTokenSet = precisionTokenConfigured();
   const precisionConfigured = hasPrecisionBackend();
-  const precisionReady = await probePrecision();
   // Phone uses setupHint only — never put DIARIZE_PRECISION / GPU noise here.
   const setupHint = !openaiReady
     ? "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor."
-    : !stageDb.ready
-      ? `Staging audio multi-morceaux indisponible (${stageDb.detail || stageDb.backend}). Les fichiers ≤~400 Ko passent sans staging.`
-      : null;
+    : stageDb.backend === "none"
+      ? MISSING_DB_MESSAGE
+      : !stageDb.ready
+        ? "Stockage temporaire audio momentanément indisponible. Réessayez dans un instant."
+        : null;
   const precisionHint = precisionSetupHint(precisionConfigured, precisionReady);
   return NextResponse.json(
     {

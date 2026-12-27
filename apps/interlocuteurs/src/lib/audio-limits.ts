@@ -2,51 +2,55 @@
  * Upload vs OpenAI budgets are SEPARATE.
  * Cursor apps gateway returns bare JSON 413 well below the old ~3 Mo guess
  * → every client POST must stay under GATEWAY_MAX_BYTES (proven hard cap).
- * Server→OpenAI WAV parts can stay larger (Whisper allows 25 Mo).
- *
- * Multipart FormData framing eats headroom — keep CLIENT_UPLOAD well under
- * GATEWAY (192 KiB target — large multipart margin).
+ * Server→OpenAI WAV parts never cross the gateway.
  */
 
 /** Hard max bytes for one HTTP POST to /api/diarize-audio (Cursor apps). */
 export const GATEWAY_MAX_BYTES = 512 * 1024;
-/**
- * Target client upload slice (PCM WAV after WebAudio, or rare whole-file).
- * Aggressive under GATEWAY (512 KiB): ~192 KiB leaves large multipart margin.
- * Prefer always-works (zero 413) over fewer / faster POSTs.
- */
+/** Client upload slice: large multipart margin under GATEWAY_MAX_BYTES. */
 export const CLIENT_UPLOAD_BYTES = 192 * 1024;
-/** Split as soon as the original exceeds one safe client upload. */
-export const SPLIT_THRESHOLD_BYTES = CLIENT_UPLOAD_BYTES;
 /** After a gateway 413: even smaller slices. */
 export const CHUNK_RETRY_BYTES = 96 * 1024;
+/** Smallest slice the client will ever send. */
+export const MIN_UPLOAD_BYTES = 64 * 1024;
+
+/** Max bytes staged on the server for one import (2 h of 128 kbit/s MP3 is about 110 MiB). */
+export const STAGE_TOTAL_BYTES = 128 * 1024 * 1024;
+/** Enough slices to carry STAGE_TOTAL_BYTES at MIN_UPLOAD_BYTES. */
+export const STAGE_SLICE_LIMIT = STAGE_TOTAL_BYTES / MIN_UPLOAD_BYTES; // 2048
+
+/** Target PCM: mono, 16 kHz, 16-bit. */
+export const PCM_RATE = 16_000;
+export const PCM_BYTES_PER_SEC = PCM_RATE * 2;
+
 /**
- * Server→OpenAI PCM WAV parts after ffmpeg (never crosses the apps gateway).
- * ~2.5 Mo @ 16 kHz mono ≈ ~75–80 s.
+ * Longest audio per OpenAI call. gpt-4o-transcribe-diarize takes about 14 s
+ * for 45 s of speech, which leaves headroom under OPENAI_CALL_TIMEOUT_MS.
  */
-export const OPENAI_WAV_PART_BYTES = Math.floor(2.5 * 1024 * 1024);
-/** @deprecated alias — client upload target (not OpenAI). */
-export const CHUNK_PART_BYTES = CLIENT_UPLOAD_BYTES;
-/** Whisper absolute max for a single OpenAI API call. */
-export const WHISPER_MAX_BYTES = 25 * 1024 * 1024;
-/** Parallel diarize requests (wall-clock vs rate limits). */
-export const DIARIZE_PARALLEL = 4;
-/** @deprecated aliases */
-export const WHISPER_CHUNK_BYTES = OPENAI_WAV_PART_BYTES;
-export const CLIENT_CHUNK_BYTES = CLIENT_UPLOAD_BYTES;
-/** Max accepted on one POST to /api/diarize-audio (gateway-safe). */
-export const REQUEST_MAX_BYTES = GATEWAY_MAX_BYTES;
-/** Hard limit for the original file (will be split into many parts). */
-export const UPLOAD_MAX_BYTES = 2 * 1024 * 1024 * 1024;
-/**
- * Wall-clock cap per OpenAI WAV part after 16 kHz mono remux.
- * Longer parts → fewer boundaries → better ASR / speaker continuity.
- */
-export const SEGMENT_SECONDS = 80;
-/**
- * Overlap between consecutive WAV parts (seconds).
- * Stitch drops the first half of the overlap on later parts.
- */
+export const SEGMENT_SECONDS = 45;
+/** Overlap between consecutive parts (seconds). */
 export const CHUNK_OVERLAP_SECONDS = 2;
-/** @deprecated — never split by duration alone. */
-export const LONG_AUDIO_SECONDS = Number.POSITIVE_INFINITY;
+/** Longest recording accepted for one import. */
+export const MAX_AUDIO_SECONDS = 2 * 60 * 60;
+/** Encoders pad the end of a file; a recording of exactly 2 h stays accepted. */
+export const MAX_AUDIO_TOLERANCE_SECONDS = 5;
+/** Seconds of audio one preparation step decodes. */
+export const PREPARE_STEP_SECONDS = 20 * 60;
+/** A preparation request chains further steps only while under this time. */
+export const PREPARE_BUDGET_MS = 5_000;
+/** Most steps one preparation request chains. */
+export const PREPARE_MAX_STEPS = 2;
+/** Upper bound on prepared parts for MAX_AUDIO_SECONDS. */
+export const MAX_PREPARED_PARTS =
+  Math.ceil(MAX_AUDIO_SECONDS / (SEGMENT_SECONDS - CHUNK_OVERLAP_SECONDS)) + 2;
+
+/** Parallel OpenAI part requests on desktop. */
+export const DIARIZE_PARALLEL = 3;
+/**
+ * Hard limit for the original picked file. PCM WAV is reduced to 16 kHz mono
+ * slice by slice before upload, so the picked file may exceed the staged cap.
+ */
+export const UPLOAD_MAX_BYTES = 1024 * 1024 * 1024;
+
+/** Server budget for one OpenAI call. */
+export const OPENAI_CALL_TIMEOUT_MS = 24_000;

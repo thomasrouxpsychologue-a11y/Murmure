@@ -61,7 +61,7 @@ export function isMp3Header(bytes: ArrayBuffer | Uint8Array): boolean {
   // ID3 tag
   if (u8[0] === 0x49 && u8[1] === 0x44 && u8[2] === 0x33) return true;
   // Frame sync 0xFFE? (11 bits set)
-  if (u8[0] === 0xff && (u8[1]! & 0xe0) === 0xe0) return true;
+  if (u8[0] === 0xff && (u8[1]! & 0xe0) === 0xe0 && (u8[1]! & 0x06) !== 0) return true;
   return false;
 }
 

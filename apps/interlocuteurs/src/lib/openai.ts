@@ -1,11 +1,7 @@
-import { materializeAudioFile, safeAudioFileName, mimeForAudio } from "./audio-file";
-import { REQUEST_MAX_BYTES } from "./audio-limits";
-import {
-  needsOpenAiNormalize,
-  normalizeToPcmWav16k,
-} from "./ffmpeg-normalize";
-
-const WHISPER_TIMEOUT_MS = 120_000;
+import { OPENAI_CALL_TIMEOUT_MS, PCM_BYTES_PER_SEC } from "./audio-limits";
+import { DiarizeError } from "./diarize-error";
+import { needsOpenAiNormalize, normalizeToPcmWav16k } from "./ffmpeg-normalize";
+import { isSilentPcm, wavPcm, wrapPcm16k } from "./wav-split";
 
 const DIARIZE_FIELDS = {
   model: "gpt-4o-transcribe-diarize",
@@ -25,45 +21,33 @@ export function hasOpenAiKey(): boolean {
   return Boolean(sanitizeApiKey(process.env.OPENAI_API_KEY));
 }
 
-export function maxAudioBytes(): number {
-  return REQUEST_MAX_BYTES;
-}
+export type SpeakerReference = { name: string; pcm: Uint8Array };
 
 function buildAudioMultipart(
   bytes: Uint8Array,
-  filename: string,
-  mime: string,
-  fields: Record<string, string>,
+  refs: SpeakerReference[],
 ): { body: Buffer; contentType: string } {
   const boundary = `----InterlocuteursForm${Date.now().toString(16)}${Math.random().toString(16).slice(2, 8)}`;
-  const enc = new TextEncoder();
-  const parts: Uint8Array[] = [];
+  const parts: Buffer[] = [];
+  const push = (s: string) => parts.push(Buffer.from(s, "utf8"));
+  const field = (name: string, value: string) =>
+    push(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`);
 
-  const field = (name: string, value: string) => {
-    parts.push(
-      enc.encode(
-        `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`,
-      ),
-    );
-  };
-
-  const safeName = filename.replace(/[^\w.\-]+/g, "_") || "audio.mp3";
-  parts.push(
-    enc.encode(
-      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${safeName}"\r\nContent-Type: ${mime}\r\n\r\n`,
-    ),
+  push(
+    `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.wav"\r\nContent-Type: audio/wav\r\n\r\n`,
   );
-  parts.push(bytes);
-  parts.push(enc.encode("\r\n"));
-  for (const [k, v] of Object.entries(fields)) {
-    field(k, v);
+  parts.push(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+  push("\r\n");
+  for (const [k, v] of Object.entries(DIARIZE_FIELDS)) field(k, v);
+  for (const ref of refs) {
+    field("known_speaker_names[]", ref.name);
+    field(
+      "known_speaker_references[]",
+      `data:audio/wav;base64,${Buffer.from(wrapPcm16k(ref.pcm)).toString("base64")}`,
+    );
   }
-  parts.push(enc.encode(`--${boundary}--\r\n`));
-
-  return {
-    body: Buffer.concat(parts),
-    contentType: `multipart/form-data; boundary=${boundary}`,
-  };
+  push(`--${boundary}--\r\n`);
+  return { body: Buffer.concat(parts), contentType: `multipart/form-data; boundary=${boundary}` };
 }
 
 export type DiarizedSegment = {
@@ -87,20 +71,16 @@ type DiarizeApiJson = {
   }[];
 };
 
-function parseDiarizeResponse(data: DiarizeApiJson): {
-  text: string;
-  segments: DiarizedSegment[];
-} {
+function parseDiarizeResponse(
+  data: DiarizeApiJson,
+  durationSec: number,
+): { text: string; segments: DiarizedSegment[] } {
   const segments: DiarizedSegment[] = (data.segments ?? [])
     .map((s) => {
       let confidence: number | undefined;
       if (typeof s.confidence === "number" && Number.isFinite(s.confidence)) {
         confidence = Math.min(1, Math.max(0, s.confidence));
-      } else if (
-        typeof s.avg_logprob === "number" &&
-        Number.isFinite(s.avg_logprob)
-      ) {
-        // Map typical Whisper logprob (~-1..0) into a soft 0–1 confidence.
+      } else if (typeof s.avg_logprob === "number" && Number.isFinite(s.avg_logprob)) {
         confidence = Math.min(1, Math.max(0, 1 + s.avg_logprob / 2));
       }
       return {
@@ -113,44 +93,38 @@ function parseDiarizeResponse(data: DiarizeApiJson): {
     })
     .filter((s) => s.text);
 
-  const text =
-    (data.text ?? "").trim() ||
-    segments
-      .map((s) => s.text)
-      .filter(Boolean)
-      .join(" ")
-      .trim();
-
+  const text = (data.text ?? "").trim() || segments.map((s) => s.text).join(" ").trim();
+  if (!segments.length && text) {
+    segments.push({ speaker: "A", text, start: 0, end: durationSec });
+  }
   return { text, segments };
 }
 
 async function postDiarize(
   key: string,
   bytes: Uint8Array,
-  name: string,
-  type: string,
-): Promise<Response> {
-  const { body, contentType } = buildAudioMultipart(bytes, name, type, {
-    ...DIARIZE_FIELDS,
-  });
+  refs: SpeakerReference[],
+  timeoutMs: number,
+): Promise<{ status: number; body: string }> {
+  const { body, contentType } = buildAudioMultipart(bytes, refs);
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), WHISPER_TIMEOUT_MS);
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
-    return await fetch("https://api.openai.com/v1/audio/transcriptions", {
+    const res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${key}`,
-        "Content-Type": contentType,
-      },
-      body,
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": contentType },
+      body: new Uint8Array(body.buffer, body.byteOffset, body.byteLength) as BodyInit,
       signal: ac.signal,
     });
+    return { status: res.status, body: await res.text() };
   } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") {
-      throw new Error("Diarisation vocale timeout.");
+    if (ac.signal.aborted) {
+      throw new DiarizeError("Diarisation vocale trop lente (timeout OpenAI).", 503, true, "slow");
     }
-    throw new Error(
-      `Diarisation réseau: ${err instanceof Error ? err.message : "échec"}`,
+    throw new DiarizeError(
+      `Réseau OpenAI indisponible : ${err instanceof Error ? err.message : "échec"}`,
+      503,
+      true,
     );
   } finally {
     clearTimeout(timer);
@@ -159,148 +133,67 @@ async function postDiarize(
 
 /**
  * Voice-based speaker diarization via gpt-4o-transcribe-diarize.
- * Always ffmpeg-normalizes to PCM WAV mono 16 kHz unless already target PCM
- * (MP3 included — never send raw MPEG frame-slices to OpenAI).
+ * Always sends PCM WAV mono 16 kHz. Silence yields no segments.
  */
 export async function whisperTranscribeDiarized(
   file: File,
+  opts: { refs?: SpeakerReference[]; timeoutMs?: number } = {},
 ): Promise<{ text: string; segments: DiarizedSegment[] }> {
   const key = sanitizeApiKey(process.env.OPENAI_API_KEY);
-  if (!key) {
-    throw new Error("OPENAI_API_KEY missing");
+  if (!key) throw new DiarizeError("OPENAI_API_KEY manquante.", 500);
+
+  let bytes: Uint8Array = new Uint8Array(await file.arrayBuffer());
+  if (!bytes.length) throw new DiarizeError("Fichier audio vide.", 422);
+  if (needsOpenAiNormalize(bytes, file.name, file.type)) {
+    bytes = (await normalizeToPcmWav16k(bytes, file.name)).bytes;
+  }
+  const pcm = wavPcm(bytes);
+  const durationSec = pcm.length / PCM_BYTES_PER_SEC;
+  if (durationSec < 0.3 || isSilentPcm(pcm)) return { text: "", segments: [] };
+  const wav = wrapPcm16k(pcm);
+  const timeoutMs = opts.timeoutMs ?? OPENAI_CALL_TIMEOUT_MS;
+  const started = Date.now();
+
+  let res = await postDiarize(key, wav, opts.refs ?? [], timeoutMs);
+  if (res.status === 400 && opts.refs?.length && /known_speaker|reference/i.test(res.body)) {
+    const left = timeoutMs - (Date.now() - started);
+    if (left > 5_000) res = await postDiarize(key, wav, [], left);
   }
 
-  const safe = await materializeAudioFile(file, file.name);
-  if (!safe.size) {
-    throw new Error("Fichier audio vide après normalisation.");
-  }
-
-  let name = safeAudioFileName(safe.name, safe.type) || "audio.wav";
-  let type = mimeForAudio(name, safe.type);
-  let bytes = new Uint8Array(await safe.arrayBuffer());
-  let alreadyNormalized = false;
-  const lookedLikeMp3 =
-    /\.mp3$/i.test(name) ||
-    type.includes("mpeg") ||
-    (bytes.length >= 3 &&
-      ((bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||
-        (bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0)));
-
-  // MP3 / M4A / FLAC / stereo WAV / … → PCM WAV mono 16 kHz before OpenAI.
-  if (needsOpenAiNormalize(bytes, name, type)) {
-    try {
-      const converted = await normalizeToPcmWav16k(bytes, name);
-      if (converted) {
-        bytes = new Uint8Array(converted.bytes);
-        name = converted.filename;
-        type = converted.mime;
-        alreadyNormalized = true;
-      }
-    } catch (err) {
-      if (lookedLikeMp3) {
-        throw new Error(
-          `Impossible de convertir ce MP3 en WAV (ffmpeg). Réexportez en WAV mono 16 kHz depuis Plaud, ou vérifiez que le fichier n’est pas tronqué. (${err instanceof Error ? err.message.slice(0, 120) : "échec"})`,
-        );
-      }
-      throw err;
-    }
-  }
-
-  let res = await postDiarize(key, bytes, name, type);
-
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    const clipped = detail.slice(0, 280);
+  if (res.status < 200 || res.status >= 300) {
+    const clipped = res.body.slice(0, 280);
     if (res.status === 401 || res.status === 403) {
-      throw new Error(
+      throw new DiarizeError(
         "Clé OpenAI refusée (401/403). Vérifiez OPENAI_API_KEY dans les secrets Cursor.",
+        500,
       );
     }
     if (res.status === 429) {
-      throw new Error(
-        "OpenAI saturé ou quota atteint (429). Réessayez dans une minute.",
-      );
+      if (/insufficient_quota|billing/i.test(res.body)) {
+        throw new DiarizeError("Quota OpenAI épuisé. Vérifiez la facturation du compte OpenAI.", 500);
+      }
+      throw new DiarizeError("OpenAI saturé (429). Nouvel essai dans un instant.", 429, true);
+    }
+    if (res.status === 408 || res.status === 409 || res.status >= 500) {
+      throw new DiarizeError(`OpenAI momentanément indisponible (${res.status}).`, 503, true);
     }
     if (res.status === 413) {
-      throw new Error(
-        "Partie audio trop lourde pour OpenAI (413). Réessayez avec un fichier plus court, ou laissez le découpage local le réduire.",
+      throw new DiarizeError("Partie audio trop lourde pour OpenAI.", 503, true, "slow");
+    }
+    if (/invalid.?file|could not be decoded|unsupported|format|corrupted|too short/i.test(clipped)) {
+      throw new DiarizeError(
+        `Ce fichier ne semble pas être un audio lisible. Importez un WAV, MP3, M4A, AAC, ALAC, FLAC, OGG, CAF ou WEBM. Détail : ${clipped}`,
+        422,
       );
     }
-    if (/invalid.?file|could not be decoded|unsupported|format/i.test(clipped)) {
-      // Force ffmpeg once more if we somehow skipped normalize.
-      if (!alreadyNormalized) {
-        try {
-          const converted = await normalizeToPcmWav16k(bytes, name);
-          if (converted) {
-            res = await postDiarize(
-              key,
-              converted.bytes,
-              converted.filename,
-              converted.mime,
-            );
-            if (res.ok) {
-              return parseDiarizeResponse((await res.json()) as DiarizeApiJson);
-            }
-          }
-        } catch {
-          /* fall through */
-        }
-      }
-      if (lookedLikeMp3) {
-        throw new Error(
-          `OpenAI n’a pas pu lire ce MP3 après ffmpeg. Réexportez en WAV mono 16 kHz depuis Plaud. Détail OpenAI : ${clipped || "format invalide"}`,
-        );
-      }
-      throw new Error(
-        `Ce fichier ne semble pas être un audio lisible. Importez un WAV, MP3, M4A, AAC, ALAC, FLAC, OGG, CAF ou WEBM. Détail : ${clipped || "format invalide"}`,
-      );
-    }
-    throw new Error(
-      `Échec diarisation OpenAI (${res.status}). ${clipped || "Réessayez avec un autre fichier audio."}`,
-    );
+    throw new DiarizeError(`Échec diarisation OpenAI (${res.status}). ${clipped}`, 500);
   }
 
-  return parseDiarizeResponse((await res.json()) as DiarizeApiJson);
-}
-
-/** Map letter speakers (A, B…) to Locuteur 1, 2… and merge consecutive same speaker. */
-export function segmentsToSpeakerTurns(
-  segments: DiarizedSegment[],
-): { speaker: string; text: string }[] {
-  const keyToIndex = new Map<string, number>();
-  let next = 1;
-  const labelFor = (raw: string) => {
-    const trimmed = raw.trim() || "A";
-    if (
-      trimmed.length > 2 &&
-      !/^\d+:[A-Za-z0-9_-]+$/.test(trimmed) &&
-      !/^[A-Z]$/.test(trimmed) &&
-      !/^SPEAKER[_\s]?\d+$/i.test(trimmed)
-    ) {
-      return trimmed;
-    }
-    const key = trimmed.toUpperCase();
-    let idx = keyToIndex.get(key);
-    if (!idx) {
-      idx = next++;
-      keyToIndex.set(key, idx);
-    }
-    return `Locuteur ${idx}`;
-  };
-
-  const turns: { speaker: string; text: string }[] = [];
-  for (const seg of segments) {
-    const speaker = labelFor(seg.speaker);
-    const text = seg.text.trim();
-    if (!text) continue;
-    const last = turns[turns.length - 1];
-    if (last && last.speaker === speaker) {
-      last.text = `${last.text} ${text}`.trim();
-    } else {
-      turns.push({ speaker, text });
-    }
+  try {
+    return parseDiarizeResponse(JSON.parse(res.body) as DiarizeApiJson, durationSec);
+  } catch {
+    throw new DiarizeError("Réponse OpenAI illisible.", 503, true);
   }
-  return turns;
 }
 
 const buckets = new Map<string, { count: number; resetAt: number }>();
@@ -309,6 +202,9 @@ export function rateLimit(key: string, limit = 20, windowMs = 60_000): boolean {
   const now = Date.now();
   const cur = buckets.get(key);
   if (!cur || now >= cur.resetAt) {
+    if (buckets.size > 1000) {
+      for (const [k, b] of buckets) if (now >= b.resetAt) buckets.delete(k);
+    }
     buckets.set(key, { count: 1, resetAt: now + windowMs });
     return true;
   }
