@@ -247,7 +247,7 @@ export async function diarizeServerMp3Parts(opts: {
     let split = 1;
 
     const runPart = async (i: number) => {
-      const began = Date.now();
+      eta.partStarted(i);
       for (let subTotal = split; ; subTotal *= 2) {
         const local: Piece[] = [];
         try {
@@ -281,7 +281,7 @@ export async function diarizeServerMp3Parts(opts: {
         }
       }
       done += 1;
-      eta.partDone(Date.now() - began);
+      eta.partDone(i);
       progress?.(`Diarisation ${done}/${partCount}…`);
       report();
     };

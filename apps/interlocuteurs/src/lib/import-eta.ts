@@ -73,6 +73,7 @@ export class ImportEta {
   private parts: number;
   private partsDone = 0;
   private partMsTotal = 0;
+  private readonly inFlight = new Map<number, number>();
 
   constructor(
     private readonly slices: number,
@@ -113,9 +114,14 @@ export class ImportEta {
     if (audioSec > 0) this.audioSec = audioSec;
   }
 
-  partDone(ms: number) {
+  partStarted(i: number, now = Date.now()) {
+    this.inFlight.set(i, now);
+  }
+
+  partDone(i: number, now = Date.now()) {
     this.partsDone += 1;
-    this.partMsTotal += ms;
+    this.partMsTotal += now - (this.inFlight.get(i) ?? now);
+    this.inFlight.delete(i);
   }
 
   private partMs(): number {
@@ -124,30 +130,44 @@ export class ImportEta {
     return Math.max(2_000, length * TYPICAL_PART_RATIO * 1000);
   }
 
-  private transcribeMs(): number {
+  private transcribeMs(now: number): number {
     const left = this.parts - this.partsDone;
     if (left <= 0) return 0;
+    const cost = this.partMs();
+    const running = [...this.inFlight.values()].map((t) => Math.max(cost * 0.1, cost - (now - t)));
+    const queued = left - running.length;
     const seedLeft = Math.max(0, Math.min(SEED_PARTS, this.parts) - this.partsDone);
-    const rounds = seedLeft + Math.ceil((left - seedLeft) / this.partParallel);
-    return rounds * this.partMs();
+    if (seedLeft > 0) {
+      const current = running.length ? running[0]! : cost;
+      const later = seedLeft - 1 + Math.ceil((left - seedLeft) / this.partParallel);
+      return current + later * cost;
+    }
+    // Fill the lanes that free up first with the parts still queued.
+    const lanes = [...running];
+    while (lanes.length < this.partParallel) lanes.push(0);
+    for (let q = 0; q < queued; q++) {
+      lanes.sort((x, y) => x - y);
+      lanes[0] = lanes[0]! + cost;
+    }
+    return Math.max(...lanes);
   }
 
   /** Milliseconds left, or null before the first request has finished. */
   remainingMs(now = Date.now()): number | null {
     if (!this.started) return null;
-    if (this.phase === "transcribe") return this.transcribeMs();
+    if (this.phase === "transcribe") return this.transcribeMs(now);
     if (this.phase === "prepare") {
       const left = this.prepareSteps
         ? (this.prepareMs / Math.max(1, this.preparedSec)) * Math.max(0, this.audioSec - this.preparedSec)
         : TYPICAL_PREPARE_MS;
-      return left + this.transcribeMs();
+      return left + this.transcribeMs(now);
     }
     const spent = now - this.phaseStart;
     const perSlice = spent / Math.max(1, this.slicesDone);
     const left = this.slices - this.slicesDone;
     // The first slice goes alone; later ones share the parallel lanes.
     const upload = this.slicesDone === 1 ? (left * perSlice) / this.uploadParallel : left * perSlice;
-    return upload + TYPICAL_PREPARE_MS + this.transcribeMs();
+    return upload + TYPICAL_PREPARE_MS + this.transcribeMs(now);
   }
 }
 
