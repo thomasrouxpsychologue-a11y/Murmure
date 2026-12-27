@@ -22,7 +22,7 @@
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-27c`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-27d`).
 
 | Secret | Rôle |
 |--------|------|

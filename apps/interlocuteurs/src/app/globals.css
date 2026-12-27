@@ -229,6 +229,14 @@ textarea {
   font-size: 0.95rem;
 }
 
+.remaining-time {
+  display: inline-block;
+  margin-left: 0.5rem;
+  color: var(--ok);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .progress-pulse {
   width: 100%;
   height: 3px;
