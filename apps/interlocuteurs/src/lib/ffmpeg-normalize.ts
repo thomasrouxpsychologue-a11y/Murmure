@@ -18,7 +18,7 @@ import { DiarizeError } from "./diarize-error";
 import { canReduceWav, parseWavInfo, Pcm16kReducer, wavPcm, wrapPcm16k } from "./wav-split";
 
 const execFileAsync = promisify(execFile);
-const FFMPEG_TIMEOUT_MS = 40_000;
+const FFMPEG_TIMEOUT_MS = 20_000;
 const MAX_PCM_BYTES = (MAX_AUDIO_SECONDS + MAX_AUDIO_TOLERANCE_SECONDS) * PCM_BYTES_PER_SEC;
 
 let ffmpegBin: Promise<string | null> | undefined;

@@ -1,6 +1,6 @@
 /**
  * Server path for every import:
- * staged slices → bounded preparation steps → one 30 s PCM window per OpenAI call.
+ * staged slices → bounded preparation steps → one 45 s PCM window per OpenAI call.
  *
  * Audio already in 16 kHz mono WAV is read straight from the uploaded slices.
  * Other formats are transcoded a few minutes per request into ADPCM rows.
@@ -27,6 +27,8 @@ import {
   MAX_PREPARED_PARTS,
   PCM_BYTES_PER_SEC,
   PCM_RATE,
+  PREPARE_BUDGET_MS,
+  PREPARE_MAX_STEPS,
   PREPARE_STEP_SECONDS,
   SEGMENT_SECONDS,
   STAGE_SLICE_LIMIT,
@@ -399,26 +401,19 @@ const STEP_SAMPLES = STEP_ROWS * ROW_SAMPLES;
 const MAX_SAMPLES = (MAX_AUDIO_SECONDS + MAX_AUDIO_TOLERANCE_SECONDS) * PCM_RATE;
 
 const PART_SAMPLES = SEGMENT_SECONDS * PCM_RATE;
-const PART_STEP = (SEGMENT_SECONDS - CHUNK_OVERLAP_SECONDS) * PCM_RATE;
-const TAIL_FOLD = 4 * PCM_RATE;
+const OVERLAP_SAMPLES = CHUNK_OVERLAP_SECONDS * PCM_RATE;
 
-/** Sample ranges of the parts; a short tail is folded into the previous part. */
+/** Fewest parts of at most SEGMENT_SECONDS, spread evenly over the recording. */
 export function planParts(samples: number): { start: number; end: number }[] {
-  const parts: { start: number; end: number }[] = [];
-  let start = 0;
-  while (samples - start >= PART_SAMPLES + TAIL_FOLD) {
-    parts.push({ start, end: start + PART_SAMPLES });
-    start += PART_STEP;
-  }
-  const rest = samples - start;
-  if (rest > PART_SAMPLES + TAIL_FOLD / 2) {
-    parts.push({ start, end: start + PART_SAMPLES });
-    parts.push({ start: start + PART_STEP, end: samples });
-  } else if (rest > 0) {
-    parts.push({ start, end: samples });
-  }
-  if (parts.length > MAX_PREPARED_PARTS) throw tooLong();
-  return parts;
+  if (samples <= 0) return [];
+  if (samples <= PART_SAMPLES) return [{ start: 0, end: samples }];
+  const count = Math.ceil((samples - OVERLAP_SAMPLES) / (PART_SAMPLES - OVERLAP_SAMPLES));
+  if (count > MAX_PREPARED_PARTS) throw tooLong();
+  const step = Math.ceil((samples - OVERLAP_SAMPLES) / count);
+  return Array.from({ length: count }, (_, i) => ({
+    start: i * step,
+    end: i === count - 1 ? samples : Math.min(samples, i * step + step + OVERLAP_SAMPLES),
+  }));
 }
 
 function parseLayout(meta: StageMeta): Layout | null {
@@ -653,7 +648,11 @@ export async function prepareStep(opts: {
     layout = { codec: "adpcm", storage: "rows", dataStart: 0, samples: 0, step: 0, ext, normalized: true };
   }
 
-  const next = await transcodeStep(src, layout, name);
+  const started = Date.now();
+  let next = await transcodeStep(src, layout, name);
+  for (let n = 1; n < PREPARE_MAX_STEPS && next.step >= 0 && Date.now() - started < PREPARE_BUDGET_MS; n++) {
+    next = await transcodeStep(src, next, name);
+  }
   if (next.step >= 0) {
     if (!(await saveLayout(sub, id, meta, "preparing", next))) return currentProgress(sub, id);
     return { prepared: false, prepareStep: next.step, preparedSec: next.samples / PCM_RATE };

@@ -57,7 +57,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-27b");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-27c");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -93,7 +93,7 @@ async function main() {
       ["alac.m4a", ["-c:a", "alac"]],
     ];
     for (const [name, args] of formats) {
-      const bytes = make(name, args, 70);
+      const bytes = make(name, args, 100);
       const prep = await prepareClientWhisperParts(new File([bytes], name), name);
       const uploadId = `fmt_${Date.now()}_${name.replace(".", "_")}`;
       const base = { uploadId, engine: "openai", originalName: prep.uploadName, originalMime: prep.uploadMime, chunkTotal: prep.parts.length };
@@ -105,7 +105,7 @@ async function main() {
       assert.equal(run.status, 200, JSON.stringify(run.json));
       assert.equal(openAiCalls, before, "prepare must not call OpenAI");
       assert.equal(run.json.partCount, 3);
-      assert.ok(Math.abs(run.json.durationSec - 70) < 0.5, `${name} ${run.json.durationSec}`);
+      assert.ok(Math.abs(run.json.durationSec - 100) < 0.5, `${name} ${run.json.durationSec}`);
       const again = await call({ ...base, phase: "run", chunkIndex: 0 });
       assert.equal(again.json.partCount, 3, "prepare is idempotent");
 
@@ -117,26 +117,28 @@ async function main() {
       assert.equal(openAiCalls, calls, "part retry served from cache");
       const p1 = await call({ ...base, phase: "part", chunkIndex: 1 });
       assert.equal(p1.json.raw[0].speaker, p0.json.raw[0].speaker, "speaker kept across parts");
-      assert.equal(p1.json.offsetSec, 28);
+      assert.equal(p1.json.offsetSec, run.json.partStartsSec[1]);
+      assert.ok(Math.abs(p0.json.lengthSec - p1.json.offsetSec - 2) < 0.01, "2 s overlap");
       const sub = await call({ ...base, phase: "part", chunkIndex: 2, subIndex: 1, subTotal: 2 });
       assert.equal(sub.status, 200);
-      assert.ok(sub.json.offsetSec > 56);
+      assert.ok(sub.json.offsetSec > run.json.partStartsSec[2]);
       await call({ ...base, phase: "done" });
       assert.equal((await call({ ...base, phase: "part", chunkIndex: 0 })).status, 410);
       console.log(`ok ${name}: ${prep.parts.length} slice(s) → ${run.json.partCount} parts`);
     }
 
     // Session-length input: preparation advances in bounded, idempotent steps.
-    const { PREPARE_STEP_SECONDS, STAGE_TOTAL_BYTES } = await import("../src/lib/audio-limits");
+    const { PREPARE_MAX_STEPS, PREPARE_STEP_SECONDS, SEGMENT_SECONDS, STAGE_TOTAL_BYTES } = await import("../src/lib/audio-limits");
     const { sql } = await import("../src/lib/db");
-    const longSec = PREPARE_STEP_SECONDS * 2 + 60;
+    const perRequest = PREPARE_STEP_SECONDS * PREPARE_MAX_STEPS;
+    const longSec = perRequest + 120;
     const longMp3 = make("long.mp3", ["-ar", "16000", "-ac", "1", "-b:a", "16k"], longSec);
     const longPrep = await prepareClientWhisperParts(new File([longMp3], "long.mp3"), "long.mp3");
     const lb = { uploadId: `long_${Date.now()}`, engine: "openai", originalName: "long.mp3", chunkTotal: longPrep.parts.length };
     for (let i = 0; i < longPrep.parts.length; i++) await call({ ...lb, phase: "stage", chunkIndex: i }, longPrep.parts[i]);
     let step = await call({ ...lb, phase: "run", chunkIndex: 0 });
     assert.equal(step.json.prepared, false, JSON.stringify(step.json));
-    assert.ok(step.json.preparedSec <= PREPARE_STEP_SECONDS + 60);
+    assert.ok(step.json.preparedSec <= perRequest + 60);
     const retry = await call({ ...lb, phase: "run", chunkIndex: 0 });
     assert.equal(retry.json.prepareStep, step.json.prepareStep, "a retried step does not advance");
     assert.equal((await call({ ...lb, phase: "part", chunkIndex: 0 })).status, 410);
@@ -146,7 +148,7 @@ async function main() {
       assert.equal(step.status, 200, JSON.stringify(step.json));
       steps += 1;
     }
-    assert.equal(steps, 3);
+    assert.ok(steps >= 2 && steps <= PREPARE_MAX_STEPS + 1, `${steps} steps`);
     assert.ok(Math.abs(step.json.durationSec - longSec) < 1, `${step.json.durationSec}`);
     const stored = await sql<{ total: string; biggest: number }>(
       `select sum(octet_length(bytes))::bigint as total, max(octet_length(bytes)) as biggest from audio_stage_parts where upload_id = $1`,
@@ -169,7 +171,7 @@ async function main() {
     assert.ok(Math.abs(wrun.json.durationSec - 660) < 0.1);
     const wpart = await call({ ...wb, phase: "part", chunkIndex: 10 });
     assert.equal(wpart.status, 200);
-    assert.equal(wpart.json.lengthSec, 30);
+    assert.ok(wpart.json.lengthSec > SEGMENT_SECONDS - 5 && wpart.json.lengthSec <= SEGMENT_SECONDS + 0.01);
     await call({ ...wb, phase: "done" });
     assert.ok(2 * 3600 * 8_100 < STAGE_TOTAL_BYTES, "2 h of compact WAV fits");
     console.log("ok long WAV uploaded as ADPCM and read in place");

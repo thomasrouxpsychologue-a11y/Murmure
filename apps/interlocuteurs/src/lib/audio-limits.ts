@@ -24,22 +24,22 @@ export const PCM_RATE = 16_000;
 export const PCM_BYTES_PER_SEC = PCM_RATE * 2;
 
 /**
- * Seconds of audio per OpenAI call. gpt-4o-transcribe-diarize runs at roughly
- * 0.3× real time, so 30 s keeps one request near 10 s, under host timeouts.
+ * Longest audio per OpenAI call. gpt-4o-transcribe-diarize takes about 14 s
+ * for 45 s of speech, which leaves headroom under OPENAI_CALL_TIMEOUT_MS.
  */
-export const SEGMENT_SECONDS = 30;
-/** Server→OpenAI PCM WAV part size (never crosses the apps gateway). */
-export const OPENAI_WAV_PART_BYTES = SEGMENT_SECONDS * PCM_BYTES_PER_SEC + 44;
+export const SEGMENT_SECONDS = 45;
 /** Overlap between consecutive parts (seconds). */
 export const CHUNK_OVERLAP_SECONDS = 2;
 /** Longest recording accepted for one import. */
 export const MAX_AUDIO_SECONDS = 2 * 60 * 60;
 /** Encoders pad the end of a file; a recording of exactly 2 h stays accepted. */
 export const MAX_AUDIO_TOLERANCE_SECONDS = 5;
-/** WAV longer than this is uploaded as 4-bit ADPCM (8 KB/s) instead of PCM (32 KB/s). */
-export const COMPACT_WAV_AFTER_SECONDS = 10 * 60;
-/** Seconds of audio one preparation request decodes at most. */
-export const PREPARE_STEP_SECONDS = 10 * 60;
+/** Seconds of audio one preparation step decodes. */
+export const PREPARE_STEP_SECONDS = 20 * 60;
+/** A preparation request chains further steps only while under this time. */
+export const PREPARE_BUDGET_MS = 5_000;
+/** Most steps one preparation request chains. */
+export const PREPARE_MAX_STEPS = 2;
 /** Upper bound on prepared parts for MAX_AUDIO_SECONDS. */
 export const MAX_PREPARED_PARTS =
   Math.ceil(MAX_AUDIO_SECONDS / (SEGMENT_SECONDS - CHUNK_OVERLAP_SECONDS)) + 2;

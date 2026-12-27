@@ -22,7 +22,7 @@ export type DiarizeEngine = "precision" | "openai";
 export type GatewayParts = ClientChunkResult;
 
 const STAGE_TIMEOUT_MS = 45_000;
-const RUN_TIMEOUT_MS = 70_000;
+const RUN_TIMEOUT_MS = 50_000;
 const PART_TIMEOUT_MS = 50_000;
 
 type ApiResponse = {

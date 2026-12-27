@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { bundledFfmpegPath } from "../src/lib/ffmpeg-normalize";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readAdpcmHeader } from "../src/lib/adpcm";
+import { ADPCM_HEADER_BYTES, decodeAdpcm, readAdpcmHeader } from "../src/lib/adpcm";
 import { AuthSessionError, signInPath } from "../src/lib/api-fetch";
 import { sniffAudioExt } from "../src/lib/audio-file";
 import { CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES, STAGE_SLICE_LIMIT, STAGE_TOTAL_BYTES } from "../src/lib/audio-limits";
@@ -17,7 +17,7 @@ import { prepareClientWhisperParts } from "../src/lib/client-audio-chunk";
 import { stitchPieces } from "../src/lib/diarize-chunks";
 import { GatewayError, readJsonResponse } from "../src/lib/http-json";
 import { isTransientNetworkError } from "../src/lib/transient-network";
-import { parseWavInfo, wavPcm } from "../src/lib/wav-split";
+import { parseWavInfo } from "../src/lib/wav-split";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const ff = bundledFfmpegPath();
@@ -82,11 +82,13 @@ async function main() {
       const info = parseWavInfo(joined)!;
       assert.equal(info.sampleRate, 16000);
       assert.equal(info.channels, 1);
-      assert.equal(info.bitsPerSample, 16);
-      const sec = wavPcm(joined).length / 32000;
+      assert.equal(info.bitsPerSample, 4);
+      const samples = readAdpcmHeader(joined)!;
+      assert.ok(decodeAdpcm(joined.subarray(ADPCM_HEADER_BYTES)).length >= samples * 2);
+      const sec = samples / 16000;
       assert.ok(Math.abs(sec - 30) < 0.05, `${codec} duration ${sec}`);
       for (const p of r.parts) assert.ok(p.size <= CLIENT_UPLOAD_BYTES);
-      console.log(`ok wav ${codec} ${rate}Hz ${ch}ch → 16 kHz mono ${sec.toFixed(2)}s in ${r.parts.length} slices`);
+      console.log(`ok wav ${codec} ${rate}Hz ${ch}ch → 16 kHz mono ADPCM ${sec.toFixed(2)}s in ${r.parts.length} slices`);
     }
 
     const longWav = make("long.wav", ["-c:a", "pcm_s16le", "-ar", "16000", "-ac", "1"], 11 * 60);

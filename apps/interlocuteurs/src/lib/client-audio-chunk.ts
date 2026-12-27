@@ -2,7 +2,6 @@ import { ADPCM_HEADER_BYTES, AdpcmEncoder, adpcmBytesFor, adpcmWavHeader } from 
 import { sniffAudioExt } from "./audio-file";
 import {
   CLIENT_UPLOAD_BYTES,
-  COMPACT_WAV_AFTER_SECONDS,
   GATEWAY_MAX_BYTES,
   MAX_AUDIO_SECONDS,
   MAX_AUDIO_TOLERANCE_SECONDS,
@@ -72,7 +71,8 @@ async function splitOpaqueForServerReassemblyFromBlob(
 
 /**
  * PCM WAV → 16 kHz mono WAV slices, streamed in small windows.
- * Long recordings are stored as 4-bit ADPCM so two hours fit the staging cap.
+ * Anything longer than one slice is stored as 4-bit ADPCM, which needs a
+ * quarter of the uploads and lets two hours fit the staging cap.
  * Plain JS on the samples: no Web Audio, no full-file decode in memory.
  */
 async function reduceWavToSlices(
@@ -90,7 +90,7 @@ async function reduceWavToSlices(
   if (seconds > MAX_AUDIO_SECONDS + MAX_AUDIO_TOLERANCE_SECONDS) {
     throw new Error(`Enregistrement trop long (max ${MAX_AUDIO_SECONDS / 3600} h). Découpez-le en plusieurs fichiers.`);
   }
-  const compact = seconds > COMPACT_WAV_AFTER_SECONDS;
+  const compact = 44 + seconds * PCM_BYTES_PER_SEC > CLIENT_UPLOAD_BYTES;
   const target = info.format === 1 && info.channels === 1 && info.sampleRate === PCM_RATE && info.bitsPerSample === 16;
   if (target && !compact) return null;
 
