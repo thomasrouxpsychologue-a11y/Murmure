@@ -9,7 +9,6 @@
 import { execFile, spawn } from "node:child_process";
 import { existsSync, promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
-import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { extensionFromName, sniffAudioExt } from "./audio-file";
@@ -32,18 +31,16 @@ async function works(bin: string): Promise<boolean> {
   }
 }
 
-/** The binary ships inside its npm package, so no install-time download is needed. */
+/**
+ * The binary ships inside its npm package, so no install-time download is needed.
+ * Plain path lookups: the bundler drops createRequire in production builds.
+ */
 export function bundledFfmpegPath(): string {
   const pkg = `@ffmpeg-installer/${process.platform}-${process.arch}`;
   const roots = [process.cwd(), dirname(process.cwd()), ...(process.argv[1] ? [dirname(process.argv[1])] : [])];
   for (const root of roots) {
-    try {
-      const req = createRequire(join(root, "package.json"));
-      const bin = join(dirname(req.resolve(`${pkg}/package.json`)), "ffmpeg");
-      if (existsSync(bin)) return bin;
-    } catch {
-      /* try the next root */
-    }
+    const bin = join(root, "node_modules", pkg, "ffmpeg");
+    if (existsSync(bin)) return bin;
   }
   return join(process.cwd(), "node_modules", pkg, "ffmpeg");
 }
