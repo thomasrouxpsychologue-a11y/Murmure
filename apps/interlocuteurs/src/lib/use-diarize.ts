@@ -18,7 +18,7 @@ import {
   type GatewayParts,
 } from "./diarize-chunks";
 import { diarizationToMarkdown } from "./export-diarization";
-import { readJsonResponse } from "./http-json";
+import { GatewayError, readJsonResponse } from "./http-json";
 import { withBackgroundRetries } from "./transient-network";
 import { validatePlaudAudioFile } from "./plaud-audio";
 
@@ -69,6 +69,13 @@ type RunDiarizeFn = (
   },
 ) => Promise<void>;
 
+const FAILURE_TAG = /\s\[[^\]]+ · [^\]]+\]$/;
+
+/** Name the failing step and its status unless the error already does. */
+function withStep(message: string, step: string, status: string): string {
+  return FAILURE_TAG.test(message) ? message : `${message} [${step} · ${status}]`;
+}
+
 function formatPickSize(bytes: number): string {
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} Ko`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
@@ -96,6 +103,7 @@ export function useDiarize(
   const retryingRef = useRef(false);
   const busyRef = useRef(false);
   const runDiarizeRef = useRef<RunDiarizeFn | null>(null);
+  const statusFailureRef = useRef("réseau");
 
   busyRef.current = busy;
 
@@ -127,7 +135,9 @@ export function useDiarize(
     try {
       const d = await withBackgroundRetries(
         async () => {
+          statusFailureRef.current = "réseau";
           const r = await apiFetch("/api/status", { timeoutMs: 20_000 });
+          statusFailureRef.current = `HTTP ${r.status}`;
           const body = await readJsonResponse<ApiStatus>(r, "Statut indisponible");
           if (!r.ok) throw new TypeError(body.setupHint || "Statut indisponible");
           return body;
@@ -137,6 +147,8 @@ export function useDiarize(
       applyStatus(d);
       return d;
     } catch (err) {
+      if (err instanceof GatewayError) statusFailureRef.current = `HTTP ${err.status}`;
+      else if (err instanceof Error && err.name === "TimeoutError") statusFailureRef.current = "délai dépassé";
       if (isAuthSessionError(err)) {
         setAuthSessionLost(true);
         setApiStatus(SESSION_LOST_STATUS);
@@ -227,6 +239,7 @@ export function useDiarize(
 
       let gateway: GatewayParts | null = optsRun?.gatewayPrepared ?? null;
       let wakeLock: { release: () => Promise<void> } | null = null;
+      let step = "vérification";
       try {
         try {
           const wl = (navigator as Navigator & { wakeLock?: { request: (t: "screen") => Promise<{ release: () => Promise<void> }> } }).wakeLock;
@@ -236,6 +249,7 @@ export function useDiarize(
         }
         setStatusMsg("Vérification de la session Cursor…");
         const liveStatus = await refreshStatus();
+        if (liveStatus) statusFailureRef.current = "HTTP 200 indisponible";
         if (!liveStatus) {
           throw new Error(
             "Impossible de vérifier la session. Vérifiez la connexion, rouvrez depuis Cursor, puis réessayez.",
@@ -257,6 +271,7 @@ export function useDiarize(
           throw new Error(liveStatus.setupHint || "Stockage temporaire audio non configuré sur le serveur.");
         }
 
+        step = "lecture";
         if (!file.size) throw new Error("Fichier audio vide.");
         if (file.size > UPLOAD_MAX_BYTES) {
           throw new Error(`Fichier trop volumineux (max ${Math.round(UPLOAD_MAX_BYTES / (1024 * 1024))} Mo).`);
@@ -292,6 +307,7 @@ export function useDiarize(
           }
         }
 
+        step = "import";
         const { result: built, markdown: md, method, precision } = await diarizePartsParallel({
           gateway,
           title: entryTitle,
@@ -326,17 +342,23 @@ export function useDiarize(
           setAuthSessionLost(true);
           if (gateway) pendingRetryRef.current = { file, gateway };
           setStatusMsg(
-            err instanceof Error
-              ? err.message
-              : new AuthSessionError().message,
+            withStep(
+              err instanceof Error ? err.message : new AuthSessionError().message,
+              step,
+              step === "vérification" ? statusFailureRef.current : "session",
+            ),
           );
         } else {
-          const raw =
-            err instanceof Error ? err.message : "Diarisation impossible.";
+          const raw = withStep(
+            err instanceof Error ? err.message : "Diarisation impossible.",
+            step,
+            step === "vérification" ? statusFailureRef.current : "erreur locale",
+          );
+          const tag = raw.match(FAILURE_TAG)?.[0] ?? "";
           const msg = /failed to fetch|load failed|networkerror|TypeError/i.test(
             raw,
           )
-            ? "Connexion interrompue (Safari). Gardez l’écran allumé et réimportez le fichier Plaud."
+            ? `Connexion interrompue (Safari). Gardez l’écran allumé et réimportez le fichier Plaud.${tag}`
             : raw;
           setStatusMsg(msg);
         }
@@ -388,7 +410,7 @@ export function useDiarize(
         if (isAuthSessionError(err)) {
           setAuthSessionLost(true);
         }
-        setStatusMsg(msg);
+        setStatusMsg(withStep(msg, "lecture", "erreur locale"));
       }
     },
     [beginImport, runDiarize],

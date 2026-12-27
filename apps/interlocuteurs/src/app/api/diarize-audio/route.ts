@@ -58,9 +58,12 @@ function failure(err: unknown, where: string) {
     });
   }
   // Unexpected failures (database, runtime) are worth another attempt.
-  return jsonError(`Erreur serveur pendant la diarisation. ${detail.slice(0, 160)}`, 503, {
-    detail: detail.slice(0, 400),
+  const code = (err as { code?: unknown })?.code;
+  const safe = detail.replace(/postgres(ql)?:\/\/\S+/gi, "postgres://…");
+  return jsonError(`Erreur serveur pendant la diarisation. ${safe.slice(0, 160)}`, 503, {
+    detail: safe.slice(0, 400),
     retryable: true,
+    code: typeof code === "string" ? code.slice(0, 20) : "server",
   });
 }
 

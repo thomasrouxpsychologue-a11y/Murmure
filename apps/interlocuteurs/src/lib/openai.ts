@@ -155,7 +155,7 @@ export async function whisperTranscribeDiarized(
   const started = Date.now();
 
   let res = await postDiarize(key, wav, opts.refs ?? [], timeoutMs);
-  if (res.status === 400 && opts.refs?.length && /known_speaker|reference/i.test(res.body)) {
+  if ((res.status === 400 || res.status === 422) && opts.refs?.length) {
     const left = timeoutMs - (Date.now() - started);
     if (left > 5_000) res = await postDiarize(key, wav, [], left);
   }

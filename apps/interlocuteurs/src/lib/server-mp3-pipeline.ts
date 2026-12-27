@@ -91,6 +91,11 @@ function asBytes(value: unknown): Uint8Array {
   throw new DiarizeError("Données audio staging illisibles.", 500);
 }
 
+/** Postgres text refuses NUL characters. */
+function text(value: string | undefined, max: number): string | null {
+  return value?.replace(/\u0000/g, "").trim().slice(0, max) || null;
+}
+
 function buf(bytes: Uint8Array): Buffer {
   return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
@@ -201,7 +206,7 @@ export async function stageAudioChunk(opts: {
       `insert into audio_stage_uploads (sub, upload_id, chunk_total, filename, mime, kind)
        values ($1, $2, $3, $4, $5, 'upload')
        on conflict (sub, upload_id) do nothing`,
-      [sub, uploadId, chunkTotal, opts.filename?.trim().slice(0, 200) || null, opts.mime?.trim().slice(0, 100) || null],
+      [sub, uploadId, chunkTotal, text(opts.filename, 200), text(opts.mime, 100)],
     );
     meta = await loadUpload(sub, uploadId);
     if (!meta) throw new DiarizeError("Staging audio indisponible.", 503, true);
@@ -388,6 +393,7 @@ type Layout = {
   size?: number;
   samples: number;
   step: number;
+  stepRows?: number;
   ext: string;
   normalized: boolean;
 };
@@ -397,7 +403,6 @@ const ROW_BLOCKS = 480;
 const ROW_BYTES = ROW_BLOCKS * ADPCM_BLOCK;
 const ROW_SAMPLES = ROW_BLOCKS * ADPCM_BLOCK_SAMPLES;
 const STEP_ROWS = Math.max(1, Math.round((PREPARE_STEP_SECONDS * PCM_RATE) / ROW_SAMPLES));
-const STEP_SAMPLES = STEP_ROWS * ROW_SAMPLES;
 const MAX_SAMPLES = (MAX_AUDIO_SECONDS + MAX_AUDIO_TOLERANCE_SECONDS) * PCM_RATE;
 
 const PART_SAMPLES = SEGMENT_SECONDS * PCM_RATE;
@@ -536,8 +541,11 @@ async function decodeWindow(src: Source, ext: string, name: string, startSample:
 
 /** Transcode one bounded step into ADPCM rows. */
 async function transcodeStep(src: Source, l: Layout, name: string): Promise<Layout> {
-  const firstRow = l.step * STEP_ROWS;
-  const startSample = l.step * STEP_SAMPLES;
+  // Layouts written before stepRows existed used 20-minute steps.
+  const stepRows = l.stepRows ?? 39;
+  const stepSamples = stepRows * ROW_SAMPLES;
+  const firstRow = l.step * stepRows;
+  const startSample = l.step * stepSamples;
   const encoder = new AdpcmEncoder();
   let row = Buffer.alloc(ROW_BYTES);
   let fill = 0;
@@ -576,14 +584,14 @@ async function transcodeStep(src: Source, l: Layout, name: string): Promise<Layo
   const lookahead = PCM_RATE;
   let seen = 0;
   const extra: Buffer[] = [];
-  await decodeWindow(src, l.ext, name, startSample, STEP_SAMPLES + lookahead, async (c) => {
-    const room = Math.max(0, STEP_SAMPLES * 2 - seen);
+  await decodeWindow(src, l.ext, name, startSample, stepSamples + lookahead, async (c) => {
+    const room = Math.max(0, stepSamples * 2 - seen);
     seen += c.length;
     if (room > 0) await store(encoder.push(c.subarray(0, Math.min(room, c.length))));
     if (c.length > room) extra.push(Buffer.from(c.subarray(room)));
   });
   const decoded = Math.floor(seen / 2);
-  const finished = decoded < STEP_SAMPLES + lookahead / 2;
+  const finished = decoded < stepSamples + lookahead / 2;
   if (finished) {
     for (const c of extra) await store(encoder.push(c));
     await store(encoder.finish());
@@ -645,12 +653,15 @@ export async function prepareStep(opts: {
       const job = jobOf(id, direct);
       return (await saveLayout(sub, id, meta, "wav", direct)) ? job : currentProgress(sub, id);
     }
-    layout = { codec: "adpcm", storage: "rows", dataStart: 0, samples: 0, step: 0, ext, normalized: true };
+    layout = { codec: "adpcm", storage: "rows", dataStart: 0, samples: 0, step: 0, stepRows: STEP_ROWS, ext, normalized: true };
   }
 
   const started = Date.now();
   let next = await transcodeStep(src, layout, name);
-  for (let n = 1; n < PREPARE_MAX_STEPS && next.step >= 0 && Date.now() - started < PREPARE_BUDGET_MS; n++) {
+  // Chain steps while the next one is expected to end within the budget.
+  for (let n = 1; n < PREPARE_MAX_STEPS && next.step >= 0; n++) {
+    const spent = Date.now() - started;
+    if (spent + spent / n > PREPARE_BUDGET_MS) break;
     next = await transcodeStep(src, next, name);
   }
   if (next.step >= 0) {

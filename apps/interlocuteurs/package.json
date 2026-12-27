@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev -p 3010",
-    "build": "next build && node scripts/migrate.mjs",
+    "build": "node scripts/check-ffmpeg.mjs && next build && node scripts/migrate.mjs",
     "start": "next start -p 3010",
     "lint": "eslint",
     "smoke:session-auth": "node scripts/smoke-session-auth.mjs",

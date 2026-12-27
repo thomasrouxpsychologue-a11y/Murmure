@@ -14,7 +14,7 @@ import { AuthSessionError, signInPath } from "../src/lib/api-fetch";
 import { sniffAudioExt } from "../src/lib/audio-file";
 import { CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES, STAGE_SLICE_LIMIT, STAGE_TOTAL_BYTES } from "../src/lib/audio-limits";
 import { prepareClientWhisperParts } from "../src/lib/client-audio-chunk";
-import { stitchPieces } from "../src/lib/diarize-chunks";
+import { diarizeServerMp3Parts, stitchPieces } from "../src/lib/diarize-chunks";
 import { GatewayError, readJsonResponse } from "../src/lib/http-json";
 import { isTransientNetworkError } from "../src/lib/transient-network";
 import { parseWavInfo } from "../src/lib/wav-split";
@@ -134,6 +134,32 @@ async function main() {
   ]).map((s) => s.text).join(" ");
   assert.equal(unmatched, "alpha beta gamma deux trois quatre cinq six");
   console.log("ok overlap stitching");
+
+  // A failed import stops its other requests and names the failing step.
+  const realFetch = globalThis.fetch;
+  const seen: string[] = [];
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const form = init!.body as FormData;
+    const phase = String(form.get("phase"));
+    const i = Number(form.get("chunkIndex"));
+    seen.push(`${phase}:${i}`);
+    if (phase === "run") return Response.json({ ok: true, prepared: true, partCount: 6 });
+    if (phase !== "part") return Response.json({ ok: true });
+    if (i < 2) return Response.json({ ok: true, offsetSec: i * 40, lengthSec: 40, raw: [] });
+    if (i === 2) return Response.json({ error: "Échec.", retryable: false }, { status: 500 });
+    await new Promise((r) => setTimeout(r, 50));
+    return Response.json({ error: "Occupé.", retryable: true }, { status: 503 });
+  }) as typeof fetch;
+  const messages: string[] = [];
+  await assert.rejects(
+    diarizeServerMp3Parts({ parts: [new File(["x"], "a")], title: "t", engine: "openai", onProgress: (m) => messages.push(m) }),
+    /Échec\. \[transcription 3\/6 · HTTP 500\]/,
+  );
+  const after = [messages.length, seen.length];
+  await new Promise((r) => setTimeout(r, 1_500));
+  assert.deepEqual([messages.length, seen.length], after, "nothing runs after a failed import");
+  globalThis.fetch = realFetch;
+  console.log("ok a failed import stops its other requests and names the step");
 }
 
 main().catch((err) => {
