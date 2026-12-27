@@ -20,7 +20,7 @@ function speakerKey(raw: string): string {
 function isHumanLabel(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
-  if (/^\d+:[A-Za-z0-9_-]+$/.test(trimmed)) return false;
+  if (/^\d+(?:_\d+)?:[A-Za-z0-9_-]+$/.test(trimmed)) return false;
   if (/^[A-Z]$/.test(trimmed)) return false;
   if (/^SPEAKER[_\s]?\d+$/i.test(trimmed)) return false;
   return trimmed.length > 2;

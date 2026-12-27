@@ -1,338 +1,259 @@
 /**
- * Server-side audio normalize via ffmpeg → 16-bit PCM WAV mono 16 kHz.
- * OpenAI diarize is picky about containers (ALAC, exotic WAV, FLAC, CAF…).
- * Convert before upload whenever the payload is not already a happy path.
+ * Server-side audio decode via ffmpeg → mono 16 kHz PCM s16le.
  *
- * MP3/WAV/FLAC/OGG: stdin/stdout pipes (no disk).
- * M4A/MP4/CAF/WEBM: same-request /tmp files (moov needs seekable input;
- * pipe:0 yields empty WAV). Cross-request staging is still forbidden.
+ * Input goes through a same-request temp file so every container is seekable
+ * and ffmpeg probes the real format. Pipes are the fallback when /tmp is
+ * unavailable. Output is raw PCM, so no streamed WAV header can be wrong.
  */
 
-import { spawn } from "node:child_process";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import {
-  extensionFromName,
-  isMpegAudioHeader,
-  isRiffWaveHeader,
-} from "./audio-file";
+import { extensionFromName, sniffAudioExt } from "./audio-file";
+import { MAX_AUDIO_SECONDS, PCM_BYTES_PER_SEC, PCM_RATE } from "./audio-limits";
+import { DiarizeError } from "./diarize-error";
+import { canReduceWav, parseWavInfo, Pcm16kReducer, wavPcm, wrapPcm16k } from "./wav-split";
 
 const execFileAsync = promisify(execFile);
+const FFMPEG_TIMEOUT_MS = 45_000;
 
-let ffmpegBin: string | null | undefined;
-let ffmpegOk: boolean | null = null;
+let ffmpegBin: Promise<string | null> | undefined;
 
-/** Prefer PATH ffmpeg; fall back to bundled ffmpeg-static (published hosts). */
-async function resolveFfmpegBin(): Promise<string | null> {
-  if (ffmpegBin !== undefined) return ffmpegBin;
+async function works(bin: string): Promise<boolean> {
   try {
-    await execFileAsync("ffmpeg", ["-version"], { timeout: 5_000 });
-    ffmpegBin = "ffmpeg";
-    return ffmpegBin;
+    await execFileAsync(bin, ["-version"], { timeout: 8_000 });
+    return true;
   } catch {
-    /* try static binary */
+    return false;
   }
+}
+
+/** The binary ships inside its npm package, so no install-time download is needed. */
+export function bundledFfmpegPath(): string {
+  const pkg = `@ffmpeg-installer/${process.platform}-${process.arch}`;
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const staticPath = require("ffmpeg-static") as string | null;
-    if (staticPath) {
-      await execFileAsync(staticPath, ["-version"], { timeout: 5_000 });
-      ffmpegBin = staticPath;
-      return ffmpegBin;
+    const req = createRequire(join(process.cwd(), "package.json"));
+    return join(dirname(req.resolve(`${pkg}/package.json`)), "ffmpeg");
+  } catch {
+    return join(process.cwd(), "node_modules", pkg, "ffmpeg");
+  }
+}
+
+async function findFfmpeg(): Promise<string | null> {
+  const bundled = bundledFfmpegPath();
+  if (await fs.access(bundled).then(() => true, () => false)) {
+    if (await works(bundled)) return bundled;
+    // Hosts sometimes drop the executable bit: run a copy from /tmp.
+    const copy = join(tmpdir(), "interlocuteurs-ffmpeg");
+    try {
+      await fs.copyFile(bundled, copy);
+      await fs.chmod(copy, 0o755);
+      if (await works(copy)) return copy;
+    } catch {
+      /* fall through */
     }
-  } catch {
-    /* absent */
   }
-  ffmpegBin = null;
+  if (await works("ffmpeg")) return "ffmpeg";
   return null;
 }
 
+async function resolveFfmpegBin(): Promise<string | null> {
+  ffmpegBin ??= findFfmpeg();
+  const bin = await ffmpegBin;
+  if (!bin) ffmpegBin = undefined;
+  return bin;
+}
+
 export async function hasFfmpeg(): Promise<boolean> {
-  if (ffmpegOk != null) return ffmpegOk;
-  ffmpegOk = Boolean(await resolveFfmpegBin());
-  return ffmpegOk;
-}
-
-function findAscii(hay: Uint8Array, needle: string): number {
-  const n = new TextEncoder().encode(needle);
-  outer: for (let i = 0; i <= hay.length - n.length; i++) {
-    for (let j = 0; j < n.length; j++) {
-      if (hay[i + j] !== n[j]) continue outer;
-    }
-    return i;
-  }
-  return -1;
-}
-
-function readU16LE(buf: Uint8Array, off: number): number {
-  return buf[off]! | (buf[off + 1]! << 8);
-}
-
-function readU32LE(buf: Uint8Array, off: number): number {
-  return (
-    (buf[off]! |
-      (buf[off + 1]! << 8) |
-      (buf[off + 2]! << 16) |
-      (buf[off + 3]! << 24)) >>>
-    0
-  );
-}
-
-/** True when RIFF/WAVE fmt is PCM (1) or WAVE_FORMAT_EXTENSIBLE PCM. */
-export function isPcmWavBytes(bytes: Uint8Array): boolean {
-  if (!isRiffWaveHeader(bytes) || bytes.length < 44) return false;
-  const fmtIdx = findAscii(bytes, "fmt ");
-  if (fmtIdx < 0 || fmtIdx + 10 > bytes.length) return false;
-  const audioFormat = readU16LE(bytes, fmtIdx + 8);
-  return audioFormat === 1;
+  return Boolean(await resolveFfmpegBin());
 }
 
 /** Already Whisper-optimal: PCM s16le, mono, 16 kHz. */
 export function isTargetPcmWav16kMono(bytes: Uint8Array): boolean {
-  if (!isPcmWavBytes(bytes) || bytes.length < 44) return false;
-  const fmtIdx = findAscii(bytes, "fmt ");
-  if (fmtIdx < 0 || fmtIdx + 16 > bytes.length) return false;
-  const channels = readU16LE(bytes, fmtIdx + 10);
-  const sampleRate = readU32LE(bytes, fmtIdx + 12);
-  return channels === 1 && sampleRate === 16_000;
-}
-
-export function needsOpenAiNormalize(
-  bytes: Uint8Array,
-  name: string,
-  mime: string,
-): boolean {
-  if (!bytes.length) return false;
-  if (isTargetPcmWav16kMono(bytes)) return false;
-  void name;
-  void mime;
-  return true;
-}
-
-function inputExtFor(bytes: Uint8Array, name: string): string {
-  if (isRiffWaveHeader(bytes)) return "wav";
-  if (isMpegAudioHeader(bytes)) return "mp3";
-  if (
-    bytes.length >= 12 &&
-    bytes[4] === 0x66 &&
-    bytes[5] === 0x74 &&
-    bytes[6] === 0x79 &&
-    bytes[7] === 0x70
-  ) {
-    return "m4a";
-  }
-  if (
-    bytes.length >= 4 &&
-    bytes[0] === 0x66 &&
-    bytes[1] === 0x4c &&
-    bytes[2] === 0x61 &&
-    bytes[3] === 0x43
-  ) {
-    return "flac";
-  }
-  if (
-    bytes.length >= 4 &&
-    bytes[0] === 0x4f &&
-    bytes[1] === 0x67 &&
-    bytes[2] === 0x67 &&
-    bytes[3] === 0x53
-  ) {
-    return "ogg";
-  }
-  if (
-    bytes.length >= 4 &&
-    bytes[0] === 0x63 &&
-    bytes[1] === 0x61 &&
-    bytes[2] === 0x66 &&
-    bytes[3] === 0x66
-  ) {
-    return "caf";
-  }
-  if (
-    bytes.length >= 4 &&
-    bytes[0] === 0x1a &&
-    bytes[1] === 0x45 &&
-    bytes[2] === 0xdf &&
-    bytes[3] === 0xa3
-  ) {
-    return "webm";
-  }
-  const fromName = extensionFromName(name);
-  if (fromName) return fromName === "wave" ? "wav" : fromName;
-  return "bin";
-}
-
-/** ISO BMFF / CAF / Matroska need a seekable file — pipe:0 yields empty WAV. */
-function needsSeekableFile(ext: string): boolean {
-  return (
-    ext === "m4a" ||
-    ext === "mp4" ||
-    ext === "aac" ||
-    ext === "alac" ||
-    ext === "caf" ||
-    ext === "webm" ||
-    ext === "mov" ||
-    ext === "3gp"
+  const info = parseWavInfo(bytes);
+  return Boolean(
+    info &&
+      info.format === 1 &&
+      info.channels === 1 &&
+      info.sampleRate === PCM_RATE &&
+      info.bitsPerSample === 16 &&
+      info.blockAlign === 2,
   );
 }
 
-function runFfmpegPipe(
-  bin: string,
-  input: Uint8Array,
-  args: string[],
-): Promise<Uint8Array> {
+export function needsOpenAiNormalize(bytes: Uint8Array, name: string, mime: string): boolean {
+  void name;
+  void mime;
+  if (!bytes.length) return false;
+  return !isTargetPcmWav16kMono(bytes);
+}
+
+const OUTPUT_ARGS = [
+  "-vn",
+  "-sn",
+  "-dn",
+  "-map",
+  "0:a:0",
+  "-t",
+  String(MAX_AUDIO_SECONDS + 1),
+  "-ac",
+  "1",
+  "-ar",
+  String(PCM_RATE),
+  "-c:a",
+  "pcm_s16le",
+  "-f",
+  "s16le",
+  "pipe:1",
+];
+
+export type PcmSink = (chunk: Uint8Array) => void | Promise<void>;
+
+function runFfmpeg(bin: string, args: string[], input: Uint8Array | null, sink: PcmSink): Promise<number> {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, {
-      stdio: ["pipe", "pipe", "pipe"],
+    const child = spawn(bin, ["-hide_banner", "-loglevel", "error", "-nostdin", ...args], {
+      stdio: [input ? "pipe" : "ignore", "pipe", "pipe"],
     });
-    const stdout: Buffer[] = [];
-    const stderr: Buffer[] = [];
-    let settled = false;
-
+    let stderr = "";
+    let total = 0;
+    let failure: Error | null = null;
+    let chain: Promise<void> = Promise.resolve();
     const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
+      failure = new DiarizeError("Conversion audio trop longue (ffmpeg timeout).", 503, true);
       child.kill("SIGKILL");
-      reject(new Error("ffmpeg timeout (120s)"));
-    }, 120_000);
+    }, FFMPEG_TIMEOUT_MS);
 
-    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
-    child.on("error", (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.on("close", (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (code !== 0) {
-        const detail = Buffer.concat(stderr).toString("utf8").slice(0, 200);
-        reject(new Error(detail || `ffmpeg exit ${code}`));
+    child.stdout!.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > MAX_AUDIO_SECONDS * PCM_BYTES_PER_SEC) {
+        failure = tooLong();
+        child.kill("SIGKILL");
         return;
       }
-      resolve(new Uint8Array(Buffer.concat(stdout)));
+      child.stdout!.pause();
+      chain = chain
+        .then(() => sink(chunk))
+        .catch((err: unknown) => {
+          failure = err instanceof Error ? err : new Error(String(err));
+          child.kill("SIGKILL");
+        })
+        .finally(() => child.stdout!.resume());
     });
-
-    child.stdin.on("error", () => {
-      /* ignore EPIPE when ffmpeg rejects early */
+    child.stderr!.on("data", (chunk: Buffer) => {
+      if (stderr.length < 2000) stderr += chunk.toString("utf8");
     });
-    child.stdin.end(Buffer.from(input));
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(new DiarizeError(`ffmpeg indisponible (${err.message}).`, 503, true));
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      chain.then(() => {
+        if (failure) return reject(failure);
+        if (code !== 0) {
+          return reject(
+            new DiarizeError(
+              `Impossible de convertir ce fichier audio (ffmpeg). Vérifiez qu’il s’agit bien d’un fichier audio. (${stderr.replace(/\S*interlocuteurs-norm-\S*?input\.\w+:?\s*/g, "").trim().slice(0, 200) || `exit ${code}`})`,
+              422,
+            ),
+          );
+        }
+        resolve(total);
+      });
+    });
+    if (input) {
+      child.stdin!.on("error", () => undefined);
+      child.stdin!.end(Buffer.from(input.buffer, input.byteOffset, input.byteLength));
+    }
   });
 }
 
-async function runFfmpegTempFiles(
-  bin: string,
-  bytes: Uint8Array,
-  ext: string,
-): Promise<Uint8Array> {
+function tooLong(): DiarizeError {
+  return new DiarizeError(
+    `Enregistrement trop long (max ${MAX_AUDIO_SECONDS / 3600} h). Découpez-le en plusieurs fichiers.`,
+    422,
+  );
+}
+
+async function runFfmpegTempFiles(bin: string, bytes: Uint8Array, ext: string, sink: PcmSink) {
   const dir = await fs.mkdtemp(join(tmpdir(), "interlocuteurs-norm-"));
-  const inputPath = join(dir, `input.${ext}`);
-  const outputPath = join(dir, "out.wav");
   try {
+    const inputPath = join(dir, `input.${ext}`);
     await fs.writeFile(inputPath, bytes);
-    await execFileAsync(
+    return await runFfmpeg(
       bin,
-      [
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        inputPath,
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-c:a",
-        "pcm_s16le",
-        outputPath,
-      ],
-      { timeout: 120_000, maxBuffer: 4 * 1024 * 1024 },
+      ["-protocol_whitelist", "file,pipe", "-i", inputPath, ...OUTPUT_ARGS],
+      null,
+      sink,
     );
-    const out = await fs.readFile(outputPath);
-    if (!out.length) {
-      throw new Error("ffmpeg a produit un WAV vide.");
-    }
-    return new Uint8Array(out);
   } finally {
     await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 
+function runFfmpegPipe(bin: string, bytes: Uint8Array, sink: PcmSink) {
+  return runFfmpeg(bin, ["-protocol_whitelist", "pipe", "-i", "pipe:0", ...OUTPUT_ARGS], bytes, sink);
+}
+
 /**
- * Decode any common container → mono 16 kHz PCM s16le WAV.
- * Returns null when ffmpeg is absent (caller keeps original bytes).
+ * Decode any common container and stream mono 16 kHz s16le PCM to `sink`.
+ * Returns the number of PCM bytes produced.
  */
+export async function decodeToPcm16k(bytes: Uint8Array, name: string, sink: PcmSink): Promise<number> {
+  if (isTargetPcmWav16kMono(bytes)) {
+    const pcm = wavPcm(bytes);
+    if (pcm.length > MAX_AUDIO_SECONDS * PCM_BYTES_PER_SEC) throw tooLong();
+    await sink(pcm);
+    return pcm.length;
+  }
+  const bin = await resolveFfmpegBin();
+  if (!bin) {
+    const info = parseWavInfo(bytes);
+    if (canReduceWav(info)) {
+      const pcm = new Pcm16kReducer(info).push(wavPcm(bytes));
+      if (pcm.length > MAX_AUDIO_SECONDS * PCM_BYTES_PER_SEC) throw tooLong();
+      await sink(pcm);
+      return pcm.length;
+    }
+    throw new DiarizeError(
+      "ffmpeg indisponible sur le serveur — impossible de convertir cet audio. Exportez en WAV depuis Plaud.",
+      503,
+      false,
+    );
+  }
+  const ext = sniffAudioExt(bytes) || extensionFromName(name) || "bin";
+  let produced = 0;
+  const counting: PcmSink = (c) => {
+    produced += c.length;
+    return sink(c);
+  };
+  try {
+    await runFfmpegTempFiles(bin, bytes, ext, counting);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (produced === 0 && code && !(err instanceof DiarizeError)) {
+      await runFfmpegPipe(bin, bytes, counting);
+    } else {
+      throw err;
+    }
+  }
+  if (produced < 2) {
+    throw new DiarizeError("ffmpeg a produit un audio vide. Vérifiez le fichier.", 422);
+  }
+  return produced;
+}
+
+/** Decode a whole buffer into one canonical WAV. */
 export async function normalizeToPcmWav16k(
   bytes: Uint8Array,
   name: string,
-): Promise<{ bytes: Uint8Array; filename: string; mime: string } | null> {
-  const bin = await resolveFfmpegBin();
-  if (!bin) return null;
-
-  const ext = inputExtFor(bytes, name);
-
-  try {
-    let out: Uint8Array;
-
-    if (needsSeekableFile(ext)) {
-      out = await runFfmpegTempFiles(bin, bytes, ext);
-    } else {
-      const formatHint =
-        ext === "mp3"
-          ? ["-f", "mp3"]
-          : ext === "wav"
-            ? ["-f", "wav"]
-            : ext === "flac"
-              ? ["-f", "flac"]
-              : ext === "ogg"
-                ? ["-f", "ogg"]
-                : [];
-      out = await runFfmpegPipe(bin, bytes, [
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        ...formatHint,
-        "-i",
-        "pipe:0",
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-c:a",
-        "pcm_s16le",
-        "-f",
-        "wav",
-        "pipe:1",
-      ]);
-      // Guard: tiny output with large input → retry via seekable temp file.
-      if (out.length < 1000 && bytes.length > 10_000) {
-        out = await runFfmpegTempFiles(bin, bytes, ext === "bin" ? "mp3" : ext);
-      }
-    }
-
-    if (!out.length || out.length < 44) {
-      throw new Error("ffmpeg a produit un WAV vide.");
-    }
-    return {
-      bytes: out,
-      filename: "audio.wav",
-      mime: "audio/wav",
-    };
-  } catch (err) {
-    const detail =
-      err instanceof Error ? err.message.slice(0, 200) : "échec ffmpeg";
-    throw new Error(
-      `Impossible de convertir ce fichier audio (ffmpeg). Vérifiez qu’il s’agit bien d’un fichier audio. (${detail})`,
-    );
-  }
+): Promise<{ bytes: Uint8Array; filename: string; mime: string }> {
+  const chunks: Uint8Array[] = [];
+  await decodeToPcm16k(bytes, name, (c) => {
+    chunks.push(c);
+  });
+  return { bytes: wrapPcm16k(Buffer.concat(chunks)), filename: "audio.wav", mime: "audio/wav" };
 }

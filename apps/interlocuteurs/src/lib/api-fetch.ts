@@ -12,12 +12,6 @@
 export const AUTH_SESSION_MESSAGE =
   "Session Cursor expirée ou cookies bloqués. Rouvrez l’app depuis Cursor, puis réessayez.";
 
-const DEFAULT_AUTHORIZE =
-  "https://cursor.com/api/apps-gate/authorize?login=grok&apex=apps.grok.bot&slug=interlocuteurs&return_to=%2Fmobile";
-
-/** Last authorize URL seen from a gate 302/HTML — used by reconnect. */
-let lastAuthorizeUrl: string | null = null;
-
 export class AuthSessionError extends Error {
   readonly code = "auth_session" as const;
   readonly authorizeUrl?: string;
@@ -57,44 +51,23 @@ function isAppsGateAuthorizeUrl(url: string): boolean {
   }
 }
 
-/** Force return_to back to the phone surface after Cursor auth. */
-export function authorizeUrlForMobile(raw: string): string {
-  try {
-    const u = new URL(raw, "https://cursor.com");
-    if (!isAppsGateAuthorizeUrl(u.href)) return DEFAULT_AUTHORIZE;
-    u.searchParams.set("return_to", "/mobile");
-    if (!u.searchParams.get("login")) u.searchParams.set("login", "grok");
-    if (!u.searchParams.get("apex")) u.searchParams.set("apex", "apps.grok.bot");
-    if (!u.searchParams.get("slug")) u.searchParams.set("slug", "interlocuteurs");
-    return u.toString();
-  } catch {
-    return DEFAULT_AUTHORIZE;
-  }
-}
-
-export function rememberAuthorizeUrl(url: string | null | undefined): void {
-  if (!url || !isAppsGateAuthorizeUrl(url)) return;
-  lastAuthorizeUrl = authorizeUrlForMobile(url);
-}
-
 export function extractAuthorizeUrlFromHtml(html: string): string | null {
   const href =
-    html.match(
-      /href=["'](https:\/\/cursor\.com\/api\/apps-gate\/authorize[^"']+)["']/i,
-    )?.[1] ||
-    html.match(
-      /(https:\/\/cursor\.com\/api\/apps-gate\/authorize\?[^"'<\s]+)/i,
-    )?.[1];
-  if (!href) return null;
-  const decoded = href.replace(/&amp;/g, "&");
-  return isAppsGateAuthorizeUrl(decoded) ? authorizeUrlForMobile(decoded) : null;
+    html.match(/(https:\/\/cursor\.com\/api\/apps-gate\/authorize\?[^"'<\s]+)/i)?.[1] ||
+    html.match(/href=["']([^"']*\/__cursor\/sign-in[^"']*)["']/i)?.[1];
+  return href ? href.replace(/&amp;/g, "&") : null;
+}
+
+/** The gate's own sign-in entry, which mints the state its callback expects. */
+export function signInPath(returnPath: string): string {
+  const path = returnPath.startsWith("/") && !returnPath.startsWith("//") ? returnPath : "/mobile";
+  return `/__cursor/sign-in?return_to=${encodeURIComponent(path)}`;
 }
 
 function throwAuthRedirect(res: Response): never {
   const loc = res.headers.get("location");
   if (loc && isAppsGateAuthorizeUrl(loc)) {
-    rememberAuthorizeUrl(loc);
-    throw new AuthSessionError(AUTH_SESSION_MESSAGE, authorizeUrlForMobile(loc));
+    throw new AuthSessionError(AUTH_SESSION_MESSAGE, loc);
   }
   throw new AuthSessionError();
 }
@@ -109,20 +82,12 @@ export type ApiFetchInit = RequestInit & {
   timeoutMs?: number;
 };
 
-export async function apiFetch(
-  input: RequestInfo | URL,
-  init: ApiFetchInit = {},
-): Promise<Response> {
+export async function apiFetch(input: RequestInfo | URL, init: ApiFetchInit = {}): Promise<Response> {
   const { timeoutMs, ...rest } = init;
   const headers = apiHeaders(rest.headers);
+  const ac = timeoutMs && timeoutMs > 0 ? new AbortController() : null;
+  const timer = ac && setTimeout(() => ac.abort(), timeoutMs);
   let res: Response;
-  const ac =
-    timeoutMs && timeoutMs > 0 ? new AbortController() : null;
-  const timer =
-    ac &&
-    setTimeout(() => {
-      ac.abort();
-    }, timeoutMs);
   try {
     res = await fetch(input, {
       ...rest,
@@ -132,11 +97,20 @@ export async function apiFetch(
       redirect: rest.redirect ?? "manual",
       signal: ac?.signal ?? rest.signal,
     });
+    if (ac && res.type !== "opaqueredirect" && res.status !== 0) {
+      // Buffer the body inside the same timeout.
+      const body = await res.arrayBuffer();
+      res = new Response(res.status === 204 || res.status === 205 ? null : body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers: res.headers,
+      });
+    }
   } catch (err) {
     if (ac?.signal.aborted) {
-      throw new Error(
-        "Délai dépassé en attendant le serveur (réseau ou conversion). Gardez l’écran allumé et réessayez.",
-      );
+      const e = new Error("Délai dépassé en attendant le serveur (timeout).");
+      e.name = "TimeoutError";
+      throw e;
     }
     throw err;
   } finally {
@@ -152,43 +126,11 @@ export async function apiFetch(
   return res;
 }
 
-/**
- * Full Cursor apps-gate authorize, then return to /mobile.
- * Prefer this over a bare reload — reload alone often keeps a dead cookie jar
- * on iPhone Safari / home-screen PWA.
- */
+/** Re-run the private-app sign-in and come back to `returnPath`. */
 export function reopenPrivateAppSession(returnPath = "/mobile"): void {
   if (typeof window === "undefined") return;
-  const path =
-    returnPath.startsWith("/") && !returnPath.startsWith("//")
-      ? returnPath
-      : "/mobile";
-  const fromGate = lastAuthorizeUrl
-    ? authorizeUrlForMobile(
-        (() => {
-          try {
-            const u = new URL(lastAuthorizeUrl);
-            u.searchParams.set("return_to", path);
-            return u.toString();
-          } catch {
-            return lastAuthorizeUrl;
-          }
-        })(),
-      )
-    : null;
-  const fallback = (() => {
-    try {
-      const u = new URL(DEFAULT_AUTHORIZE);
-      u.searchParams.set("return_to", path);
-      return u.toString();
-    } catch {
-      return DEFAULT_AUTHORIZE;
-    }
-  })();
-  const target = fromGate || fallback;
-  try {
-    window.location.assign(target);
-  } catch {
-    window.location.href = target;
-  }
+  const host = window.location.hostname;
+  const local = host === "localhost" || host === "127.0.0.1";
+  const target = local ? returnPath : signInPath(returnPath);
+  window.location.assign(target);
 }

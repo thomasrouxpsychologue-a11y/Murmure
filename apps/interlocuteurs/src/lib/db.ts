@@ -47,6 +47,24 @@ create index if not exists audio_stage_uploads_created_at
     sql: `alter table audio_stage_uploads add column if not exists kind text;
 alter table audio_stage_uploads add column if not exists meta_json text;`,
   },
+  {
+    name: "003_audio_stage_results.sql",
+    sql: `create table if not exists audio_stage_results (
+  sub text not null,
+  upload_id text not null,
+  result_key text not null,
+  payload text not null,
+  primary key (sub, upload_id, result_key)
+);
+
+create table if not exists audio_stage_speakers (
+  sub text not null,
+  upload_id text not null,
+  name text not null,
+  pcm bytea not null,
+  primary key (sub, upload_id, name)
+);`,
+  },
 ];
 
 const cache = globalThis as unknown as {
@@ -58,31 +76,44 @@ const cache = globalThis as unknown as {
 async function applyPostgresMigrations(pool: pg.Pool): Promise<void> {
   const client = await pool.connect();
   try {
-    await client.query("set lock_timeout = '60s'");
-    await client.query(
-      "create table if not exists schema_migrations (name text primary key, applied_at timestamptz not null default now())",
-    );
-    const done = new Set(
-      (
-        await client.query<{ name: string }>("select name from schema_migrations")
-      ).rows.map((r) => r.name),
-    );
-    for (const file of EMBEDDED_MIGRATIONS.filter((f) => !done.has(f.name))) {
-      await client.query("begin");
-      try {
+    // One transaction + xact lock: safe behind a transaction pooler.
+    await client.query("begin");
+    try {
+      await client.query("set local lock_timeout = '15s'");
+      await client.query("select pg_advisory_xact_lock(7272741)");
+      await client.query(
+        "create table if not exists schema_migrations (name text primary key, applied_at timestamptz not null default now())",
+      );
+      const done = new Set(
+        (await client.query<{ name: string }>("select name from schema_migrations")).rows.map(
+          (r) => r.name,
+        ),
+      );
+      for (const file of EMBEDDED_MIGRATIONS.filter((f) => !done.has(f.name))) {
         await client.query(file.sql);
-        await client.query("insert into schema_migrations (name) values ($1)", [
-          file.name,
-        ]);
-        await client.query("commit");
-      } catch (error) {
-        await client.query("rollback");
-        throw error;
+        await client.query("insert into schema_migrations (name) values ($1)", [file.name]);
       }
+      await client.query("commit");
+    } catch (error) {
+      await client.query("rollback").catch(() => undefined);
+      throw error;
     }
   } finally {
     client.release();
   }
+}
+
+function newPool(url: string): pg.Pool {
+  const pool = new pg.Pool({
+    connectionString: url,
+    max: 5,
+    connectionTimeoutMillis: 10_000,
+    idleTimeoutMillis: 10_000,
+    query_timeout: 20_000,
+  });
+  // An idle client dropped by the server must not crash the process.
+  pool.on("error", (err) => console.warn("stage db idle client error", err.message));
+  return pool;
 }
 
 async function ensurePostgresReady(): Promise<pg.Pool> {
@@ -92,15 +123,21 @@ async function ensurePostgresReady(): Promise<pg.Pool> {
       "Base staging audio indisponible (DATABASE_URL manquante). Republiez l’app avec cursor-app.json database=postgres.",
     );
   }
-  cache.dbPool ??= new pg.Pool({ connectionString: url, max: 5 });
-  cache.pgMigrated ??= applyPostgresMigrations(cache.dbPool).catch(
-    (error: unknown) => {
-      cache.pgMigrated = undefined;
-      throw error;
-    },
-  );
+  cache.dbPool ??= newPool(url);
+  cache.pgMigrated ??= applyPostgresMigrations(cache.dbPool).catch((error: unknown) => {
+    cache.pgMigrated = undefined;
+    throw error;
+  });
   await cache.pgMigrated;
   return cache.dbPool;
+}
+
+function isTransientDbError(err: unknown): boolean {
+  const e = err as { code?: string; message?: string };
+  return (
+    ["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "57P01", "57P02", "57P03", "08006", "08003", "08001", "53300", "40001", "40P01"].includes(e?.code ?? "") ||
+    /Connection terminated|timeout exceeded when trying to connect|Query read timeout|Client has encountered a connection error/i.test(e?.message ?? "")
+  );
 }
 
 export async function sql<T = Record<string, unknown>>(
@@ -109,8 +146,15 @@ export async function sql<T = Record<string, unknown>>(
 ): Promise<T[]> {
   const url = databaseUrl();
   if (url !== "") {
-    const pool = await ensurePostgresReady();
-    return (await pool.query(text, params)).rows as T[];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const pool = await ensurePostgresReady();
+        return (await pool.query(text, params)).rows as T[];
+      } catch (err) {
+        if (attempt >= 2 || !isTransientDbError(err)) throw err;
+        await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
+      }
+    }
   }
   const building =
     process.env.npm_lifecycle_event === "build" ||
@@ -136,6 +180,7 @@ export async function probeStageDb(): Promise<{
   try {
     if (databaseUrl()) {
       await sql(`select 1 as ok from audio_stage_uploads limit 0`);
+      await sql(`select 1 as ok from audio_stage_results limit 0`);
       return { ready: true, backend: "postgres" };
     }
     if (published()) {
@@ -146,6 +191,7 @@ export async function probeStageDb(): Promise<{
       };
     }
     await sql(`select 1 as ok from audio_stage_uploads limit 0`);
+    await sql(`select 1 as ok from audio_stage_results limit 0`);
     return { ready: true, backend: "pglite" };
   } catch (err) {
     return {

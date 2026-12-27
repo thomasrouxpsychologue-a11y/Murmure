@@ -22,7 +22,7 @@ export function DiarizeApp({ surface }: Props) {
 
   function onPick(files: FileList | null) {
     const file = files?.[0];
-    if (!file) return;
+    if (!file || d.busy) return;
     void d.runDiarize(file);
   }
 
@@ -283,7 +283,7 @@ export function DiarizeApp({ surface }: Props) {
                 <p className="auth-reconnect-copy">
                   L’app privée a renvoyé une page de connexion au lieu de JSON.
                   Appuyez ci-dessous pour passer par la connexion Cursor, puis
-                  vous reviendrez sur /mobile — l’import reprendra tout seul si un
+                  vous reviendrez sur {isMobile ? "/mobile" : "/desktop"} — l’import reprendra tout seul si un
                   fichier était en attente.
                 </p>
                 <button

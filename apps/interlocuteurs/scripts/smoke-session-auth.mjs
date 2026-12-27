@@ -1,92 +1,27 @@
 /**
- * Smoke: private-app authorize URL helpers + live gate shapes (no cookies).
+ * Smoke: live private-app gate shapes (no cookies) and the sign-in entry.
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
 
-function authorizeUrlForMobile(raw) {
-  const u = new URL(raw, "https://cursor.com");
-  assert.equal(u.hostname, "cursor.com");
-  assert.ok(u.pathname.includes("/api/apps-gate/authorize"));
-  u.searchParams.set("return_to", "/mobile");
-  if (!u.searchParams.get("login")) u.searchParams.set("login", "grok");
-  if (!u.searchParams.get("apex")) u.searchParams.set("apex", "apps.grok.bot");
-  if (!u.searchParams.get("slug")) u.searchParams.set("slug", "interlocuteurs");
-  return u.toString();
-}
+const base = "https://interlocuteurs.apps.grok.bot";
 
-function extractAuthorizeUrlFromHtml(html) {
-  const href =
-    html.match(
-      /href=["'](https:\/\/cursor\.com\/api\/apps-gate\/authorize[^"']+)["']/i,
-    )?.[1] ||
-    html.match(
-      /(https:\/\/cursor\.com\/api\/apps-gate\/authorize\?[^"'<\s]+)/i,
-    )?.[1];
-  if (!href) return null;
-  return authorizeUrlForMobile(href.replace(/&amp;/g, "&"));
-}
-
-const fromStatus = authorizeUrlForMobile(
-  "https://cursor.com/api/apps-gate/authorize?login=grok&apex=apps.grok.bot&slug=interlocuteurs&return_to=%2Fapi%2Fstatus",
-);
-assert.match(fromStatus, /return_to=%2Fmobile/);
-assert.doesNotMatch(fromStatus, /return_to=%2Fapi%2Fstatus/);
-
-const html = `<!doctype html><a href="https://cursor.com/api/apps-gate/authorize?login=grok&amp;apex=apps.grok.bot&amp;slug=interlocuteurs&amp;return_to=%2Fapi%2Fstatus">Open this app</a>`;
-const extracted = extractAuthorizeUrlFromHtml(html);
-assert.ok(extracted);
-assert.match(extracted, /return_to=%2Fmobile/);
-
-const curl = spawnSync(
-  "curl",
-  [
-    "-sS",
-    "-o",
-    "/tmp/smoke-status-gate.txt",
-    "-w",
-    "%{http_code} %{content_type}",
-    "-H",
-    "Accept: application/json",
-    "-H",
-    "Sec-Fetch-Mode: cors",
-    "https://interlocuteurs.apps.grok.bot/api/status",
-  ],
-  { encoding: "utf8" },
-);
-assert.equal(curl.status, 0, curl.stderr);
-const [code, ct] = curl.stdout.trim().split(/\s+/, 2);
+const status = await fetch(`${base}/api/status`, {
+  redirect: "manual",
+  headers: { Accept: "application/json", "Sec-Fetch-Mode": "cors" },
+});
 assert.ok(
-  code === "302" || (code === "200" && /html/i.test(ct || "")),
-  `unexpected status gate: ${curl.stdout}`,
+  status.status === 302 || (status.status === 200 && /html/i.test(status.headers.get("content-type") || "")),
+  `unexpected status gate: ${status.status}`,
 );
 
-const curlPost = spawnSync(
-  "curl",
-  [
-    "-sS",
-    "-o",
-    "/tmp/smoke-diarize-gate.txt",
-    "-w",
-    "%{http_code} %{content_type}",
-    "-X",
-    "POST",
-    "-H",
-    "Accept: application/json",
-    "-F",
-    "title=smoke",
-    "https://interlocuteurs.apps.grok.bot/api/diarize-audio",
-  ],
-  { encoding: "utf8" },
-);
-assert.equal(curlPost.status, 0, curlPost.stderr);
-assert.match(curlPost.stdout, /^401\b/);
-const postBody = readFileSync("/tmp/smoke-diarize-gate.txt", "utf8");
-assert.match(postBody, /sign_in_required|unauthorized/i);
+const form = new FormData();
+form.append("title", "smoke");
+const post = await fetch(`${base}/api/diarize-audio`, { method: "POST", body: form, redirect: "manual" });
+assert.equal(post.status, 401);
+assert.match(await post.text(), /sign_in_required|unauthorized/i);
 
-console.log("ok authorize return_to rewrite → /mobile");
-console.log("ok extract authorize from gate HTML");
-console.log(`ok live GET /api/status unauth → ${curl.stdout.trim()}`);
-console.log(`ok live POST /api/diarize-audio unauth → ${curlPost.stdout.trim()}`);
-console.log("All smoke-session-auth checks passed.");
+const signIn = await fetch(`${base}/__cursor/sign-in?return_to=%2Fmobile`, { redirect: "manual" });
+assert.equal(signIn.status, 302);
+assert.match(signIn.headers.get("location") || "", /apps-gate\/authorize/);
+
+console.log(`ok live gate: status ${status.status}, POST 401, sign-in entry 302`);

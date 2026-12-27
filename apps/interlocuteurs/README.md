@@ -12,15 +12,16 @@
 
 ## Pipeline anti-502
 
-- Envoi fragmenté SQL (`phase=stage`) ou `directRun` (fichier ≤ passerelle).
-- `phase=run` = **prépare** seulement (ffmpeg + parties WAV en SQL).
-- `phase=part` = **un** appel OpenAI court par tranche.
-- Pas de `prompt` sur `gpt-4o-transcribe-diarize`.
-- Safari : pas de WebAudio plein fichier.
+- Tous les formats, téléphone et ordinateur : le fichier est envoyé en tranches de 192 Kio (`phase=stage`) stockées en SQL. Aucun décodage Web Audio.
+- Un WAV PCM est réduit en 16 kHz mono tranche par tranche avant l’envoi.
+- `phase=run` décode avec ffmpeg et stocke des parties PCM de 30 s (chevauchement 2 s).
+- `phase=part` fait un seul appel OpenAI ; le résultat est mis en cache, donc un nouvel essai est sans risque.
+- Les erreurs passagères (réseau, 429, 5xx, pages HTML de passerelle) sont réessayées ; une partie trop lente est redécoupée.
+- `phase=done` libère l’import.
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…13l`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-27a`).
 
 | Secret | Rôle |
 |--------|------|
@@ -39,4 +40,4 @@ npm run dev
 
 Ouvrir http://127.0.0.1:3010 → **Téléphone** ou **Ordinateur**.
 
-Avant publish : `npm run audit:phone` + smoke desktop.
+Avant publish : `npm run audit:phone` puis un import réel sur `/mobile` et `/desktop`.

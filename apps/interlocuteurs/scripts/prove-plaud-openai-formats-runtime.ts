@@ -4,16 +4,16 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { bundledFfmpegPath } from "../src/lib/ffmpeg-normalize";
 import { join } from "node:path";
 import { CLIENT_UPLOAD_BYTES } from "../src/lib/audio-limits";
 import { normalizeToPcmWav16k } from "../src/lib/ffmpeg-normalize";
 import { whisperTranscribeDiarized } from "../src/lib/openai";
 
 function ffmpegBin(): string {
-  execFileSync("ffmpeg", ["-version"], { stdio: "ignore", timeout: 5_000 });
-  return "ffmpeg";
+  return bundledFfmpegPath();
 }
 
 function make(ff: string, dir: string, name: string, args: string[]): Uint8Array {
@@ -42,7 +42,6 @@ async function check(
   label: string,
   bytes: Uint8Array,
   filename: string,
-  mime: string,
 ): Promise<{ label: string; ok: boolean; why: string }> {
   const reassembled = opaqueReassemble(bytes);
   assert.equal(reassembled.length, bytes.length, `${label} reassembly`);
@@ -67,7 +66,7 @@ async function check(
     console.log(`ok ${label} ffmpeg→${converted.bytes.length}B WAV (OpenAI skipped, no key)`);
     return { label, ok: true, why: "ffmpeg ok, openai skipped" };
   }
-  const file = new File([converted.bytes], converted.filename, {
+  const file = new File([converted.bytes as BlobPart], converted.filename, {
     type: converted.mime,
   });
   try {
@@ -100,7 +99,7 @@ async function main() {
       "-c:a",
       "pcm_s16le",
     ]);
-    results.push(await check("wav-44k", wav, "session.wav", "audio/wav"));
+    results.push(await check("wav-44k", wav, "session.wav"));
 
     const mp3 = make(ff, dir, "plaud.mp3", [
       "-f",
@@ -116,9 +115,9 @@ async function main() {
       "-f",
       "mp3",
     ]);
-    results.push(await check("mp3", mp3, "Plaud-Note.mp3", "audio/mpeg"));
+    results.push(await check("mp3", mp3, "Plaud-Note.mp3"));
     results.push(
-      await check("mp3-opaque-mime", mp3, "Enregistrement", "application/octet-stream"),
+      await check("mp3-opaque-mime", mp3, "Enregistrement"),
     );
 
     const m4a = make(ff, dir, "plaud.m4a", [
@@ -137,9 +136,11 @@ async function main() {
       "-f",
       "ipod",
     ]);
-    results.push(await check("m4a-aac", m4a, "voice.m4a", "audio/mp4"));
+    const aac = make(ff, dir, "plaud.aac", ["-f", "lavfi", "-i", "sine=frequency=440:duration=8", "-ac", "1", "-c:a", "aac"]);
+    results.push(await check("aac-adts", aac, "voice.aac"));
+    results.push(await check("m4a-aac", m4a, "voice.m4a"));
     results.push(
-      await check("m4a-no-ext", m4a, "voice memo", "application/octet-stream"),
+      await check("m4a-no-ext", m4a, "voice memo"),
     );
 
     let caf: Uint8Array | null = null;
@@ -162,7 +163,7 @@ async function main() {
       results.push({ label: "caf", ok: false, why: `encode: ${why}` });
     }
     if (caf) {
-      results.push(await check("caf", caf, "recording.caf", "audio/x-caf"));
+      results.push(await check("caf", caf, "recording.caf"));
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

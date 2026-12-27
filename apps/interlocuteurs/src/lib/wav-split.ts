@@ -1,19 +1,11 @@
 /**
- * Isomorphic PCM WAV splitter (browser + Node). No ffmpeg / Web Audio needed.
- * Supports optional overlap so diarize stitch can drop boundary duplicates.
+ * Isomorphic PCM WAV helpers (browser + Node). No ffmpeg / Web Audio needed.
  */
 
-import { CHUNK_OVERLAP_SECONDS } from "./audio-limits";
+import { PCM_BYTES_PER_SEC, PCM_RATE } from "./audio-limits";
 
-function findAscii(hay: Uint8Array, needle: string): number {
-  const n = new TextEncoder().encode(needle);
-  outer: for (let i = 0; i <= hay.length - n.length; i++) {
-    for (let j = 0; j < n.length; j++) {
-      if (hay[i + j] !== n[j]) continue outer;
-    }
-    return i;
-  }
-  return -1;
+function ascii(buf: Uint8Array, off: number): string {
+  return String.fromCharCode(buf[off]!, buf[off + 1]!, buf[off + 2]!, buf[off + 3]!);
 }
 
 function readU16LE(buf: Uint8Array, off: number): number {
@@ -22,127 +14,173 @@ function readU16LE(buf: Uint8Array, off: number): number {
 
 function readU32LE(buf: Uint8Array, off: number): number {
   return (
-    (buf[off]! |
-      (buf[off + 1]! << 8) |
-      (buf[off + 2]! << 16) |
-      (buf[off + 3]! << 24)) >>>
+    (buf[off]! | (buf[off + 1]! << 8) | (buf[off + 2]! << 16) | (buf[off + 3]! << 24)) >>>
     0
   );
 }
 
-function writeU32LE(buf: Uint8Array, off: number, value: number) {
-  buf[off] = value & 0xff;
-  buf[off + 1] = (value >>> 8) & 0xff;
-  buf[off + 2] = (value >>> 16) & 0xff;
-  buf[off + 3] = (value >>> 24) & 0xff;
-}
-
-export type WavChunkPlan = {
-  chunks: Uint8Array[];
-  /** Absolute start time (seconds) of each chunk in the source WAV. */
-  startsSec: number[];
-  overlapSec: number;
+export type WavInfo = {
+  format: number;
+  channels: number;
+  sampleRate: number;
+  blockAlign: number;
+  bitsPerSample: number;
+  dataStart: number;
+  /** Declared data size; may exceed the bytes actually present. */
+  dataSize: number;
 };
 
+/** Walk RIFF chunks to find fmt and data. */
+export function parseWavInfo(bytes: Uint8Array): WavInfo | null {
+  if (bytes.length < 12 || ascii(bytes, 0) !== "RIFF" || ascii(bytes, 8) !== "WAVE") {
+    return null;
+  }
+  let fmt: Omit<WavInfo, "dataStart" | "dataSize"> | null = null;
+  let off = 12;
+  while (off + 8 <= bytes.length) {
+    const id = ascii(bytes, off);
+    const size = readU32LE(bytes, off + 4);
+    const body = off + 8;
+    if (id === "fmt " && body + 16 <= bytes.length) {
+      let format = readU16LE(bytes, body);
+      if (format === 0xfffe && size >= 40 && body + 26 <= bytes.length) {
+        format = readU16LE(bytes, body + 24);
+      }
+      fmt = {
+        format,
+        channels: readU16LE(bytes, body + 2),
+        sampleRate: readU32LE(bytes, body + 4),
+        blockAlign: readU16LE(bytes, body + 12),
+        bitsPerSample: readU16LE(bytes, body + 14),
+      };
+    } else if (id === "data") {
+      if (!fmt || !fmt.channels || !fmt.sampleRate || !fmt.blockAlign) return null;
+      return { ...fmt, dataStart: body, dataSize: size };
+    }
+    off = body + size + (size & 1);
+  }
+  return null;
+}
+
+/** Canonical 44-byte header for mono 16 kHz s16le. */
+export function wavHeader16k(dataBytes: number): Uint8Array {
+  const out = new Uint8Array(44);
+  const v = new DataView(out.buffer);
+  const put = (o: number, s: string) => {
+    for (let i = 0; i < 4; i++) out[o + i] = s.charCodeAt(i);
+  };
+  put(0, "RIFF");
+  v.setUint32(4, 36 + dataBytes, true);
+  put(8, "WAVE");
+  put(12, "fmt ");
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true);
+  v.setUint32(24, PCM_RATE, true);
+  v.setUint32(28, PCM_BYTES_PER_SEC, true);
+  v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true);
+  put(36, "data");
+  v.setUint32(40, dataBytes, true);
+  return out;
+}
+
+export function wrapPcm16k(pcm: Uint8Array): Uint8Array {
+  const out = new Uint8Array(44 + pcm.length);
+  out.set(wavHeader16k(pcm.length), 0);
+  out.set(pcm, 44);
+  return out;
+}
+
+/** PCM payload of a WAV, clamped to the bytes present. */
+export function wavPcm(bytes: Uint8Array): Uint8Array {
+  const info = parseWavInfo(bytes);
+  if (!info) throw new Error("WAV invalide : en-tête RIFF manquant.");
+  const end =
+    info.dataSize === 0 || info.dataStart + info.dataSize > bytes.length
+      ? bytes.length
+      : info.dataStart + info.dataSize;
+  const len = end - info.dataStart;
+  return bytes.subarray(info.dataStart, info.dataStart + len - (len % info.blockAlign));
+}
+
+/** True when the PCM is effectively digital silence. */
+export function isSilentPcm(pcm: Uint8Array): boolean {
+  const v = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+  for (let i = 0; i + 1 < pcm.byteLength; i += 2) {
+    if (Math.abs(v.getInt16(i, true)) > 64) return false;
+  }
+  return true;
+}
+
+/** Whether a WAV can be converted to 16 kHz mono in plain JS. */
+export function canReduceWav(info: WavInfo | null): info is WavInfo {
+  if (!info) return false;
+  if (info.channels < 1 || info.channels > 8) return false;
+  if (info.sampleRate < 4_000 || info.sampleRate > 192_000) return false;
+  const bytesPer = info.bitsPerSample / 8;
+  if (info.blockAlign !== info.channels * bytesPer) return false;
+  if (info.format === 1) return [8, 16, 24, 32].includes(info.bitsPerSample);
+  if (info.format === 3) return info.bitsPerSample === 32;
+  return false;
+}
+
 /**
- * Split a PCM WAV by byte budget with optional time overlap.
- * Rewrites RIFF headers for each part.
+ * Streaming downmix + resample to mono 16 kHz s16le. Feed whole frames.
+ * Uses box averaging when downsampling.
  */
-export function planWavChunks(
-  bytes: Uint8Array,
-  maxBytes: number,
-  overlapSec: number = CHUNK_OVERLAP_SECONDS,
-): WavChunkPlan {
-  if (bytes.length <= maxBytes) {
-    return { chunks: [bytes], startsSec: [0], overlapSec: 0 };
+export class Pcm16kReducer {
+  private pos = 0;
+  private acc = 0;
+  private n = 0;
+  private last = 0;
+  private readonly ratio: number;
+  constructor(private readonly info: WavInfo) {
+    this.ratio = info.sampleRate / PCM_RATE;
   }
-  if (bytes.length < 44) {
-    throw new Error("WAV invalide : fichier trop court.");
-  }
-  const riff = String.fromCharCode(bytes[0]!, bytes[1]!, bytes[2]!, bytes[3]!);
-  if (riff !== "RIFF") {
-    throw new Error("WAV invalide : en-tête RIFF manquant.");
-  }
-  const dataIdx = findAscii(bytes, "data");
-  if (dataIdx < 0 || dataIdx + 8 > bytes.length) {
-    throw new Error("WAV invalide : chunk data introuvable.");
-  }
-  const dataSize = readU32LE(bytes, dataIdx + 4);
-  const dataStart = dataIdx + 8;
-  const header = bytes.subarray(0, dataStart);
-  const pcmEnd = Math.min(bytes.length, dataStart + dataSize);
-  const pcm = bytes.subarray(dataStart, pcmEnd);
-  const blockAlign =
-    header.length >= 36 ? Math.max(1, readU16LE(header, 32)) : 2;
-  const sampleRate =
-    header.length >= 28 ? Math.max(1, readU32LE(header, 24)) : 16_000;
-  const payloadBudget = Math.max(
-    blockAlign * 1024,
-    maxBytes - header.length - 8,
-  );
-  const alignedBudget = Math.max(
-    blockAlign,
-    payloadBudget - (payloadBudget % blockAlign),
-  );
 
-  const overlapBytesRaw = Math.max(
-    0,
-    Math.floor(overlapSec * sampleRate) * blockAlign,
-  );
-  // Keep overlap well under the step so we always advance.
-  const overlapBytes = Math.min(
-    overlapBytesRaw - (overlapBytesRaw % blockAlign),
-    Math.max(0, alignedBudget - blockAlign * 1024),
-  );
-  const step = Math.max(blockAlign, alignedBudget - overlapBytes);
-  const effectiveOverlap =
-    overlapBytes > 0 ? overlapBytes / (sampleRate * blockAlign) : 0;
-
-  const chunks: Uint8Array[] = [];
-  const startsSec: number[] = [];
-  for (let off = 0; off < pcm.length; off += step) {
-    const slice = pcm.subarray(off, Math.min(pcm.length, off + alignedBudget));
-    const out = new Uint8Array(header.length + slice.length);
-    out.set(header, 0);
-    writeU32LE(out, 4, 36 + slice.length);
-    writeU32LE(out, dataIdx + 4, slice.length);
-    out.set(slice, header.length);
-    chunks.push(out);
-    startsSec.push(off / (sampleRate * blockAlign));
-    if (off + alignedBudget >= pcm.length) break;
+  push(frames: Uint8Array): Uint8Array {
+    const { channels, blockAlign, bitsPerSample, format } = this.info;
+    const v = new DataView(frames.buffer, frames.byteOffset, frames.byteLength);
+    const count = Math.floor(frames.byteLength / blockAlign);
+    const out = new Int16Array(Math.ceil(count / this.ratio) + 2);
+    let o = 0;
+    const step = bitsPerSample / 8;
+    for (let i = 0; i < count; i++) {
+      let s = 0;
+      for (let c = 0; c < channels; c++) {
+        const p = i * blockAlign + c * step;
+        if (format === 3) s += v.getFloat32(p, true) * 32767;
+        else if (step === 2) s += v.getInt16(p, true);
+        else if (step === 1) s += (v.getUint8(p) - 128) * 256;
+        else if (step === 3) s += v.getInt16(p + 1, true);
+        else s += v.getInt32(p, true) / 65536;
+      }
+      s /= channels;
+      if (this.ratio >= 1) {
+        this.acc += s;
+        this.n += 1;
+        this.pos += 1;
+        if (this.pos >= this.ratio) {
+          this.pos -= this.ratio;
+          out[o++] = clamp16(this.acc / this.n);
+          this.acc = 0;
+          this.n = 0;
+        }
+      } else {
+        while (this.pos < 1) {
+          out[o++] = clamp16(this.last + (s - this.last) * this.pos);
+          this.pos += this.ratio;
+        }
+        this.pos -= 1;
+        this.last = s;
+      }
+    }
+    return new Uint8Array(out.buffer, 0, o * 2);
   }
-  return {
-    chunks: chunks.length ? chunks : [bytes],
-    startsSec: startsSec.length ? startsSec : [0],
-    overlapSec: chunks.length > 1 ? effectiveOverlap : 0,
-  };
 }
 
-/** Split a PCM WAV by byte budget; rewrite headers for each part. */
-export function chunkWavBytes(
-  bytes: Uint8Array,
-  maxBytes: number,
-  overlapSec: number = CHUNK_OVERLAP_SECONDS,
-): Uint8Array[] {
-  return planWavChunks(bytes, maxBytes, overlapSec).chunks;
-}
-
-export async function splitWavBlobToFiles(
-  blob: Blob,
-  maxBytes: number,
-  overlapSec: number = CHUNK_OVERLAP_SECONDS,
-): Promise<{ parts: File[]; startsSec: number[]; overlapSec: number }> {
-  const buf = new Uint8Array(await blob.arrayBuffer());
-  const plan = planWavChunks(buf, maxBytes, overlapSec);
-  const parts = plan.chunks.map(
-    (c, i) =>
-      new File([c], `part-${String(i + 1).padStart(3, "0")}.wav`, {
-        type: "audio/wav",
-      }),
-  );
-  return {
-    parts,
-    startsSec: plan.startsSec,
-    overlapSec: plan.overlapSec,
-  };
+function clamp16(x: number): number {
+  if (!Number.isFinite(x)) return 0;
+  return Math.max(-32768, Math.min(32767, Math.round(x)));
 }

@@ -62,7 +62,7 @@ export async function precisionDiarizeAudio(
   form.append("audio", file, file.name || "audio.wav");
 
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 600_000);
+  const timer = setTimeout(() => ac.abort(), 24_000);
   let res: Response;
   try {
     res = await fetch(`${base}/diarize`, {

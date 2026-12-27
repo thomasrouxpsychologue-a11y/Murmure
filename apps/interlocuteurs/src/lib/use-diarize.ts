@@ -6,20 +6,10 @@ import {
   AUTH_SESSION_MESSAGE,
   AuthSessionError,
   isAuthSessionError,
-  rememberAuthorizeUrl,
   reopenPrivateAppSession,
 } from "./api-fetch";
-import {
-  attachSniffedMetaToPickedFile,
-  displayTitleFromFileName,
-  snapshotPickedAudioFile,
-} from "./audio-file";
-import {
-  GATEWAY_MAX_BYTES,
-  isLikelyCompressedAudio,
-  shouldWebkitOpaqueFastPath,
-  UPLOAD_MAX_BYTES,
-} from "./client-audio-chunk";
+import { attachSniffedMetaToPickedFile, displayTitleFromFileName } from "./audio-file";
+import { GATEWAY_MAX_BYTES, UPLOAD_MAX_BYTES } from "./client-audio-chunk";
 import { renameSpeaker } from "./diarization-build";
 import type { DiarizationResult } from "./diarization-types";
 import {
@@ -29,6 +19,7 @@ import {
 } from "./diarize-chunks";
 import { diarizationToMarkdown } from "./export-diarization";
 import { readJsonResponse } from "./http-json";
+import { withBackgroundRetries } from "./transient-network";
 import { validatePlaudAudioFile } from "./plaud-audio";
 
 export type ApiStatus = {
@@ -71,8 +62,7 @@ type RunDiarizeFn = (
   file: File,
   optsRun?: {
     titleHint?: string;
-    alreadySnapshotted?: boolean;
-    /** Opaque slices already read from picker (before iOS input clear). */
+    /** Slices already read from picker (before iOS input clear). */
     gatewayPrepared?: GatewayParts;
   },
 ) => Promise<void>;
@@ -100,7 +90,7 @@ export function useDiarize(
   const [showMd, setShowMd] = useState(false);
   const [markdown, setMarkdown] = useState("");
   const [authSessionLost, setAuthSessionLost] = useState(false);
-  const pendingRetryRef = useRef<File | null>(null);
+  const pendingRetryRef = useRef<{ file: File; gateway: GatewayParts } | null>(null);
   const retryingRef = useRef(false);
   const busyRef = useRef(false);
   const runDiarizeRef = useRef<RunDiarizeFn | null>(null);
@@ -133,18 +123,19 @@ export function useDiarize(
    */
   const refreshStatus = useCallback(async (): Promise<ApiStatus | null> => {
     try {
-      const r = await apiFetch("/api/status");
-      const d = await readJsonResponse<ApiStatus>(r, "Statut indisponible");
-      if (!r.ok) {
-        throw new Error(d.setupHint || "Statut indisponible");
-      }
+      const d = await withBackgroundRetries(
+        async () => {
+          const r = await apiFetch("/api/status", { timeoutMs: 20_000 });
+          const body = await readJsonResponse<ApiStatus>(r, "Statut indisponible");
+          if (!r.ok) throw new TypeError(body.setupHint || "Statut indisponible");
+          return body;
+        },
+        { maxAttempts: 3 },
+      );
       applyStatus(d);
       return d;
     } catch (err) {
       if (isAuthSessionError(err)) {
-        if (err instanceof AuthSessionError && err.authorizeUrl) {
-          rememberAuthorizeUrl(err.authorizeUrl);
-        }
         setAuthSessionLost(true);
         setApiStatus(SESSION_LOST_STATUS);
         throw err instanceof AuthSessionError
@@ -192,7 +183,7 @@ export function useDiarize(
         pendingRetryRef.current = null;
         setStatusMsg("Session rétablie — reprise de l’import…");
         try {
-          await run(pending, { alreadySnapshotted: true });
+          await run(pending.file, { gatewayPrepared: pending.gateway });
         } finally {
           retryingRef.current = false;
         }
@@ -232,10 +223,15 @@ export function useDiarize(
       setMeta(null);
       setShowMd(false);
 
-      let snapped: File | null = null;
+      let gateway: GatewayParts | null = optsRun?.gatewayPrepared ?? null;
+      let wakeLock: { release: () => Promise<void> } | null = null;
       try {
-        // Block import until /api/status returns real JSON — never trust a stale
-        // "Prêt" shell after the private gate dropped cookies (HTML on POST).
+        try {
+          const wl = (navigator as Navigator & { wakeLock?: { request: (t: "screen") => Promise<{ release: () => Promise<void> }> } }).wakeLock;
+          wakeLock = (await wl?.request("screen")) ?? null;
+        } catch {
+          /* optional */
+        }
         setStatusMsg("Vérification de la session Cursor…");
         const liveStatus = await refreshStatus();
         if (!liveStatus) {
@@ -245,133 +241,56 @@ export function useDiarize(
         }
         if (lockOpenAi && !liveStatus.openaiReady) {
           throw new Error(
-            liveStatus.setupHint ||
-              "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor.",
+            liveStatus.setupHint || "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor.",
           );
         }
         if (!lockOpenAi && !liveStatus.openaiReady && !liveStatus.precisionReady) {
           throw new Error(
-            liveStatus.setupHint ||
-              liveStatus.precisionSetupHint ||
-              "Aucun moteur prêt (OpenAI ou précision).",
+            liveStatus.setupHint || liveStatus.precisionSetupHint || "Aucun moteur prêt (OpenAI ou précision).",
           );
         }
 
         if (!file.size) throw new Error("Fichier audio vide.");
         if (file.size > UPLOAD_MAX_BYTES) {
-          throw new Error(
-            `Fichier trop volumineux (max ~${Math.round(UPLOAD_MAX_BYTES / (1024 * 1024))} Mo).`,
-          );
+          throw new Error(`Fichier trop volumineux (max ${Math.round(UPLOAD_MAX_BYTES / (1024 * 1024))} Mo).`);
         }
 
-        // Prefer a byte copy already taken before `<input value="">` (iOS Safari).
-        snapped = optsRun?.alreadySnapshotted
-          ? file
-          : await snapshotPickedAudioFile(file);
-
-        const check = await validatePlaudAudioFile(snapped);
-        if (!check.ok) {
-          throw new Error(
-            check.detail
-              ? `${check.error} ${check.detail}`
-              : check.error,
-          );
-        }
-
-        const entryTitle =
-          optsRun?.titleHint ||
-          displayTitleFromFileName(snapped.name) ||
-          "Diarisation";
+        const picked = gateway ? file : await attachSniffedMetaToPickedFile(file);
+        const entryTitle = optsRun?.titleHint || displayTitleFromFileName(picked.name) || "Diarisation";
         setTitle(entryTitle);
-        setStatusMsg(
-          check.plaudLikely
-            ? `Export Plaud détecté (${check.label}) — découpage…`
-            : `${check.label} — découpage sous limite passerelle…`,
-        );
-
-        const compressed = isLikelyCompressedAudio(
-          snapped.name,
-          snapped.type || "",
-        );
 
         // Desktop may select precision before secrets exist → OpenAI fallback.
         let effectiveEngine: Engine = lockOpenAi ? "openai" : engine;
-        if (
-          effectiveEngine === "precision" &&
-          !liveStatus.precisionReady
-        ) {
+        if (effectiveEngine === "precision" && !liveStatus.precisionReady) {
           if (!liveStatus.openaiReady) {
-            throw new Error(
-              liveStatus.setupHint ||
-                "Précision non prête et OpenAI indisponible. Liez DIARIZE_PRECISION_URL + DIARIZE_PRECISION_TOKEN, ou OPENAI_API_KEY.",
-            );
+            throw new Error(liveStatus.setupHint || "Précision non prête et OpenAI indisponible.");
           }
           effectiveEngine = "openai";
-          setStatusMsg(
-            "Précision non prête — diarisation OpenAI (secours)…",
-          );
+          setStatusMsg("Précision non prête — diarisation OpenAI (secours)…");
+        } else {
+          setStatusMsg("Audio → envoi serveur par morceaux (sans décodage Safari)…");
         }
 
-        setStatusMsg(
-          effectiveEngine === "openai" && engine === "precision"
-            ? "Précision non prête — découpage puis OpenAI (secours)…"
-            : compressed
-              ? "Audio → envoi serveur par morceaux (sans décodage Safari)…"
-              : "Découpage WAV sous limite passerelle…",
-        );
-        // Phone/WebKit compressed: opaque slices → server ffmpeg (never WebAudio full decode).
-        // Desktop compressed: WebAudio WAV slices when possible.
-        let gateway: Awaited<ReturnType<typeof ensureGatewayParts>>;
-        try {
-          gateway =
-            optsRun?.gatewayPrepared ??
-            (await ensureGatewayParts(
-              snapped,
-              snapped.name,
-              undefined,
-              (p) => {
-                setStatusMsg(
-                  `Découpage · morceau ${p.index}/${p.total} sous limite passerelle…`,
-                );
-              },
-            ));
-        } catch (splitErr) {
-          throw splitErr instanceof Error
-            ? splitErr
-            : new Error("Découpage impossible.");
+        if (!gateway) {
+          const check = await validatePlaudAudioFile(picked);
+          if (!check.ok) throw new Error(check.detail ? `${check.error} ${check.detail}` : check.error);
+          gateway = await ensureGatewayParts(picked, picked.name, undefined, (p) => {
+            setStatusMsg(`Découpage · morceau ${p.index}/${p.total}…`);
+          });
         }
-        const { parts, partStartsSec, overlapSec, method: prepMethod } =
-          gateway;
-
+        const { parts } = gateway;
         for (const p of parts) {
           if (p.size > GATEWAY_MAX_BYTES) {
-            throw new Error(
-              `Une partie dépasse encore ~${Math.round(GATEWAY_MAX_BYTES / 1024)} Ko (limite passerelle). Réessayez.`,
-            );
+            throw new Error(`Une partie dépasse encore ~${Math.round(GATEWAY_MAX_BYTES / 1024)} Ko (limite passerelle).`);
           }
         }
 
-        // Files app / backgrounding can drop the private-app cookie during split.
-        setStatusMsg("Session Cursor — dernier contrôle avant envoi…");
-        const beforeUpload = await refreshStatus();
-        if (!beforeUpload) {
-          throw new Error(
-            "Connexion perdue pendant le découpage. Rouvrez depuis Cursor, puis réimportez.",
-          );
-        }
-
-        const { result: built, markdown: md, method, precision } =
-          await diarizePartsParallel({
-            parts,
-            title: entryTitle,
-            engine: effectiveEngine,
-            onProgress: setStatusMsg,
-            partStartsSec,
-            overlapSec,
-            method: prepMethod,
-            originalName: snapped.name,
-            originalMime: snapped.type || "",
-          });
+        const { result: built, markdown: md, method, precision } = await diarizePartsParallel({
+          gateway,
+          title: entryTitle,
+          engine: effectiveEngine,
+          onProgress: setStatusMsg,
+        });
 
         pendingRetryRef.current = null;
         setAuthSessionLost(false);
@@ -394,16 +313,11 @@ export function useDiarize(
             .filter(Boolean)
             .join(" · "),
         );
-        setStatusMsg(
-          "Narration prête — ouvrez Murmure pour le résumé.",
-        );
+        setStatusMsg("Narration prête — ouvrez Murmure pour le résumé.");
       } catch (err) {
         if (isAuthSessionError(err)) {
           setAuthSessionLost(true);
-          if (err instanceof AuthSessionError && err.authorizeUrl) {
-            rememberAuthorizeUrl(err.authorizeUrl);
-          }
-          if (snapped) pendingRetryRef.current = snapped;
+          if (gateway) pendingRetryRef.current = { file, gateway };
           setStatusMsg(
             err instanceof Error
               ? err.message
@@ -420,6 +334,7 @@ export function useDiarize(
           setStatusMsg(msg);
         }
       } finally {
+        void wakeLock?.release().catch(() => undefined);
         setBusy(false);
       }
     },
@@ -443,34 +358,18 @@ export function useDiarize(
         `Fichier sélectionné (${formatPickSize(file.size)}) — préparation…`,
       );
       try {
-        if (shouldWebkitOpaqueFastPath(file)) {
-          setStatusMsg(
-            `iPhone : découpage sans copie complète (${formatPickSize(file.size)})…`,
-          );
-          const meta = await attachSniffedMetaToPickedFile(file);
-          const gateway = await ensureGatewayParts(
-            meta,
-            meta.name,
-            undefined,
-            (p) => {
-              setStatusMsg(
-                `Découpage iPhone · morceau ${p.index}/${p.total} (sans copie complète)…`,
-              );
-            },
-          );
-          clearInput();
-          await runDiarize(meta, {
-            alreadySnapshotted: true,
-            gatewayPrepared: gateway,
-          });
-          return;
+        if (file.size > UPLOAD_MAX_BYTES) {
+          throw new Error(`Fichier trop volumineux (max ${Math.round(UPLOAD_MAX_BYTES / (1024 * 1024))} Mo).`);
         }
-        setStatusMsg(
-          `Copie du fichier depuis Fichiers (${formatPickSize(file.size)})…`,
-        );
-        const snapped = await snapshotPickedAudioFile(file);
+        const meta = await attachSniffedMetaToPickedFile(file);
+        const check = await validatePlaudAudioFile(meta);
+        if (!check.ok) throw new Error(check.detail ? `${check.error} ${check.detail}` : check.error);
+        // Copy slices before the input is cleared: iOS drops the picker File then.
+        const gateway = await ensureGatewayParts(meta, meta.name, undefined, (p) => {
+          setStatusMsg(`Découpage · morceau ${p.index}/${p.total}…`);
+        });
         clearInput();
-        await runDiarize(snapped, { alreadySnapshotted: true });
+        await runDiarize(meta, { gatewayPrepared: gateway });
       } catch (err) {
         clearInput();
         const raw =
@@ -507,8 +406,8 @@ export function useDiarize(
 
   const reconnectSession = useCallback(() => {
     setStatusMsg("Ouverture de la connexion Cursor…");
-    reopenPrivateAppSession("/mobile");
-  }, []);
+    reopenPrivateAppSession(lockOpenAi ? "/mobile" : "/desktop");
+  }, [lockOpenAi]);
 
   return {
     busy,
