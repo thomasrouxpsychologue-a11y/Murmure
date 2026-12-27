@@ -10,6 +10,7 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import pg from "pg";
+import { DiarizeError } from "./diarize-error";
 
 const published = () => (process.env.CURSOR_APP_ID?.trim() ?? "") !== "";
 
@@ -73,7 +74,21 @@ const cache = globalThis as unknown as {
   pgMigrated?: Promise<void>;
 };
 
+export const MISSING_DB_MESSAGE =
+  "Stockage temporaire audio non configuré sur le serveur. L’import est indisponible pour le moment.";
+
+function missingDb(): DiarizeError {
+  return new DiarizeError(MISSING_DB_MESSAGE, 503, false, "no_database");
+}
+
 async function applyPostgresMigrations(pool: pg.Pool): Promise<void> {
+  // Cold starts usually find the schema in place: skip the lock then.
+  try {
+    const done = new Set((await pool.query<{ name: string }>("select name from schema_migrations")).rows.map((r) => r.name));
+    if (EMBEDDED_MIGRATIONS.every((f) => done.has(f.name))) return;
+  } catch (err) {
+    if ((err as { code?: string }).code !== "42P01") throw err;
+  }
   const client = await pool.connect();
   try {
     // One transaction + xact lock: safe behind a transaction pooler.
@@ -107,7 +122,7 @@ function newPool(url: string): pg.Pool {
   const pool = new pg.Pool({
     connectionString: url,
     max: 5,
-    connectionTimeoutMillis: 10_000,
+    connectionTimeoutMillis: 6_000,
     idleTimeoutMillis: 10_000,
     query_timeout: 20_000,
   });
@@ -118,11 +133,7 @@ function newPool(url: string): pg.Pool {
 
 async function ensurePostgresReady(): Promise<pg.Pool> {
   const url = databaseUrl();
-  if (!url) {
-    throw new Error(
-      "Base staging audio indisponible (DATABASE_URL manquante). Republiez l’app avec cursor-app.json database=postgres.",
-    );
-  }
+  if (!url) throw missingDb();
   cache.dbPool ??= newPool(url);
   cache.pgMigrated ??= applyPostgresMigrations(cache.dbPool).catch((error: unknown) => {
     cache.pgMigrated = undefined;
@@ -135,8 +146,8 @@ async function ensurePostgresReady(): Promise<pg.Pool> {
 function isTransientDbError(err: unknown): boolean {
   const e = err as { code?: string; message?: string };
   return (
-    ["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "57P01", "57P02", "57P03", "08006", "08003", "08001", "53300", "40001", "40P01"].includes(e?.code ?? "") ||
-    /Connection terminated|timeout exceeded when trying to connect|Query read timeout|Client has encountered a connection error/i.test(e?.message ?? "")
+    ["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "08000", "08004", "55P03", "57P01", "57P02", "57P03", "08006", "08003", "08001", "53300", "40001", "40P01"].includes(e?.code ?? "") ||
+    /Connection terminated|timeout exceeded when trying to connect|Query read timeout|Client has encountered a connection error|socket hang up|Connection refused|server closed the connection/i.test(e?.message ?? "")
   );
 }
 
@@ -146,13 +157,18 @@ export async function sql<T = Record<string, unknown>>(
 ): Promise<T[]> {
   const url = databaseUrl();
   if (url !== "") {
+    const started = Date.now();
     for (let attempt = 0; ; attempt++) {
       try {
         const pool = await ensurePostgresReady();
         return (await pool.query(text, params)).rows as T[];
       } catch (err) {
-        if (attempt >= 2 || !isTransientDbError(err)) throw err;
-        await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
+        if (!isTransientDbError(err)) throw err;
+        if (attempt >= 3 || Date.now() - started > 12_000) {
+          console.error("stage db unavailable", err instanceof Error ? err.message : err);
+          throw new DiarizeError("Stockage temporaire audio momentanément indisponible.", 503, true, "database");
+        }
+        await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
       }
     }
   }
@@ -160,15 +176,17 @@ export async function sql<T = Record<string, unknown>>(
     process.env.npm_lifecycle_event === "build" ||
     process.env.NEXT_PHASE === "phase-production-build";
   if (published() && !building) {
-    throw new Error(
-      "Base staging audio indisponible (DATABASE_URL manquante). Republiez l’app avec cursor-app.json database=postgres.",
-    );
+    throw missingDb();
   }
   cache.dbLocal ??= startLocal().catch((error: unknown) => {
     cache.dbLocal = undefined;
     throw error;
   });
   return (await (await cache.dbLocal).query<T>(text, params)).rows;
+}
+
+export function stageDbBackend(): "postgres" | "pglite" | "none" {
+  return databaseUrl() ? "postgres" : published() ? "none" : "pglite";
 }
 
 /** Probe shared staging DB (Postgres or local PGlite). */
@@ -197,7 +215,7 @@ export async function probeStageDb(): Promise<{
     return {
       ready: false,
       backend: databaseUrl() ? "postgres" : published() ? "none" : "pglite",
-      detail: err instanceof Error ? err.message.slice(0, 180) : "échec",
+      detail: (err instanceof Error ? err.message : "échec").replace(/postgres(ql)?:\/\/\S+/gi, "postgres://…").slice(0, 180),
     };
   }
 }

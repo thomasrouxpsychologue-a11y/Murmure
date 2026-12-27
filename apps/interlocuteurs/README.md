@@ -13,15 +13,16 @@
 ## Pipeline anti-502
 
 - Tous les formats, téléphone et ordinateur : le fichier est envoyé en tranches de 192 Kio (`phase=stage`) stockées en SQL. Aucun décodage Web Audio.
-- Un WAV PCM est réduit en 16 kHz mono tranche par tranche avant l’envoi.
-- `phase=run` décode avec ffmpeg et stocke des parties PCM de 30 s (chevauchement 2 s).
-- `phase=part` fait un seul appel OpenAI ; le résultat est mis en cache, donc un nouvel essai est sans risque.
+- Un WAV PCM est réduit en 16 kHz mono tranche par tranche avant l’envoi ; au-delà de 10 min il part en ADPCM 4 bits (8 Ko/s), ce qui permet 2 h d’enregistrement.
+- `phase=run` prépare l’audio par étapes d’environ 10 min : ffmpeg décode une fenêtre et la stocke en ADPCM. Un WAV déjà en 16 kHz mono est lu directement.
+- `phase=part` décode une fenêtre de 30 s (chevauchement 2 s) en PCM 16 kHz et fait un seul appel OpenAI ; le résultat est mis en cache, donc un nouvel essai est sans risque.
+- Les parties sont recollées mot à mot sur le chevauchement, sans répéter le texte commun.
 - Les erreurs passagères (réseau, 429, 5xx, pages HTML de passerelle) sont réessayées ; une partie trop lente est redécoupée.
 - `phase=done` libère l’import.
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-27a`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-27b`).
 
 | Secret | Rôle |
 |--------|------|

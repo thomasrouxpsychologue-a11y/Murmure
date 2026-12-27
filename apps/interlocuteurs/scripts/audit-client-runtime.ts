@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { bundledFfmpegPath } from "../src/lib/ffmpeg-normalize";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readAdpcmHeader } from "../src/lib/adpcm";
 import { AuthSessionError, signInPath } from "../src/lib/api-fetch";
 import { sniffAudioExt } from "../src/lib/audio-file";
 import { CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES, STAGE_SLICE_LIMIT, STAGE_TOTAL_BYTES } from "../src/lib/audio-limits";
@@ -87,6 +88,14 @@ async function main() {
       for (const p of r.parts) assert.ok(p.size <= CLIENT_UPLOAD_BYTES);
       console.log(`ok wav ${codec} ${rate}Hz ${ch}ch → 16 kHz mono ${sec.toFixed(2)}s in ${r.parts.length} slices`);
     }
+
+    const longWav = make("long.wav", ["-c:a", "pcm_s16le", "-ar", "16000", "-ac", "1"], 11 * 60);
+    const r = await prepareClientWhisperParts(new File([longWav], "long.wav"), "long.wav");
+    const joined = new Uint8Array(await new Blob(r.parts).arrayBuffer());
+    assert.equal(readAdpcmHeader(joined), 660 * 16000);
+    assert.ok(joined.length < longWav.length / 3.5);
+    for (const p of r.parts) assert.ok(p.size <= CLIENT_UPLOAD_BYTES);
+    console.log(`ok 11 min WAV → ADPCM ${Math.round(joined.length / 1024)} KiB`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -105,6 +114,23 @@ async function main() {
     { offset: 28, length: 30, raw: [{ speaker: "S1", text: "deux", start: 1.2, end: 2 }, { speaker: "S2", text: "trois", start: 5, end: 6 }] },
   ]);
   assert.deepEqual(stitched.map((s) => s.text), ["un", "deux", "trois"]);
+  const crossing = stitchPieces([
+    { offset: 0, length: 30, raw: [
+      { speaker: "S1", text: "Pensez vous pouvoir le garder la semaine prochaine?", start: 23.95, end: 25.85 },
+      { speaker: "S2", text: 'Je crois que oui." J\'éteins mon téléphone.', start: 27.41, end: 29.91 },
+    ] },
+    { offset: 28, length: 8.1, raw: [
+      { speaker: "S2", text: 'Que oui!" J\'éteins mon téléphone plus tôt le soir et je lis quelques pages avant de dormir.', start: 0, end: 5.15 },
+      { speaker: "S2", text: "Cela m'aide vraiment à me détendre.", start: 5.8, end: 7.35 },
+    ] },
+  ]).map((s) => s.text).join(" ");
+  assert.equal(crossing.match(/éteins/g)?.length, 1, crossing);
+  assert.match(crossing, /Je crois que oui.*J'éteins mon téléphone plus tôt le soir/);
+  const unmatched = stitchPieces([
+    { offset: 0, length: 30, raw: [{ speaker: "S1", text: "alpha beta gamma delta", start: 27, end: 30 }] },
+    { offset: 28, length: 30, raw: [{ speaker: "S1", text: "un deux trois quatre cinq six", start: 0, end: 6 }] },
+  ]).map((s) => s.text).join(" ");
+  assert.equal(unmatched, "alpha beta gamma deux trois quatre cinq six");
   console.log("ok overlap stitching");
 }
 

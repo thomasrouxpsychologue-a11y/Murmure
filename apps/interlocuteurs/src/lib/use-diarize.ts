@@ -30,6 +30,8 @@ export type ApiStatus = {
   precisionUrlSet?: boolean;
   precisionTokenSet?: boolean;
   openaiReady?: boolean;
+  stageDbReady?: boolean;
+  stageDbBackend?: "postgres" | "pglite" | "none";
   /** Phone-safe: OpenAI missing only — never DIARIZE_PRECISION / GPU copy. */
   setupHint?: string | null;
   /** Desktop sidecar panel only. */
@@ -248,6 +250,11 @@ export function useDiarize(
           throw new Error(
             liveStatus.setupHint || liveStatus.precisionSetupHint || "Aucun moteur prêt (OpenAI ou précision).",
           );
+        }
+
+        // A slow or briefly unreachable database is retried by the import itself.
+        if (liveStatus.stageDbBackend === "none") {
+          throw new Error(liveStatus.setupHint || "Stockage temporaire audio non configuré sur le serveur.");
         }
 
         if (!file.size) throw new Error("Fichier audio vide.");

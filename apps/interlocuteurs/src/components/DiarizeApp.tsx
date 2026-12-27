@@ -306,7 +306,12 @@ export function DiarizeApp({ surface }: Props) {
                     "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor."}
               </p>
             ) : null}
-            {isMobile && openaiUp && !d.authSessionLost ? (
+            {canImport && d.apiStatus?.stageDbReady === false && d.apiStatus.setupHint ? (
+              <p className="status-line status-warn" role="status">
+                {d.apiStatus.setupHint}
+              </p>
+            ) : null}
+            {isMobile && openaiUp && !d.authSessionLost && d.apiStatus?.stageDbBackend !== "none" ? (
               <p className="phone-ready" role="status">
                 Prêt sur téléphone — OpenAI · import Plaud · narration texte.
               </p>

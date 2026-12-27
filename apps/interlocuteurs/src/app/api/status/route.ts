@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
-import { probeStageDb } from "../../../lib/db";
+import { MISSING_DB_MESSAGE, probeStageDb, stageDbBackend } from "../../../lib/db";
 import { hasFfmpeg } from "../../../lib/ffmpeg-normalize";
 import { hasOpenAiKey } from "../../../lib/openai";
 import {
@@ -14,7 +14,7 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const BUILD_ID = "interlocuteurs-phone-audit-2026-12-27a";
+const BUILD_ID = "interlocuteurs-phone-audit-2026-12-27b";
 
 async function probePrecision(): Promise<boolean> {
   if (!hasPrecisionBackend()) return false;
@@ -103,7 +103,7 @@ async function status(request: Request) {
   const openaiReady = hasOpenAiKey();
   const [ffmpegReady, stageDb, precisionReady] = await Promise.all([
     withTimeout(hasFfmpeg(), 8_000, false),
-    withTimeout(probeStageDb(), 8_000, { ready: false, backend: "none" as const, detail: "délai dépassé" }),
+    withTimeout(probeStageDb(), 10_000, { ready: false, backend: stageDbBackend(), detail: "délai dépassé" }),
     probePrecision(),
   ]);
   const precisionUrlSet = precisionUrlConfigured();
@@ -112,9 +112,11 @@ async function status(request: Request) {
   // Phone uses setupHint only — never put DIARIZE_PRECISION / GPU noise here.
   const setupHint = !openaiReady
     ? "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor."
-    : !stageDb.ready
-      ? `Stockage temporaire audio indisponible (${stageDb.detail || stageDb.backend}). Réessayez dans un instant.`
-      : null;
+    : stageDb.backend === "none"
+      ? MISSING_DB_MESSAGE
+      : !stageDb.ready
+        ? "Stockage temporaire audio momentanément indisponible. Réessayez dans un instant."
+        : null;
   const precisionHint = precisionSetupHint(precisionConfigured, precisionReady);
   return NextResponse.json(
     {

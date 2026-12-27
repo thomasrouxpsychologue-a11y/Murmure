@@ -15,6 +15,7 @@ import { buildDiarizationResult, resultToTurns } from "./diarization-build";
 import type { DiarizationResult, RawDiarizedSegment } from "./diarization-types";
 import { turnsToMarkdown } from "./diarize-md";
 import { GatewayError, readJsonResponse } from "./http-json";
+import { stitchPieces, type Piece } from "./stitch";
 import { backoff, isDocumentHidden, isRetryableStatus, isTransientNetworkError } from "./transient-network";
 
 export type DiarizeEngine = "precision" | "openai";
@@ -31,6 +32,8 @@ type ApiResponse = {
   retryable?: boolean;
   code?: string;
   prepared?: boolean;
+  prepareStep?: number;
+  preparedSec?: number;
   partCount?: number;
   partStartsSec?: number[];
   overlapSec?: number;
@@ -125,30 +128,7 @@ async function post(
   }
 }
 
-type Piece = { offset: number; length: number; raw: RawDiarizedSegment[] };
-
-/** Join overlapping pieces, cutting each boundary at the middle of its overlap. */
-export function stitchPieces(pieces: Piece[]): RawDiarizedSegment[] {
-  const sorted = [...pieces].sort((a, b) => a.offset - b.offset);
-  const out: RawDiarizedSegment[] = [];
-  for (let i = 0; i < sorted.length; i++) {
-    const p = sorted[i]!;
-    const prev = sorted[i - 1];
-    const next = sorted[i + 1];
-    const from = prev ? (p.offset + Math.max(p.offset, prev.offset + prev.length)) / 2 : -Infinity;
-    const to = next ? (next.offset + Math.max(next.offset, p.offset + p.length)) / 2 : Infinity;
-    for (const s of p.raw) {
-      const text = (s.text || "").trim();
-      if (!text) continue;
-      const start = (s.start ?? 0) + p.offset;
-      const end = (s.end ?? s.start ?? 0) + p.offset;
-      const mid = (start + end) / 2;
-      if (mid < from || mid >= to) continue;
-      out.push({ speaker: s.speaker || "A", text, start, end, confidence: s.confidence });
-    }
-  }
-  return out;
-}
+export { stitchPieces };
 
 async function mapPool<T>(items: T[], concurrency: number, fn: (item: T) => Promise<void>) {
   let next = 0;
@@ -222,6 +202,20 @@ export async function diarizeServerMp3Parts(opts: {
         if (!missing) throw err;
         await stage(Number(missing[1]));
       }
+    }
+    // Long recordings are converted a few minutes per request.
+    while (prepared && !prepared.prepared && prepared.prepareStep) {
+      const minutes = Math.round((prepared.preparedSec ?? 0) / 60);
+      progress?.(`Conversion audio sur le serveur · ${minutes} min prêtes…`);
+      const step = prepared.prepareStep;
+      prepared = await post(
+        { ...base(), phase: "run", chunkIndex: 0, chunkTotal: total, prepareStep: step },
+        null,
+        RUN_TIMEOUT_MS,
+        progress,
+        { maxAttempts: 4 },
+      );
+      if (!prepared.prepared && prepared.prepareStep === step) break;
     }
     const partCount = prepared?.partCount || 0;
     if (!prepared?.prepared || partCount < 1) {

@@ -57,7 +57,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-27a");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-27b");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -88,6 +88,8 @@ async function main() {
       ["a.caf", ["-ar", "16000"]],
       ["a.aiff", ["-ar", "16000"]],
       ["a.webm", ["-c:a", "libopus"]],
+      ["a.ogg", ["-c:a", "libvorbis"]],
+      ["a.opus", ["-c:a", "libopus"]],
       ["alac.m4a", ["-c:a", "alac"]],
     ];
     for (const [name, args] of formats) {
@@ -124,6 +126,54 @@ async function main() {
       console.log(`ok ${name}: ${prep.parts.length} slice(s) → ${run.json.partCount} parts`);
     }
 
+    // Session-length input: preparation advances in bounded, idempotent steps.
+    const { PREPARE_STEP_SECONDS, STAGE_TOTAL_BYTES } = await import("../src/lib/audio-limits");
+    const { sql } = await import("../src/lib/db");
+    const longSec = PREPARE_STEP_SECONDS * 2 + 60;
+    const longMp3 = make("long.mp3", ["-ar", "16000", "-ac", "1", "-b:a", "16k"], longSec);
+    const longPrep = await prepareClientWhisperParts(new File([longMp3], "long.mp3"), "long.mp3");
+    const lb = { uploadId: `long_${Date.now()}`, engine: "openai", originalName: "long.mp3", chunkTotal: longPrep.parts.length };
+    for (let i = 0; i < longPrep.parts.length; i++) await call({ ...lb, phase: "stage", chunkIndex: i }, longPrep.parts[i]);
+    let step = await call({ ...lb, phase: "run", chunkIndex: 0 });
+    assert.equal(step.json.prepared, false, JSON.stringify(step.json));
+    assert.ok(step.json.preparedSec <= PREPARE_STEP_SECONDS + 60);
+    const retry = await call({ ...lb, phase: "run", chunkIndex: 0 });
+    assert.equal(retry.json.prepareStep, step.json.prepareStep, "a retried step does not advance");
+    assert.equal((await call({ ...lb, phase: "part", chunkIndex: 0 })).status, 410);
+    let steps = 1;
+    while (!step.json.prepared) {
+      step = await call({ ...lb, phase: "run", chunkIndex: 0, prepareStep: step.json.prepareStep });
+      assert.equal(step.status, 200, JSON.stringify(step.json));
+      steps += 1;
+    }
+    assert.equal(steps, 3);
+    assert.ok(Math.abs(step.json.durationSec - longSec) < 1, `${step.json.durationSec}`);
+    const stored = await sql<{ total: string; biggest: number }>(
+      `select sum(octet_length(bytes))::bigint as total, max(octet_length(bytes)) as biggest from audio_stage_parts where upload_id = $1`,
+      [lb.uploadId],
+    );
+    assert.ok(Number(stored[0]!.total) < longSec * 8_200, `stored ${stored[0]!.total}`);
+    assert.ok(Number(stored[0]!.biggest) <= 256 * 1024);
+    const last = await call({ ...lb, phase: "part", chunkIndex: step.json.partCount - 1 });
+    assert.equal(last.status, 200);
+    assert.ok(Math.abs(last.json.offsetSec + last.json.lengthSec - step.json.durationSec) < 0.01);
+    await call({ ...lb, phase: "done" });
+    console.log(`ok ${Math.round(longSec / 60)} min MP3 prepared in ${steps} bounded steps, ${Math.round(Number(stored[0]!.total) / longSec)} B/s stored`);
+
+    const longWav = make("long.wav", ["-ar", "16000", "-ac", "1"], 11 * 60);
+    const wavPrep = await prepareClientWhisperParts(new File([longWav], "long.wav"), "long.wav");
+    const wb = { uploadId: `wav_${Date.now()}`, engine: "openai", originalName: wavPrep.uploadName, chunkTotal: wavPrep.parts.length };
+    for (let i = 0; i < wavPrep.parts.length; i++) await call({ ...wb, phase: "stage", chunkIndex: i }, wavPrep.parts[i]);
+    const wrun = await call({ ...wb, phase: "run", chunkIndex: 0 });
+    assert.equal(wrun.json.prepared, true, JSON.stringify(wrun.json));
+    assert.ok(Math.abs(wrun.json.durationSec - 660) < 0.1);
+    const wpart = await call({ ...wb, phase: "part", chunkIndex: 10 });
+    assert.equal(wpart.status, 200);
+    assert.equal(wpart.json.lengthSec, 30);
+    await call({ ...wb, phase: "done" });
+    assert.ok(2 * 3600 * 8_100 < STAGE_TOTAL_BYTES, "2 h of compact WAV fits");
+    console.log("ok long WAV uploaded as ADPCM and read in place");
+
     // Missing slice is reported and repairable; failures map to retryable JSON.
     const bytes = make("m.mp3", ["-b:a", "128k"], 40);
     const prep = await prepareClientWhisperParts(new File([bytes], "m.mp3"), "m.mp3");
@@ -154,6 +204,21 @@ async function main() {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+
+  // A published host without a database fails fast and says why.
+  const savedUrl = process.env.DATABASE_URL;
+  delete process.env.DATABASE_URL;
+  process.env.CURSOR_APP_ID = "audit";
+  const none = await probeStageDb();
+  assert.equal(none.backend, "none");
+  assert.equal(none.ready, false);
+  await assert.rejects(
+    stageAudioChunk({ sub: "alice", uploadId: `nodb_${Date.now()}`, chunkIndex: 0, chunkTotal: 1, bytes: new Uint8Array(4) }),
+    (e: { code?: string; retryable?: boolean }) => e.code === "no_database" && e.retryable === false,
+  );
+  delete process.env.CURSOR_APP_ID;
+  if (savedUrl) process.env.DATABASE_URL = savedUrl;
+  console.log("ok missing database is reported without retries");
   process.exit(0);
 }
 

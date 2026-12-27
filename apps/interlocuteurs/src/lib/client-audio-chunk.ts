@@ -1,8 +1,12 @@
+import { ADPCM_HEADER_BYTES, AdpcmEncoder, adpcmBytesFor, adpcmWavHeader } from "./adpcm";
 import { sniffAudioExt } from "./audio-file";
 import {
   CLIENT_UPLOAD_BYTES,
+  COMPACT_WAV_AFTER_SECONDS,
   GATEWAY_MAX_BYTES,
   MAX_AUDIO_SECONDS,
+  MAX_AUDIO_TOLERANCE_SECONDS,
+  PCM_RATE,
   MIN_UPLOAD_BYTES,
   PCM_BYTES_PER_SEC,
   STAGE_TOTAL_BYTES,
@@ -68,6 +72,7 @@ async function splitOpaqueForServerReassemblyFromBlob(
 
 /**
  * PCM WAV → 16 kHz mono WAV slices, streamed in small windows.
+ * Long recordings are stored as 4-bit ADPCM so two hours fit the staging cap.
  * Plain JS on the samples: no Web Audio, no full-file decode in memory.
  */
 async function reduceWavToSlices(
@@ -78,38 +83,34 @@ async function reduceWavToSlices(
   const head = new Uint8Array(await blob.slice(0, Math.min(blob.size, 256 * 1024)).arrayBuffer());
   const info = parseWavInfo(head);
   if (!canReduceWav(info)) return null;
-  if (info.format === 1 && info.channels === 1 && info.sampleRate === 16_000 && info.bitsPerSample === 16) {
-    return null;
-  }
   const available = blob.size - info.dataStart;
   const dataLen = info.dataSize > 0 && info.dataSize <= available ? info.dataSize : available;
   const frames = Math.floor(dataLen / info.blockAlign);
   const seconds = frames / info.sampleRate;
-  if (seconds > MAX_AUDIO_SECONDS) {
+  if (seconds > MAX_AUDIO_SECONDS + MAX_AUDIO_TOLERANCE_SECONDS) {
     throw new Error(`Enregistrement trop long (max ${MAX_AUDIO_SECONDS / 3600} h). Découpez-le en plusieurs fichiers.`);
   }
-  const estimate = 44 + Math.ceil(seconds * PCM_BYTES_PER_SEC);
-  const total = Math.max(1, Math.ceil(estimate / budget));
+  const compact = seconds > COMPACT_WAV_AFTER_SECONDS;
+  const target = info.format === 1 && info.channels === 1 && info.sampleRate === PCM_RATE && info.bitsPerSample === 16;
+  if (target && !compact) return null;
 
+  const estimate = compact
+    ? ADPCM_HEADER_BYTES + adpcmBytesFor(Math.ceil(seconds * PCM_RATE))
+    : 44 + Math.ceil(seconds * PCM_BYTES_PER_SEC);
+  const total = Math.max(1, Math.ceil(estimate / budget));
   assertStagedSize(estimate);
+
   const reducer = new Pcm16kReducer(info);
+  const encoder = compact ? new AdpcmEncoder() : null;
   const parts: File[] = [];
-  // dataSize 0 tells the server to read to the end of the stream.
   let cur = new Uint8Array(budget);
-  cur.set(wavHeader16k(0), 0);
-  let fill = 44;
-  const window = Math.max(1, Math.floor((1024 * 1024) / info.blockAlign)) * info.blockAlign;
-  const end = info.dataStart + frames * info.blockAlign;
-  for (let off = info.dataStart; off < end; off += window) {
-    const stop = Math.min(end, off + window);
-    const src = new Uint8Array(await blob.slice(off, stop).arrayBuffer());
-    if (src.byteLength !== stop - off) {
-      throw new Error("Lecture du fichier interrompue. Réimportez-le depuis Fichiers.");
-    }
-    const pcm = reducer.push(src);
-    for (let p = 0; p < pcm.length; ) {
-      const n = Math.min(budget - fill, pcm.length - p);
-      cur.set(pcm.subarray(p, p + n), fill);
+  // dataSize 0 tells the server to read to the end of the stream.
+  if (!encoder) cur.set(wavHeader16k(0), 0);
+  let fill = encoder ? ADPCM_HEADER_BYTES : 44;
+  const write = (bytes: Uint8Array) => {
+    for (let p = 0; p < bytes.length; ) {
+      const n = Math.min(budget - fill, bytes.length - p);
+      cur.set(bytes.subarray(p, p + n), fill);
       fill += n;
       p += n;
       if (fill === budget) {
@@ -119,9 +120,26 @@ async function reduceWavToSlices(
         onProgress?.({ index: Math.min(total, parts.length), total });
       }
     }
+  };
+  const window = Math.max(1, Math.floor((1024 * 1024) / info.blockAlign)) * info.blockAlign;
+  const end = info.dataStart + frames * info.blockAlign;
+  for (let off = info.dataStart; off < end; off += window) {
+    const stop = Math.min(end, off + window);
+    const src = new Uint8Array(await blob.slice(off, stop).arrayBuffer());
+    if (src.byteLength !== stop - off) {
+      throw new Error("Lecture du fichier interrompue. Réimportez-le depuis Fichiers.");
+    }
+    const pcm = target ? src : reducer.push(src);
+    write(encoder ? encoder.push(pcm) : pcm);
     await yieldToUi();
   }
+  if (encoder) write(encoder.finish());
   if (fill) parts.push(chunkFile([cur.slice(0, fill)], parts.length));
+  if (encoder) {
+    const first = new Uint8Array(await parts[0]!.arrayBuffer());
+    first.set(adpcmWavHeader(encoder.samples), 0);
+    parts[0] = chunkFile([first], 0);
+  }
   onProgress?.({ index: total, total });
   return parts;
 }

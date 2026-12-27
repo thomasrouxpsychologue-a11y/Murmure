@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
-import { sniffAudioExt } from "../../../lib/audio-file";
 import { PCM_BYTES_PER_SEC, PCM_RATE } from "../../../lib/audio-limits";
 import type { RawDiarizedSegment } from "../../../lib/diarization-types";
 import { DiarizeError } from "../../../lib/diarize-error";
@@ -15,7 +14,6 @@ import { hasPrecisionBackend, precisionDiarizeAudio } from "../../../lib/precisi
 import {
   STAGE_MAX_PARTS,
   STAGE_MAX_PART_BYTES,
-  STAGE_MAX_TOTAL_BYTES,
   addSpeakerRef,
   cacheResult,
   clearStagedAudio,
@@ -25,9 +23,8 @@ import {
   readPartPcm,
   readPreparedWavMeta,
   readSpeakerRefs,
-  readStagedAudio,
+  prepareStep,
   stageAudioChunk,
-  storeWavPartsForDiarize,
   subRange,
 } from "../../../lib/server-mp3-pipeline";
 
@@ -36,8 +33,7 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 /** Route-level mirrors of the pipeline caps. */
-const MAX_AUDIO_PARTS = 1280;
-const MAX_STAGE_TOTAL_BYTES = 80 * 1024 * 1024;
+const MAX_AUDIO_PARTS = 2048;
 const MAX_STAGE_PART_BYTES = 512 * 1024;
 const MAX_SUB_SPLIT = 4;
 
@@ -200,7 +196,7 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
 
 /**
  * Voice diarization in short, idempotent requests:
- * phase=stage stores one slice, phase=run decodes and splits,
+ * phase=stage stores one slice, phase=run advances preparation by one bounded step,
  * phase=part runs one OpenAI call, phase=done frees the import.
  */
 export async function POST(request: Request) {
@@ -250,7 +246,7 @@ export async function POST(request: Request) {
     }
 
     if (phase === "part") {
-      if (!rateLimit(`diarize-part:${viewerSub}`, 120)) {
+      if (!rateLimit(`diarize-part:${viewerSub}`, 300)) {
         return jsonError("Trop de parties audio d’un coup. Nouvel essai dans un instant.", 429, { retryable: true });
       }
       try {
@@ -309,20 +305,10 @@ export async function POST(request: Request) {
         return json({ ok: true, phase: "stage", uploadId, chunkIndex: safeIndex, chunkTotal: safeTotal });
       }
 
-      const staged = await readStagedAudio(viewerSub, uploadId);
-      if (staged.bytes.length > MAX_STAGE_TOTAL_BYTES || staged.bytes.length > STAGE_MAX_TOTAL_BYTES) {
-        await clearStagedAudio(viewerSub, uploadId);
-        return jsonError("Fichier audio hors limites (max 80 Mo).", 422);
-      }
-      const filename =
-        staged.filename || originalName || `audio.${sniffAudioExt(staged.bytes) || "bin"}`;
-      const job = await storeWavPartsForDiarize({
-        sub: viewerSub,
-        uploadId,
-        bytes: staged.bytes,
-        filename,
-        mime: staged.mime || originalMime || "application/octet-stream",
-      });
+      const step = int(form, "prepareStep", 0);
+      if (!(step >= 0)) return jsonError("Étape de préparation invalide.", 400);
+      const job = await prepareStep({ sub: viewerSub, uploadId, step, filename: originalName || undefined });
+      if ("prepared" in job) return json({ ok: true, phase: "run", uploadId, ...job });
       return json({ ok: true, prepared: true, phase: "run", ...job });
     } catch (err) {
       if (err instanceof DiarizeError && !err.retryable && !err.code?.startsWith("missing:")) {

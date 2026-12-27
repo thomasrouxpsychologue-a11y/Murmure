@@ -14,10 +14,10 @@ export const CHUNK_RETRY_BYTES = 96 * 1024;
 /** Smallest slice the client will ever send. */
 export const MIN_UPLOAD_BYTES = 64 * 1024;
 
-/** Max bytes staged on the server for one import. */
-export const STAGE_TOTAL_BYTES = 80 * 1024 * 1024;
+/** Max bytes staged on the server for one import (2 h of 128 kbit/s MP3 is about 110 MiB). */
+export const STAGE_TOTAL_BYTES = 128 * 1024 * 1024;
 /** Enough slices to carry STAGE_TOTAL_BYTES at MIN_UPLOAD_BYTES. */
-export const STAGE_SLICE_LIMIT = STAGE_TOTAL_BYTES / MIN_UPLOAD_BYTES; // 1280
+export const STAGE_SLICE_LIMIT = STAGE_TOTAL_BYTES / MIN_UPLOAD_BYTES; // 2048
 
 /** Target PCM: mono, 16 kHz, 16-bit. */
 export const PCM_RATE = 16_000;
@@ -34,6 +34,12 @@ export const OPENAI_WAV_PART_BYTES = SEGMENT_SECONDS * PCM_BYTES_PER_SEC + 44;
 export const CHUNK_OVERLAP_SECONDS = 2;
 /** Longest recording accepted for one import. */
 export const MAX_AUDIO_SECONDS = 2 * 60 * 60;
+/** Encoders pad the end of a file; a recording of exactly 2 h stays accepted. */
+export const MAX_AUDIO_TOLERANCE_SECONDS = 5;
+/** WAV longer than this is uploaded as 4-bit ADPCM (8 KB/s) instead of PCM (32 KB/s). */
+export const COMPACT_WAV_AFTER_SECONDS = 10 * 60;
+/** Seconds of audio one preparation request decodes at most. */
+export const PREPARE_STEP_SECONDS = 10 * 60;
 /** Upper bound on prepared parts for MAX_AUDIO_SECONDS. */
 export const MAX_PREPARED_PARTS =
   Math.ceil(MAX_AUDIO_SECONDS / (SEGMENT_SECONDS - CHUNK_OVERLAP_SECONDS)) + 2;

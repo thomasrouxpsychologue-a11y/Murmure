@@ -13,12 +13,13 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { extensionFromName, sniffAudioExt } from "./audio-file";
-import { MAX_AUDIO_SECONDS, PCM_BYTES_PER_SEC, PCM_RATE } from "./audio-limits";
+import { MAX_AUDIO_SECONDS, MAX_AUDIO_TOLERANCE_SECONDS, PCM_BYTES_PER_SEC, PCM_RATE } from "./audio-limits";
 import { DiarizeError } from "./diarize-error";
 import { canReduceWav, parseWavInfo, Pcm16kReducer, wavPcm, wrapPcm16k } from "./wav-split";
 
 const execFileAsync = promisify(execFile);
-const FFMPEG_TIMEOUT_MS = 45_000;
+const FFMPEG_TIMEOUT_MS = 40_000;
+const MAX_PCM_BYTES = (MAX_AUDIO_SECONDS + MAX_AUDIO_TOLERANCE_SECONDS) * PCM_BYTES_PER_SEC;
 
 let ffmpegBin: Promise<string | null> | undefined;
 
@@ -98,7 +99,7 @@ const OUTPUT_ARGS = [
   "-map",
   "0:a:0",
   "-t",
-  String(MAX_AUDIO_SECONDS + 1),
+  String(MAX_AUDIO_SECONDS + MAX_AUDIO_TOLERANCE_SECONDS + 1),
   "-ac",
   "1",
   "-ar",
@@ -128,7 +129,7 @@ function runFfmpeg(bin: string, args: string[], input: Uint8Array | null, sink: 
 
     child.stdout!.on("data", (chunk: Buffer) => {
       total += chunk.length;
-      if (total > MAX_AUDIO_SECONDS * PCM_BYTES_PER_SEC) {
+      if (total > MAX_PCM_BYTES) {
         failure = tooLong();
         child.kill("SIGKILL");
         return;
@@ -171,7 +172,7 @@ function runFfmpeg(bin: string, args: string[], input: Uint8Array | null, sink: 
   });
 }
 
-function tooLong(): DiarizeError {
+export function tooLong(): DiarizeError {
   return new DiarizeError(
     `Enregistrement trop long (max ${MAX_AUDIO_SECONDS / 3600} h). Découpez-le en plusieurs fichiers.`,
     422,
@@ -205,7 +206,7 @@ function runFfmpegPipe(bin: string, bytes: Uint8Array, sink: PcmSink) {
 export async function decodeToPcm16k(bytes: Uint8Array, name: string, sink: PcmSink): Promise<number> {
   if (isTargetPcmWav16kMono(bytes)) {
     const pcm = wavPcm(bytes);
-    if (pcm.length > MAX_AUDIO_SECONDS * PCM_BYTES_PER_SEC) throw tooLong();
+    if (pcm.length > MAX_PCM_BYTES) throw tooLong();
     await sink(pcm);
     return pcm.length;
   }
@@ -214,7 +215,7 @@ export async function decodeToPcm16k(bytes: Uint8Array, name: string, sink: PcmS
     const info = parseWavInfo(bytes);
     if (canReduceWav(info)) {
       const pcm = new Pcm16kReducer(info).push(wavPcm(bytes));
-      if (pcm.length > MAX_AUDIO_SECONDS * PCM_BYTES_PER_SEC) throw tooLong();
+      if (pcm.length > MAX_PCM_BYTES) throw tooLong();
       await sink(pcm);
       return pcm.length;
     }
@@ -244,6 +245,31 @@ export async function decodeToPcm16k(bytes: Uint8Array, name: string, sink: PcmS
     throw new DiarizeError("ffmpeg a produit un audio vide. Vérifiez le fichier.", 422);
   }
   return produced;
+}
+
+export function inputExtension(head: Uint8Array, name: string): string {
+  return sniffAudioExt(head) || extensionFromName(name) || "bin";
+}
+
+/** Decode [startSec, startSec + lengthSec) of a file on disk. Returns PCM bytes produced. */
+export async function decodeFileWindow(
+  path: string,
+  startSec: number,
+  lengthSec: number,
+  sink: PcmSink,
+): Promise<number> {
+  const bin = await resolveFfmpegBin();
+  if (!bin) {
+    throw new DiarizeError(
+      "ffmpeg indisponible sur le serveur — impossible de convertir cet audio. Exportez en WAV depuis Plaud.",
+      503,
+      false,
+    );
+  }
+  const output = [...OUTPUT_ARGS];
+  output[output.indexOf("-t") + 1] = lengthSec.toFixed(4);
+  const seek = startSec > 0 ? ["-ss", startSec.toFixed(4)] : [];
+  return runFfmpeg(bin, ["-protocol_whitelist", "file,pipe", ...seek, "-i", path, ...output], null, sink);
 }
 
 /** Decode a whole buffer into one canonical WAV. */
