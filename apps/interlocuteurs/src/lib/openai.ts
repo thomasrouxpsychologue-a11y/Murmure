@@ -19,6 +19,7 @@ const FRENCH_TEXT_FIELDS = {
   response_format: "json",
   "languages[]": "fr",
 } as const;
+const FRENCH_TEXT_DELAY_MS = 1_500;
 
 export function sanitizeApiKey(value: string | undefined | null): string {
   if (!value) return "";
@@ -223,10 +224,21 @@ export async function whisperTranscribeDiarized(
   const started = Date.now();
 
   const cancel = new AbortController();
-  const french = frenchText(key, wav, started + timeoutMs, cancel.signal);
+  const diarize = postDiarize(key, wav, opts.refs ?? [], timeoutMs);
+  // Two uploads opened at the same instant sometimes leave the diarization call hanging.
+  let release = () => {};
+  const delay = new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, FRENCH_TEXT_DELAY_MS);
+    release = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    cancel.signal.addEventListener("abort", release, { once: true });
+  });
+  const french = delay.then(() => (cancel.signal.aborted ? "" : frenchText(key, wav, started + timeoutMs, cancel.signal)));
   french.catch(() => undefined);
   try {
-    let res = await postDiarize(key, wav, opts.refs ?? [], timeoutMs);
+    let res = await diarize;
     if (res.status === 400 && opts.refs?.length && /known_speaker|reference/i.test(res.body)) {
       const left = timeoutMs - (Date.now() - started);
       if (left > 5_000) res = await postDiarize(key, wav, [], left);
@@ -236,6 +248,7 @@ export async function whisperTranscribeDiarized(
     const diarized = parseDiarizeResponse(readOpenAiJson(res.body), durationSec);
     if (!diarized.segments.length) return diarized;
 
+    release();
     const text = await french;
     if (!text) {
       // No words heard by the French model: keep only diarized text that is French.
