@@ -207,6 +207,102 @@ async function main() {
     rmSync(dir, { recursive: true, force: true });
   }
 
+  // History: saved per viewer, survives the end of the import, deletable.
+  {
+    const history = await import("../src/app/api/history/route");
+    const store = await import("../src/lib/history-store");
+    const { sliceBytes } = await import("../src/lib/history-client");
+    const { HISTORY_WRITE_BYTES } = await import("../src/lib/history-types");
+    const { buildDiarizationResult } = await import("../src/lib/diarization-build");
+    const { sql } = await import("../src/lib/db");
+    const { readdirSync } = await import("node:fs");
+    const applied = (await sql<{ name: string }>("select name from schema_migrations")).map((r) => r.name).sort();
+    assert.deepEqual(applied, readdirSync(new URL("../migrations/", import.meta.url)).filter((f) => f.endsWith(".sql")).sort());
+
+    const get = async (q: string) => {
+      const res = await history.GET(new Request(`http://local/api/history?${q}`));
+      return { status: res.status, json: await res.json() };
+    };
+    const post = async (fields: Record<string, string | number>, chunk?: Uint8Array) => {
+      const form = new FormData();
+      for (const [k, v] of Object.entries(fields)) form.append(k, String(v));
+      if (chunk) form.append("chunk", new Blob([chunk as BlobPart]), "chunk.bin");
+      const res = await history.POST(new Request("http://local/api/history", { method: "POST", body: form }));
+      return { status: res.status, json: await res.json() };
+    };
+    const save = async (entry: { id: string }, mode: string) => {
+      const chunks = sliceBytes(new TextEncoder().encode(JSON.stringify(entry)), HISTORY_WRITE_BYTES);
+      const transferId = `tr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      let last = { status: 0, json: {} as { entry?: { id: string } } };
+      for (let index = 0; index < chunks.length; index++) {
+        last = await post({ action: "save", id: entry.id, transferId, index, total: chunks.length, mode }, chunks[index]);
+        if (last.status !== 200) break;
+      }
+      return { ...last, transferId, chunks };
+    };
+    const load = async (id: string) => {
+      const first = await get(`id=${id}&index=0`);
+      assert.equal(first.status, 200);
+      const parts = [Buffer.from(first.json.data, "base64")];
+      for (let i = 1; i < first.json.total; i++) parts.push(Buffer.from((await get(`id=${id}&index=${i}`)).json.data, "base64"));
+      return JSON.parse(Buffer.concat(parts).toString("utf8"));
+    };
+
+    const result = buildDiarizationResult({
+      title: "Séance audit",
+      method: "gpt-4o-transcribe-diarize",
+      raw: [
+        { speaker: "A", text: "Bonjour à vous", start: 0, end: 2, confidence: 0.9 },
+        { speaker: "B", text: "Merci", start: 1.5, end: 2.4 },
+      ],
+    });
+    const entry = { id: `dia_audit_${Date.now()}`, result, markdown: "# Séance audit\n", precision: false, uploadParts: 3 };
+    const created = await save(entry, "create");
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    assert.deepEqual(await load(entry.id), JSON.parse(JSON.stringify(entry)));
+    const listed = (await get("offset=0")).json.entries.find((e: { id: string }) => e.id === entry.id);
+    assert.equal(listed.title, "Séance audit");
+    assert.equal(listed.startedAt, result.createdAt);
+    assert.equal(listed.segmentCount, 2);
+
+    // Large edit goes through several slices.
+    const edited = {
+      ...entry,
+      result: { ...result, speakers: result.speakers.map((s, i) => (i ? s : { ...s, label: "Alice" })) },
+      markdown: "Édition éèà ".repeat(60_000),
+    };
+    const updated = await save(edited, "update");
+    assert.ok(updated.chunks.length > 1);
+    assert.equal(updated.status, 200, JSON.stringify(updated.json));
+    const replay = await post(
+      { action: "save", id: entry.id, transferId: updated.transferId, index: updated.chunks.length - 1, total: updated.chunks.length, mode: "update" },
+      updated.chunks.at(-1),
+    );
+    assert.equal(replay.json.entry.id, entry.id, "a retried last slice is idempotent");
+    assert.deepEqual(await load(entry.id), JSON.parse(JSON.stringify(edited)));
+    assert.equal((await sql("select 1 from diarization_history_uploads where transfer_id = $1", [updated.transferId])).length, 0);
+
+    // Another viewer sees nothing.
+    assert.equal((await store.listHistory("bob")).entries.length, 0);
+    await assert.rejects(store.readHistoryChunk("bob", entry.id, 0), /historique/);
+    await store.deleteHistory("bob", entry.id);
+    assert.equal((await get(`id=${entry.id}`)).status, 200);
+
+    // Temporary import cleanup leaves history alone.
+    const up = `hist_${Date.now()}`;
+    await stageAudioChunk({ sub: "user:dev", uploadId: up, chunkIndex: 0, chunkTotal: 1, bytes: new Uint8Array([1]) });
+    await clearStagedAudio("user:dev", up);
+    assert.equal((await get(`id=${entry.id}`)).status, 200);
+
+    assert.equal((await post({ action: "save", id: entry.id, transferId: "tr_bad_1234", index: 0, total: 1, mode: "create" }, new TextEncoder().encode("{}"))).status, 400);
+    assert.equal((await post({ action: "save", id: entry.id, transferId: "tr_big_1234", index: 0, total: 1, mode: "create" }, new Uint8Array(HISTORY_WRITE_BYTES + 1))).status, 413);
+
+    assert.equal((await post({ action: "delete", id: entry.id })).status, 200);
+    assert.equal((await get(`id=${entry.id}`)).status, 404);
+    assert.equal((await save(entry, "update")).status, 404, "an edit does not bring back a deleted entry");
+    console.log("ok history save, edit, viewer scope and delete");
+  }
+
   // A published host without a database fails fast and says why.
   const savedUrl = process.env.DATABASE_URL;
   delete process.env.DATABASE_URL;

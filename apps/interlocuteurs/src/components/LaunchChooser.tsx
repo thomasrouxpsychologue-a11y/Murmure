@@ -1,11 +1,16 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { apiFetch } from "../lib/api-fetch";
 import { readJsonResponse } from "../lib/http-json";
 import { MURMURE_LIVE_URL } from "../lib/murmure-link";
+import { resultMeta } from "../lib/history-types";
 import type { ApiStatus } from "../lib/use-diarize";
+import { useSavedResult } from "../lib/use-history";
+import { DiarizationHistory } from "./DiarizationHistory";
+import { DiarizeResultPanel } from "./DiarizeResultPanel";
 
 /**
  * Root entry: choose phone vs desktop surface.
@@ -13,6 +18,13 @@ import type { ApiStatus } from "../lib/use-diarize";
  */
 export function LaunchChooser() {
   const [apiStatus, setApiStatus] = useState<ApiStatus | null>(null);
+  const router = useRouter();
+  const saved = useSavedResult();
+  const [surface, setSurface] = useState<"mobile" | "desktop">("desktop");
+
+  useEffect(() => {
+    if (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)) setSurface("mobile");
+  }, []);
 
   useEffect(() => {
     void (async () => {
@@ -70,19 +82,48 @@ export function LaunchChooser() {
             </a>{" "}
             après la narration (ou via « Ouvrir Murmure · résumé »).
           </p>
-
-          <p className="build-chip" role="status">
-            {apiStatus == null
-              ? "Vérification du pipeline…"
-              : [
-                  apiStatus.precisionReady
-                    ? "précision prête"
-                    : "précision · desktop à configurer",
-                  apiStatus.openaiReady ? "OpenAI actif" : "OpenAI off",
-                  `build ${apiStatus.buildId ?? "—"}`,
-                ].join(" · ")}
-          </p>
         </section>
+
+        {saved.entry ? (
+          <DiarizeResultPanel
+            key={saved.entry.id}
+            title={saved.entry.result.title}
+            meta={resultMeta(saved.entry)}
+            result={saved.entry.result}
+            markdown={saved.entry.markdown}
+            showMd={saved.showMd}
+            busy={false}
+            onRename={saved.rename}
+            onToggleMd={() => saved.setShowMd((v) => !v)}
+            onMarkdownChange={saved.setMarkdown}
+            onNewAudio={() => router.push(`/${surface}`)}
+            compact={surface === "mobile"}
+            surface={surface}
+            saveState={saved.saveState}
+            saveError={saved.saveError}
+            onRetrySave={saved.retrySave}
+          />
+        ) : null}
+
+        <DiarizationHistory
+          activeId={saved.entry?.id ?? null}
+          onOpen={saved.open}
+          onDeleted={(id) => {
+            if (saved.entry?.id === id) saved.clear();
+          }}
+        />
+
+        <p className="build-chip" role="status">
+          {apiStatus == null
+            ? "Vérification du pipeline…"
+            : [
+                apiStatus.precisionReady
+                  ? "précision prête"
+                  : "précision · desktop à configurer",
+                apiStatus.openaiReady ? "OpenAI actif" : "OpenAI off",
+                `build ${apiStatus.buildId ?? "—"}`,
+              ].join(" · ")}
+        </p>
       </main>
     </div>
   );

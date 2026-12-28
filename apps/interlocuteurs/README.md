@@ -20,6 +20,13 @@
 - Les erreurs passagères (réseau, 429, 5xx, pages HTML de passerelle) sont réessayées ; une partie trop lente est redécoupée.
 - `phase=done` libère l’import.
 
+## Historique
+
+- Chaque import réussi est enregistré dans la table Postgres `diarization_history`, propre à l’utilisateur connecté : titre, date de début, moteur, locuteurs, segments horodatés, durée et narration Markdown.
+- Les renommages de locuteurs et les modifications du Markdown sont enregistrés automatiquement.
+- L’historique s’affiche sur `/`, `/mobile` et `/desktop`. On peut y rouvrir ou supprimer une diarisation.
+- `/api/history` transfère les entrées par morceaux sous la limite de la passerelle. Les tables `audio_stage_*` restent temporaires.
+
 ## Live
 
 **https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-27c`).

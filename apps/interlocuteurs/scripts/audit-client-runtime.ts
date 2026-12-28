@@ -42,6 +42,16 @@ async function main() {
   assert.ok(STAGE_SLICE_LIMIT * CLIENT_UPLOAD_BYTES >= STAGE_TOTAL_BYTES);
   console.log("ok no Web Audio anywhere, /mobile OpenAI-only, no OpenAI prompt");
 
+  const { HISTORY_READ_BYTES, HISTORY_WRITE_BYTES, resultMeta } = await import("../src/lib/history-types");
+  const { sliceBytes } = await import("../src/lib/history-client");
+  assert.ok(HISTORY_WRITE_BYTES <= CLIENT_UPLOAD_BYTES);
+  assert.ok(Math.ceil((HISTORY_READ_BYTES * 4) / 3) < GATEWAY_MAX_BYTES / 2);
+  assert.deepEqual(sliceBytes(new Uint8Array(10), 4).map((s) => s.length), [4, 4, 2]);
+  const meta = { result: { title: "t", createdAt: "", method: "pyannote-whisperx", speakers: [], segments: [], durationSec: 0, rawSegmentCount: 0 }, precision: true, uploadParts: 2 };
+  assert.match(resultMeta(meta), /pyannote/);
+  assert.doesNotMatch(resultMeta(meta, true), /pyannote|précision/);
+  console.log("ok history transfers stay under the gateway budget");
+
   const dir = mkdtempSync(join(tmpdir(), "audit-client-"));
   try {
     const make = (name: string, args: string[], sec = 20) => {
