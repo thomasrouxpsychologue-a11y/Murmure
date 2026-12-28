@@ -15,14 +15,15 @@
 - Tous les formats, téléphone et ordinateur : le fichier est envoyé en tranches de 192 Kio (`phase=stage`) stockées en SQL. Aucun décodage Web Audio.
 - Un WAV PCM est réduit en 16 kHz mono tranche par tranche avant l’envoi ; dès qu’il dépasse une tranche il part en ADPCM 4 bits (8 Ko/s), ce qui divise les envois par quatre et permet 2 h d’enregistrement.
 - `phase=run` prépare l’audio par étapes de 20 à 40 min : ffmpeg décode une fenêtre et la stocke en ADPCM. Un WAV déjà en 16 kHz mono est lu directement.
-- `phase=part` décode une fenêtre d’au plus 45 s (chevauchement 2 s) en PCM 16 kHz et fait un seul appel OpenAI ; le résultat est mis en cache, donc un nouvel essai est sans risque.
+- `phase=part` décode une fenêtre d’au plus 45 s (chevauchement 2 s) en PCM 16 kHz et lance deux appels OpenAI en parallèle ; le résultat est mis en cache, donc un nouvel essai est sans risque.
+- Transcription en français : `gpt-4o-transcribe-diarize` (`language=fr`) fournit les locuteurs et les temps, `gpt-transcribe` (`languages[]=fr`) fournit le texte, réparti ensuite sur les tours de parole. Le modèle de diarisation rend souvent en anglais une vraie réunion en français. Aucun `prompt` n’est envoyé.
 - Les parties sont recollées mot à mot sur le chevauchement, sans répéter le texte commun.
 - Les erreurs passagères (réseau, 429, 5xx, pages HTML de passerelle) sont réessayées ; une partie trop lente est redécoupée.
 - `phase=done` libère l’import.
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-27c`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-28a`).
 
 | Secret | Rôle |
 |--------|------|

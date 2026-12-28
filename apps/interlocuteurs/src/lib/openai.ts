@@ -1,6 +1,7 @@
 import { OPENAI_CALL_TIMEOUT_MS, PCM_BYTES_PER_SEC } from "./audio-limits";
 import { DiarizeError } from "./diarize-error";
 import { needsOpenAiNormalize, normalizeToPcmWav16k } from "./ffmpeg-normalize";
+import { looksFrench, withFrenchText } from "./french-transcript";
 import { isSilentPcm, wavPcm, wrapPcm16k } from "./wav-split";
 
 const DIARIZE_FIELDS = {
@@ -10,6 +11,13 @@ const DIARIZE_FIELDS = {
   language: "fr",
   // gpt-4o-transcribe-diarize rejects `prompt` (400 invalid_value).
   temperature: "0",
+} as const;
+
+/** Supplies the words: the diarization model often answers real French speech in English. */
+const FRENCH_TEXT_FIELDS = {
+  model: "gpt-transcribe",
+  response_format: "json",
+  "languages[]": "fr",
 } as const;
 
 export function sanitizeApiKey(value: string | undefined | null): string {
@@ -26,6 +34,7 @@ export type SpeakerReference = { name: string; pcm: Uint8Array };
 function buildAudioMultipart(
   bytes: Uint8Array,
   refs: SpeakerReference[],
+  fields: Record<string, string> = DIARIZE_FIELDS,
 ): { body: Buffer; contentType: string } {
   const boundary = `----InterlocuteursForm${Date.now().toString(16)}${Math.random().toString(16).slice(2, 8)}`;
   const parts: Buffer[] = [];
@@ -38,7 +47,7 @@ function buildAudioMultipart(
   );
   parts.push(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
   push("\r\n");
-  for (const [k, v] of Object.entries(DIARIZE_FIELDS)) field(k, v);
+  for (const [k, v] of Object.entries(fields)) field(k, v);
   for (const ref of refs) {
     field("known_speaker_names[]", ref.name);
     field(
@@ -105,10 +114,13 @@ async function postDiarize(
   bytes: Uint8Array,
   refs: SpeakerReference[],
   timeoutMs: number,
+  fields: Record<string, string> = DIARIZE_FIELDS,
+  cancel?: AbortSignal,
 ): Promise<{ status: number; body: string }> {
-  const { body, contentType } = buildAudioMultipart(bytes, refs);
+  const { body, contentType } = buildAudioMultipart(bytes, refs, fields);
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
+  cancel?.addEventListener("abort", () => ac.abort(), { once: true });
   try {
     const res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
       method: "POST",
@@ -131,8 +143,64 @@ async function postDiarize(
   }
 }
 
+function checkOpenAiStatus(res: { status: number; body: string }): void {
+  if (res.status >= 200 && res.status < 300) return;
+  const clipped = res.body.slice(0, 280);
+  if (res.status === 401 || res.status === 403) {
+    throw new DiarizeError(
+      "Clé OpenAI refusée (401/403). Vérifiez OPENAI_API_KEY dans les secrets Cursor.",
+      500,
+    );
+  }
+  if (res.status === 429) {
+    if (/insufficient_quota|billing/i.test(res.body)) {
+      throw new DiarizeError("Quota OpenAI épuisé. Vérifiez la facturation du compte OpenAI.", 500);
+    }
+    throw new DiarizeError("OpenAI saturé (429). Nouvel essai dans un instant.", 429, true);
+  }
+  if (res.status === 408 || res.status === 409 || res.status >= 500) {
+    throw new DiarizeError(`OpenAI momentanément indisponible (${res.status}).`, 503, true);
+  }
+  if (res.status === 413) {
+    throw new DiarizeError("Partie audio trop lourde pour OpenAI.", 503, true, "slow");
+  }
+  if (/invalid.?file|could not be decoded|unsupported|format|corrupted|too short/i.test(clipped)) {
+    throw new DiarizeError(
+      `Ce fichier ne semble pas être un audio lisible. Importez un WAV, MP3, M4A, AAC, ALAC, FLAC, OGG, CAF ou WEBM. Détail : ${clipped}`,
+      422,
+    );
+  }
+  throw new DiarizeError(`Échec diarisation OpenAI (${res.status}). ${clipped}`, 500);
+}
+
+function readOpenAiJson(body: string): DiarizeApiJson {
+  try {
+    return JSON.parse(body) as DiarizeApiJson;
+  } catch {
+    throw new DiarizeError("Réponse OpenAI illisible.", 503, true);
+  }
+}
+
+/** French words of one part, retried once in place when time allows. */
+async function frenchText(key: string, wav: Uint8Array, deadline: number, cancel: AbortSignal): Promise<string> {
+  const once = async () => {
+    const res = await postDiarize(key, wav, [], Math.max(1, deadline - Date.now()), FRENCH_TEXT_FIELDS, cancel);
+    checkOpenAiStatus(res);
+    return (readOpenAiJson(res.body).text ?? "").trim();
+  };
+  try {
+    return await once();
+  } catch (err) {
+    if (cancel.aborted || !(err instanceof DiarizeError && err.retryable) || deadline - Date.now() < 8_000) throw err;
+    await new Promise((r) => setTimeout(r, err.status === 429 ? 1_500 : 400));
+    if (cancel.aborted) throw err;
+    return once();
+  }
+}
+
 /**
- * Voice-based speaker diarization via gpt-4o-transcribe-diarize.
+ * Voice-based speaker diarization via gpt-4o-transcribe-diarize, with the
+ * words taken from a parallel gpt-transcribe call in French.
  * Always sends PCM WAV mono 16 kHz. Silence yields no segments.
  */
 export async function whisperTranscribeDiarized(
@@ -154,45 +222,30 @@ export async function whisperTranscribeDiarized(
   const timeoutMs = opts.timeoutMs ?? OPENAI_CALL_TIMEOUT_MS;
   const started = Date.now();
 
-  let res = await postDiarize(key, wav, opts.refs ?? [], timeoutMs);
-  if (res.status === 400 && opts.refs?.length && /known_speaker|reference/i.test(res.body)) {
-    const left = timeoutMs - (Date.now() - started);
-    if (left > 5_000) res = await postDiarize(key, wav, [], left);
-  }
-
-  if (res.status < 200 || res.status >= 300) {
-    const clipped = res.body.slice(0, 280);
-    if (res.status === 401 || res.status === 403) {
-      throw new DiarizeError(
-        "Clé OpenAI refusée (401/403). Vérifiez OPENAI_API_KEY dans les secrets Cursor.",
-        500,
-      );
-    }
-    if (res.status === 429) {
-      if (/insufficient_quota|billing/i.test(res.body)) {
-        throw new DiarizeError("Quota OpenAI épuisé. Vérifiez la facturation du compte OpenAI.", 500);
-      }
-      throw new DiarizeError("OpenAI saturé (429). Nouvel essai dans un instant.", 429, true);
-    }
-    if (res.status === 408 || res.status === 409 || res.status >= 500) {
-      throw new DiarizeError(`OpenAI momentanément indisponible (${res.status}).`, 503, true);
-    }
-    if (res.status === 413) {
-      throw new DiarizeError("Partie audio trop lourde pour OpenAI.", 503, true, "slow");
-    }
-    if (/invalid.?file|could not be decoded|unsupported|format|corrupted|too short/i.test(clipped)) {
-      throw new DiarizeError(
-        `Ce fichier ne semble pas être un audio lisible. Importez un WAV, MP3, M4A, AAC, ALAC, FLAC, OGG, CAF ou WEBM. Détail : ${clipped}`,
-        422,
-      );
-    }
-    throw new DiarizeError(`Échec diarisation OpenAI (${res.status}). ${clipped}`, 500);
-  }
-
+  const cancel = new AbortController();
+  const french = frenchText(key, wav, started + timeoutMs, cancel.signal);
+  french.catch(() => undefined);
   try {
-    return parseDiarizeResponse(JSON.parse(res.body) as DiarizeApiJson, durationSec);
-  } catch {
-    throw new DiarizeError("Réponse OpenAI illisible.", 503, true);
+    let res = await postDiarize(key, wav, opts.refs ?? [], timeoutMs);
+    if (res.status === 400 && opts.refs?.length && /known_speaker|reference/i.test(res.body)) {
+      const left = timeoutMs - (Date.now() - started);
+      if (left > 5_000) res = await postDiarize(key, wav, [], left);
+    }
+
+    checkOpenAiStatus(res);
+    const diarized = parseDiarizeResponse(readOpenAiJson(res.body), durationSec);
+    if (!diarized.segments.length) return diarized;
+
+    const text = await french;
+    if (!text) {
+      // No words heard by the French model: keep only diarized text that is French.
+      const kept = diarized.segments.filter((s) => looksFrench(s.text));
+      return { text: kept.map((s) => s.text).join(" "), segments: kept };
+    }
+    const segments = withFrenchText(diarized.segments, text);
+    return { text: segments.map((s) => s.text).join(" "), segments };
+  } finally {
+    cancel.abort();
   }
 }
 

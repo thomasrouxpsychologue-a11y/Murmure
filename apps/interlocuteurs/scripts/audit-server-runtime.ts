@@ -16,6 +16,9 @@ const ff = bundledFfmpegPath();
 
 let openAiCalls = 0;
 let openAiMode: "ok" | "500" | "429" | "401" | "slow" = "ok";
+let diarizeEnglish = false;
+let frenchFailures = 0;
+let frenchCalls = 0;
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (!String(input).includes("api.openai.com")) return realFetch(input, init);
@@ -23,17 +26,30 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const body = Buffer.from(init!.body as Uint8Array).toString("latin1");
   assert.ok(body.includes("RIFF"), "OpenAI receives WAV");
   assert.ok(!body.includes('name="prompt"'));
+  const isFrenchCall = body.includes('name="model"\r\n\r\ngpt-transcribe\r\n');
+  if (isFrenchCall) {
+    frenchCalls += 1;
+    assert.ok(body.includes('name="languages[]"\r\n\r\nfr\r\n'), "French text call asks for French");
+    assert.ok(!body.includes("known_speaker"));
+  } else {
+    assert.ok(body.includes('name="language"\r\n\r\nfr\r\n'), "diarization call asks for French");
+  }
+  if (isFrenchCall && frenchFailures > 0) {
+    frenchFailures -= 1;
+    return new Response("{}", { status: 500 });
+  }
   if (openAiMode === "500") return new Response("{}", { status: 500 });
   if (openAiMode === "429") return new Response('{"error":{"code":"rate_limit"}}', { status: 429 });
   if (openAiMode === "401") return new Response("{}", { status: 401 });
   if (openAiMode === "slow") {
     return new Promise((_, reject) => init!.signal!.addEventListener("abort", () => reject(new Error("aborted"))));
   }
+  if (isFrenchCall) return Response.json({ text: "Bonjour à tous. Merci pour la réunion.", languages: [{ code: "fr" }] });
   return Response.json({
     text: "bonjour",
     segments: [
-      { speaker: body.includes("known_speaker_names") ? "S1" : "A", text: "bonjour", start: 0.5, end: 4 },
-      { speaker: "B", text: "salut", start: 5, end: 9 },
+      { speaker: body.includes("known_speaker_names") ? "S1" : "A", text: diarizeEnglish ? "Hello everyone." : "Bonjour à tous.", start: 0.5, end: 4 },
+      { speaker: "B", text: diarizeEnglish ? "Thanks for the meeting." : "Merci pour la réunion.", start: 5, end: 9 },
     ],
   });
 }) as typeof fetch;
@@ -57,7 +73,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-27c");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-28a");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -194,9 +210,20 @@ async function main() {
     openAiMode = "slow";
     await assert.rejects(whisperTranscribeDiarized(new File([bytes], "m.mp3"), { timeoutMs: 200 }), (e: { code?: string }) => e.code === "slow");
     openAiMode = "ok";
-    assert.equal((await call({ ...base, phase: "part", chunkIndex: 0 })).status, 200);
+    frenchFailures = 2;
+    const noFrench = await call({ ...base, phase: "part", chunkIndex: 0 });
+    assert.equal(noFrench.status, 503, "no diarized fallback when the French text fails");
+    assert.equal(noFrench.json.retryable, true);
+    diarizeEnglish = true;
+    frenchFailures = 1;
+    const before = frenchCalls;
+    const fr = await call({ ...base, phase: "part", chunkIndex: 0 });
+    assert.equal(fr.status, 200);
+    assert.equal(frenchCalls - before, 2, "French text retried once");
+    assert.deepEqual(fr.json.raw.map((s: { text: string }) => s.text), ["Bonjour à tous.", "Merci pour la réunion."]);
+    diarizeEnglish = false;
     await call({ ...base, phase: "done" });
-    console.log("ok missing-slice repair and OpenAI failure mapping");
+    console.log("ok missing-slice repair, OpenAI failure mapping and French transcript");
 
     const junk = await call({ uploadId: `junk_${Date.now()}`, phase: "run", chunkTotal: 1, originalName: "x.mp3" }, new Blob([new Uint8Array(5000).fill(7)]));
     assert.equal(junk.status, 422);

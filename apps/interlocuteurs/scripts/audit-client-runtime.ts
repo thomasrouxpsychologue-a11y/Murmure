@@ -15,6 +15,7 @@ import { sniffAudioExt } from "../src/lib/audio-file";
 import { CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES, STAGE_SLICE_LIMIT, STAGE_TOTAL_BYTES } from "../src/lib/audio-limits";
 import { prepareClientWhisperParts } from "../src/lib/client-audio-chunk";
 import { stitchPieces } from "../src/lib/diarize-chunks";
+import { looksFrench, withFrenchText } from "../src/lib/french-transcript";
 import { GatewayError, readJsonResponse } from "../src/lib/http-json";
 import { isTransientNetworkError } from "../src/lib/transient-network";
 import { parseWavInfo } from "../src/lib/wav-split";
@@ -134,6 +135,22 @@ async function main() {
   ]).map((s) => s.text).join(" ");
   assert.equal(unmatched, "alpha beta gamma deux trois quatre cinq six");
   console.log("ok overlap stitching");
+
+  const french = "Est-ce que vous avez bien dormi cette semaine ? Oui, beaucoup mieux depuis mardi.";
+  const aligned = withFrenchText(
+    [
+      { speaker: "A", text: "Did you sleep well this week?", start: 0, end: 3 },
+      { speaker: "B", text: "Uh", start: 3.1, end: 3.2 },
+      { speaker: "B", text: "Yes, much better since Tuesday.", start: 3.5, end: 6 },
+    ],
+    french,
+  );
+  assert.deepEqual(aligned.map((s) => [s.speaker, s.text]), [
+    ["A", "Est-ce que vous avez bien dormi cette semaine ?"],
+    ["B", "Oui, beaucoup mieux depuis mardi."],
+  ]);
+  assert.ok(looksFrench(french) && !looksFrench("Did you sleep well this week?"));
+  console.log("ok French transcript on speaker turns");
 }
 
 main().catch((err) => {
