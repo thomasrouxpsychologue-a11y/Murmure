@@ -19,10 +19,21 @@ let openAiMode: "ok" | "500" | "429" | "401" | "slow" = "ok";
 let diarizeEnglish = false;
 let frenchFailures = 0;
 let frenchCalls = 0;
+let spokenEnglish = false;
+let translateFails = false;
+let translateCalls = 0;
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (!String(input).includes("api.openai.com")) return realFetch(input, init);
   openAiCalls += 1;
+  if (String(input).endsWith("/chat/completions")) {
+    translateCalls += 1;
+    if (translateFails) return new Response("{}", { status: 500 });
+    const req = JSON.parse(String(init!.body)) as { messages: { content: string }[] };
+    const { passages } = JSON.parse(req.messages[1]!.content) as { passages: string[] };
+    const out = passages.map((p) => (p === "Thanks for the meeting." ? "Merci pour la réunion." : p));
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ passages: out }) } }] });
+  }
   const body = Buffer.from(init!.body as Uint8Array).toString("latin1");
   assert.ok(body.includes("RIFF"), "OpenAI receives WAV");
   assert.ok(!body.includes('name="prompt"'));
@@ -44,7 +55,10 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (openAiMode === "slow") {
     return new Promise((_, reject) => init!.signal!.addEventListener("abort", () => reject(new Error("aborted"))));
   }
-  if (isFrenchCall) return Response.json({ text: "Bonjour à tous. Merci pour la réunion.", languages: [{ code: "fr" }] });
+  if (isFrenchCall) {
+    const second = spokenEnglish ? "Thanks for the meeting." : "Merci pour la réunion.";
+    return Response.json({ text: `Bonjour à tous. ${second}`, languages: [{ code: "fr" }] });
+  }
   return Response.json({
     text: "bonjour",
     segments: [
@@ -73,7 +87,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-28a");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-28b");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -214,6 +228,11 @@ async function main() {
     const noFrench = await call({ ...base, phase: "part", chunkIndex: 0 });
     assert.equal(noFrench.status, 503, "no diarized fallback when the French text fails");
     assert.equal(noFrench.json.retryable, true);
+    translateFails = true;
+    const noTranslation = await call({ ...base, phase: "part", chunkIndex: 0 });
+    assert.equal(noTranslation.status, 503, "no untranslated fallback");
+    translateFails = false;
+    spokenEnglish = true;
     diarizeEnglish = true;
     frenchFailures = 1;
     const before = frenchCalls;
@@ -221,7 +240,10 @@ async function main() {
     assert.equal(fr.status, 200);
     assert.equal(frenchCalls - before, 2, "French text retried once");
     assert.deepEqual(fr.json.raw.map((s: { text: string }) => s.text), ["Bonjour à tous.", "Merci pour la réunion."]);
+    assert.deepEqual(fr.json.raw.map((s: { start: number; end: number }) => [s.start, s.end]), [[0.5, 4], [5, 9]]);
+    assert.ok(translateCalls > 0);
     diarizeEnglish = false;
+    spokenEnglish = false;
     await call({ ...base, phase: "done" });
     console.log("ok missing-slice repair, OpenAI failure mapping and French transcript");
 

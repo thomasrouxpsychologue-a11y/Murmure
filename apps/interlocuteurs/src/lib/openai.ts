@@ -1,7 +1,8 @@
 import { OPENAI_CALL_TIMEOUT_MS, PCM_BYTES_PER_SEC } from "./audio-limits";
 import { DiarizeError } from "./diarize-error";
 import { needsOpenAiNormalize, normalizeToPcmWav16k } from "./ffmpeg-normalize";
-import { looksFrench, withFrenchText } from "./french-transcript";
+import { looksFrench, withFrenchText, type SentencePair } from "./french-transcript";
+import { passagesToFrench, transcriptToFrench } from "./translate-french";
 import { isSilentPcm, wavPcm, wrapPcm16k } from "./wav-split";
 
 const DIARIZE_FIELDS = {
@@ -199,9 +200,20 @@ async function frenchText(key: string, wav: Uint8Array, deadline: number, cancel
   }
 }
 
+/** Same segments, speakers and timing, with every text in French. */
+export async function segmentsToFrench<T extends { text: string }>(
+  key: string,
+  segments: T[],
+  deadline: number,
+): Promise<T[]> {
+  const spoken = segments.filter((s) => s.text?.trim());
+  const french = await passagesToFrench(key, spoken.map((s) => s.text.trim()), deadline);
+  return spoken.map((s, i) => ({ ...s, text: french[i]! }));
+}
+
 /**
  * Voice-based speaker diarization via gpt-4o-transcribe-diarize, with the
- * words taken from a parallel gpt-transcribe call in French.
+ * words taken from a parallel gpt-transcribe call and translated into French.
  * Always sends PCM WAV mono 16 kHz. Silence yields no segments.
  */
 export async function whisperTranscribeDiarized(
@@ -235,7 +247,12 @@ export async function whisperTranscribeDiarized(
     };
     cancel.signal.addEventListener("abort", release, { once: true });
   });
-  const french = delay.then(() => (cancel.signal.aborted ? "" : frenchText(key, wav, started + timeoutMs, cancel.signal)));
+  const deadline = started + timeoutMs;
+  const french = delay.then(async (): Promise<SentencePair[]> => {
+    if (cancel.signal.aborted) return [];
+    const text = await frenchText(key, wav, deadline, cancel.signal);
+    return text ? transcriptToFrench(key, text, deadline, cancel.signal) : [];
+  });
   french.catch(() => undefined);
   try {
     let res = await diarize;
@@ -249,13 +266,14 @@ export async function whisperTranscribeDiarized(
     if (!diarized.segments.length) return diarized;
 
     release();
-    const text = await french;
-    if (!text) {
+    const pairs = await french;
+    if (!pairs.length) {
       // No words heard by the French model: keep only diarized text that is French.
-      const kept = diarized.segments.filter((s) => looksFrench(s.text));
-      return { text: kept.map((s) => s.text).join(" "), segments: kept };
+      const segments = await segmentsToFrench(key, diarized.segments.filter((s) => looksFrench(s.text)), deadline);
+      return { text: segments.map((s) => s.text).join(" "), segments };
     }
-    const segments = withFrenchText(diarized.segments, text);
+    const source = pairs.map((p) => p.source).join(" ");
+    const segments = withFrenchText(diarized.segments, source, pairs);
     return { text: segments.map((s) => s.text).join(" "), segments };
   } finally {
     cancel.abort();

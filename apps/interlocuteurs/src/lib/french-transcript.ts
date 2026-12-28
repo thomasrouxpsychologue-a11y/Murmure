@@ -34,15 +34,42 @@ export function transcriptWords(text: string): string[] {
   return out;
 }
 
-/** Whether a text reads as French. */
-export function looksFrench(text: string): boolean {
+function languageCounts(text: string): { fr: number; en: number } {
   let fr = 0;
   let en = 0;
   for (const raw of text.toLowerCase().replace(/’/g, "'").split(/[^\p{L}']+/u)) {
     if (FRENCH.has(raw)) fr++;
     if (ENGLISH.has(raw)) en++;
   }
+  return { fr, en };
+}
+
+/** Whether a text reads as French. */
+export function looksFrench(text: string): boolean {
+  const { fr, en } = languageCounts(text);
   return fr > en;
+}
+
+/** Whether a passage still looks like another language after translation. */
+export function looksForeign(text: string): boolean {
+  if (/[^\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}]/u.test(text)) return true;
+  const { fr, en } = languageCounts(text);
+  return en >= 2 && en > fr;
+}
+
+/** Sentences of a transcript, each a run of whole words. */
+export function transcriptSentences(text: string): string[] {
+  const out: string[] = [];
+  let cur: string[] = [];
+  for (const w of transcriptWords(text)) {
+    cur.push(w);
+    if (/[.?!…。！？]["»”)]?$/.test(w) || cur.length >= 60) {
+      out.push(cur.join(" "));
+      cur = [];
+    }
+  }
+  if (cur.length) out.push(cur.join(" "));
+  return out;
 }
 
 const FILLER = /^(u+h+|u+m+|h+m+|m+h+m+|m+|a+h+|o+h+|e+u+h+|e+h+|yeah|ok|okay)$/;
@@ -82,11 +109,28 @@ function punctuation(word: string): number {
   return 0;
 }
 
+export type SentencePair = { source: string; french: string };
+
+/** Move cuts made on the source words onto the matching translated sentences. */
+function substitute(count: number, cuts: number[], pairs: SentencePair[]): { words: string[]; cuts: number[] } {
+  const words: string[] = [];
+  const map = new Array<number>(count + 1).fill(0);
+  let from = 0;
+  for (const p of pairs) {
+    const a = transcriptWords(p.source).length;
+    const b = transcriptWords(p.french);
+    for (let k = 0; k <= a; k++) map[from + k] = words.length + Math.round((k / Math.max(1, a)) * b.length);
+    words.push(...b);
+    from += a;
+  }
+  return { words, cuts: cuts.map((c) => map[c] ?? words.length) };
+}
+
 /**
  * Replace each segment's text with its share of `french`.
  * Shared words anchor the split; elsewhere the split follows speaking time.
  */
-export function withFrenchText(segments: DiarizedSegment[], french: string): DiarizedSegment[] {
+export function withFrenchText(segments: DiarizedSegment[], french: string, translated?: SentencePair[]): DiarizedSegment[] {
   const words = transcriptWords(french);
   if (!segments.length || !words.length) return [];
   const keys = words.map(keyOf);
@@ -164,9 +208,10 @@ export function withFrenchText(segments: DiarizedSegment[], french: string): Dia
   cuts.push(words.length);
   for (let t = turns.length - 1; t > 0 && turns[t]!.weight === 0; t--) cuts[t] = words.length;
 
+  const target = translated ? substitute(words.length, cuts, translated) : { words, cuts };
   const out: DiarizedSegment[] = [];
   turns.forEach((t, i) => {
-    const text = words.slice(cuts[i], cuts[i + 1]).join(" ");
+    const text = target.words.slice(target.cuts[i], target.cuts[i + 1]).join(" ");
     if (text) out.push({ ...t.seg, text });
   });
   return out;

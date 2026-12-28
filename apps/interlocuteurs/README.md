@@ -16,14 +16,15 @@
 - Un WAV PCM est réduit en 16 kHz mono tranche par tranche avant l’envoi ; dès qu’il dépasse une tranche il part en ADPCM 4 bits (8 Ko/s), ce qui divise les envois par quatre et permet 2 h d’enregistrement.
 - `phase=run` prépare l’audio par étapes de 20 à 40 min : ffmpeg décode une fenêtre et la stocke en ADPCM. Un WAV déjà en 16 kHz mono est lu directement.
 - `phase=part` décode une fenêtre d’au plus 45 s (chevauchement 2 s) en PCM 16 kHz et lance deux appels OpenAI en parallèle ; le résultat est mis en cache, donc un nouvel essai est sans risque.
-- Transcription en français : `gpt-4o-transcribe-diarize` (`language=fr`) fournit les locuteurs et les temps, `gpt-transcribe` (`languages[]=fr`) fournit le texte, réparti ensuite sur les tours de parole. Le modèle de diarisation rend souvent en anglais une vraie réunion en français. Aucun `prompt` n’est envoyé.
+- Transcription en français : `gpt-4o-transcribe-diarize` (`language=fr`) fournit les locuteurs et les temps, `gpt-transcribe` (`languages[]=fr`) fournit le texte, réparti ensuite sur les tours de parole. Le modèle de diarisation rend souvent en anglais une vraie réunion en français. Aucun `prompt` n’est envoyé aux modèles de transcription.
+- Tout passage dans une autre langue est traduit en français phrase par phrase (`gpt-5.4-mini`, `gpt-4.1-mini` en secours) avant d’être renvoyé. Les locuteurs et les temps restent les mêmes.
 - Les parties sont recollées mot à mot sur le chevauchement, sans répéter le texte commun.
 - Les erreurs passagères (réseau, 429, 5xx, pages HTML de passerelle) sont réessayées ; une partie trop lente est redécoupée.
 - `phase=done` libère l’import.
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-28a`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-28b`).
 
 | Secret | Rôle |
 |--------|------|

@@ -15,7 +15,7 @@ import { sniffAudioExt } from "../src/lib/audio-file";
 import { CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES, STAGE_SLICE_LIMIT, STAGE_TOTAL_BYTES } from "../src/lib/audio-limits";
 import { prepareClientWhisperParts } from "../src/lib/client-audio-chunk";
 import { stitchPieces } from "../src/lib/diarize-chunks";
-import { looksFrench, withFrenchText } from "../src/lib/french-transcript";
+import { looksForeign, looksFrench, transcriptSentences, withFrenchText } from "../src/lib/french-transcript";
 import { GatewayError, readJsonResponse } from "../src/lib/http-json";
 import { isTransientNetworkError } from "../src/lib/transient-network";
 import { parseWavInfo } from "../src/lib/wav-split";
@@ -150,6 +150,21 @@ async function main() {
     ["B", "Oui, beaucoup mieux depuis mardi."],
   ]);
   assert.ok(looksFrench(french) && !looksFrench("Did you sleep well this week?"));
+  const mixed = "Bonjour à tous. Thanks for coming with us today.";
+  const [s1, s2] = transcriptSentences(mixed);
+  assert.ok(!looksForeign(s1!) && looksForeign(s2!));
+  const translated = withFrenchText(
+    [
+      { speaker: "A", text: "Bonjour à tous.", start: 0, end: 2 },
+      { speaker: "B", text: "Thanks for coming with us today.", start: 2.5, end: 5 },
+    ],
+    mixed,
+    [{ source: s1!, french: s1! }, { source: s2!, french: "Merci d'être venus aujourd'hui." }],
+  );
+  assert.deepEqual(translated.map((s) => [s.speaker, s.text, s.start]), [
+    ["A", "Bonjour à tous.", 0],
+    ["B", "Merci d'être venus aujourd'hui.", 2.5],
+  ]);
   console.log("ok French transcript on speaker turns");
 }
 

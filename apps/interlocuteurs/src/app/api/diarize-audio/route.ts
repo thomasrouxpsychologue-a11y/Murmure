@@ -6,6 +6,8 @@ import { DiarizeError } from "../../../lib/diarize-error";
 import {
   hasOpenAiKey,
   rateLimit,
+  sanitizeApiKey,
+  segmentsToFrench,
   whisperTranscribeDiarized,
   type DiarizedSegment,
   type SpeakerReference,
@@ -165,6 +167,7 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
       method = out.method || "pyannote-whisperx";
       raw = out.segments.map((s) => ({ ...s, speaker: `${scope}:${s.speaker}` }));
       precision = true;
+      if (hasOpenAiKey()) raw = await segmentsToFrench(sanitizeApiKey(process.env.OPENAI_API_KEY), raw, Date.now() + 15_000);
     } catch (err) {
       if (!hasOpenAiKey()) throw err;
       console.warn("precision diarize failed, falling back to OpenAI", err instanceof Error ? err.message : err);
