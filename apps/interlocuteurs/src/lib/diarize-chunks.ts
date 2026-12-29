@@ -93,12 +93,27 @@ function isSlow(err: unknown): boolean {
   return err instanceof Error && err.name === "TimeoutError";
 }
 
-async function postOnce(fields: Record<string, string | number>, audio: File | null, timeoutMs: number): Promise<ApiResponse> {
+async function postOnce(
+  fields: Record<string, string | number>,
+  audio: File | null,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<ApiResponse> {
   const form = new FormData();
   for (const [k, v] of Object.entries(fields)) form.append(k, String(v));
   if (audio) form.append("audio", audio, audio.name);
-  const res = await apiFetch("/api/diarize-audio", { method: "POST", body: form, timeoutMs });
-  const json = await readJsonResponse<ApiResponse>(res, "Diarisation audio impossible");
+  const res = await apiFetch("/api/diarize-audio", { method: "POST", body: form, timeoutMs, signal });
+  const copy = res.status === 401 || res.status === 403 ? res.clone() : null;
+  let json: ApiResponse;
+  try {
+    json = await readJsonResponse<ApiResponse>(res, "Diarisation audio impossible");
+  } catch (err) {
+    if (err instanceof Error && isAuthSessionError(err)) {
+      const reason = await copy?.json().then((b: { reason?: unknown }) => b?.reason, () => undefined);
+      authStatus.set(err, `HTTP ${res.status}${typeof reason === "string" ? ` ${reason.slice(0, 30)}` : ""}`);
+    }
+    throw err;
+  }
   if (!res.ok) {
     throw new ApiError(
       json.error || json.detail || `Diarisation audio impossible (${res.status}).`,
@@ -110,47 +125,110 @@ async function postOnce(fields: Record<string, string | number>, audio: File | n
   return json;
 }
 
+const authStatus = new WeakMap<Error, string>();
+
+const STEP_NAMES: Record<string, string> = {
+  stage: "envoi",
+  run: "préparation",
+  part: "transcription",
+};
+
+/** Name the failing step and status, so a screenshot of the error identifies it. */
+export function describeFailure(err: unknown, fields: Record<string, string | number>, attempts: number): string {
+  const phase = String(fields.phase);
+  const step = STEP_NAMES[phase] ?? phase;
+  const where = phase === "run" ? step : `${step} ${Number(fields.chunkIndex ?? 0) + 1}/${fields.chunkTotal}`;
+  const status = statusOf(err);
+  const what = status
+    ? `HTTP ${status}${err instanceof ApiError && err.code ? ` ${err.code}` : ""}`
+    : isAuthSessionError(err)
+      ? ((err instanceof Error && authStatus.get(err)) || "session")
+      : err instanceof Error && err.name === "TimeoutError"
+        ? "délai dépassé"
+        : "réseau";
+  const tries = attempts > 1 ? `, ${attempts} essais` : "";
+  const message = err instanceof Error ? err.message : String(err);
+  return `${message} [${where} · ${what}${tries}]`;
+}
+
+function tagFailure(err: unknown, fields: Record<string, string | number>, attempts: number): unknown {
+  const message = describeFailure(err, fields, attempts);
+  if (!(err instanceof Error)) return new Error(message);
+  try {
+    err.message = message;
+  } catch {
+    return new Error(message);
+  }
+  return err.message === message ? err : new Error(message);
+}
+
+function untilAborted(wait: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return wait;
+  return new Promise((resolve) => {
+    const done = () => {
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    if (signal.aborted) return resolve();
+    signal.addEventListener("abort", done, { once: true });
+    void wait.then(done);
+  });
+}
+
 async function post(
   fields: Record<string, string | number>,
   audio: File | null,
   timeoutMs: number,
   onProgress?: (msg: string) => void,
-  opts: { maxAttempts?: number; stopOn?: (err: unknown, attempt: number) => boolean } = {},
+  opts: {
+    maxAttempts?: number;
+    stopOn?: (err: unknown, attempt: number) => boolean;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<ApiResponse> {
   const maxAttempts = opts.maxAttempts ?? 6;
   for (let attempt = 1; ; attempt++) {
+    if (opts.signal?.aborted) throw new DOMException("Import arrêté.", "AbortError");
     try {
-      return await postOnce(fields, audio, timeoutMs);
+      return await postOnce(fields, audio, timeoutMs, opts.signal);
     } catch (err) {
-      if (!retryable(err) || attempt >= maxAttempts || opts.stopOn?.(err, attempt)) throw err;
+      if (opts.signal?.aborted) throw err;
+      // Rate limits reset per minute, so wait those out longer.
+      const limit = statusOf(err) === 429 ? Math.max(maxAttempts, 10) : maxAttempts;
+      if (!retryable(err) || attempt >= limit || opts.stopOn?.(err, attempt)) {
+        throw tagFailure(err, fields, attempt);
+      }
       onProgress?.(
         isDocumentHidden()
           ? "Écran verrouillé — reprise au déverrouillage…"
-          : `Connexion instable — nouvel essai ${attempt + 1}/${maxAttempts}…`,
+          : `Connexion instable — nouvel essai ${attempt + 1}/${limit}…`,
       );
-      await backoff(attempt, statusOf(err) === 429 ? 3_000 : 700);
+      await untilAborted(backoff(attempt, statusOf(err) === 429 ? 3_000 : 700), opts.signal);
+      if (opts.signal?.aborted) throw err;
     }
   }
 }
 
 export { stitchPieces };
 
-async function mapPool<T>(items: T[], concurrency: number, fn: (item: T) => Promise<void>) {
+/** Run items in parallel; the first failure stops the others before it is thrown. */
+async function mapPool<T>(items: T[], concurrency: number, fn: (item: T) => Promise<void>, stop: AbortController) {
   let next = 0;
-  let failed = false;
+  let failure: { err: unknown } | null = null;
   await Promise.all(
     Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-      while (!failed && next < items.length) {
+      while (!failure && next < items.length) {
         const item = items[next++]!;
         try {
           await fn(item);
         } catch (err) {
-          failed = true;
-          throw err;
+          failure ??= { err };
+          stop.abort();
         }
       }
     }),
   );
+  if (failure) throw (failure as { err: unknown }).err;
 }
 
 export async function diarizeServerMp3Parts(opts: {
@@ -166,7 +244,11 @@ export async function diarizeServerMp3Parts(opts: {
   const uploadId = newUploadId();
   const total = opts.parts.length;
   if (!total) throw new Error("Aucun morceau audio à envoyer.");
-  const progress = opts.onProgress;
+  const stop = new AbortController();
+  const signal = stop.signal;
+  const progress = (msg: string) => {
+    if (!signal.aborted) opts.onProgress?.(msg);
+  };
   let engine = opts.engine;
   const base = () => ({
     uploadId,
@@ -178,7 +260,7 @@ export async function diarizeServerMp3Parts(opts: {
   const vocabulary = opts.options?.vocabulary?.join(", ") ?? "";
   const hints = { ...(speakerCount ? { speakerCount } : {}), ...(vocabulary ? { vocabulary } : {}) };
   const stage = (i: number) =>
-    post({ ...base(), phase: "stage", chunkIndex: i, chunkTotal: total }, opts.parts[i]!, STAGE_TIMEOUT_MS, progress);
+    post({ ...base(), phase: "stage", chunkIndex: i, chunkTotal: total }, opts.parts[i]!, STAGE_TIMEOUT_MS, progress, { signal });
 
   try {
     // Upload every slice, then prepare separately so each request stays short.
@@ -186,16 +268,16 @@ export async function diarizeServerMp3Parts(opts: {
     const uploadOne = async (i: number) => {
       await stage(i);
       sent += 1;
-      progress?.(`Envoi audio ${sent}/${total}…`);
+      progress(`Envoi audio ${sent}/${total}…`);
     };
-    progress?.(`Envoi audio 0/${total}…`);
+    progress(`Envoi audio 0/${total}…`);
     const indices = opts.parts.map((_, i) => i);
     if (total > 1) {
       await uploadOne(0);
-      await mapPool(indices.slice(1), isAppleWebKit() ? 1 : 3, uploadOne);
+      await mapPool(indices.slice(1), isAppleWebKit() ? 1 : 3, uploadOne, stop);
     }
 
-    progress?.("Conversion audio sur le serveur…");
+    progress("Conversion audio sur le serveur…");
     let prepared: ApiResponse | null = null;
     for (let repair = 0; repair < 4 && !prepared; repair++) {
       try {
@@ -204,7 +286,7 @@ export async function diarizeServerMp3Parts(opts: {
           total === 1 ? opts.parts[0]! : null,
           RUN_TIMEOUT_MS,
           progress,
-          { maxAttempts: 4 },
+          { maxAttempts: 4, signal },
         );
       } catch (err) {
         const missing = err instanceof ApiError ? err.code?.match(/^missing:(\d+)$/) : null;
@@ -215,20 +297,20 @@ export async function diarizeServerMp3Parts(opts: {
     // Long recordings are converted a few minutes per request.
     while (prepared && !prepared.prepared && prepared.prepareStep) {
       const minutes = Math.round((prepared.preparedSec ?? 0) / 60);
-      progress?.(`Conversion audio sur le serveur · ${minutes} min prêtes…`);
+      progress(`Conversion audio sur le serveur · ${minutes} min prêtes…`);
       const step = prepared.prepareStep;
       prepared = await post(
         { ...base(), phase: "run", chunkIndex: 0, chunkTotal: total, prepareStep: step },
         null,
         RUN_TIMEOUT_MS,
         progress,
-        { maxAttempts: 4 },
+        { maxAttempts: 4, signal },
       );
       if (!prepared.prepared && prepared.prepareStep === step) break;
     }
     const partCount = prepared?.partCount || 0;
     if (!prepared?.prepared || partCount < 1) {
-      throw new Error("Préparation audio incomplète. Réimportez le fichier.");
+      throw new Error("Préparation audio incomplète. Réimportez le fichier. [préparation · incomplète]");
     }
 
     const pieces: Piece[] = [];
@@ -249,12 +331,12 @@ export async function diarizeServerMp3Parts(opts: {
               (err instanceof ApiError && err.code === "fallback") || (canSplit && isSlow(err) && attempt >= 2);
             let data: ApiResponse;
             try {
-              data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn });
+              data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, signal });
             } catch (err) {
               if (!(err instanceof ApiError && err.code === "fallback")) throw err;
               engine = "openai";
-              progress?.("Précision indisponible — diarisation OpenAI (secours)…");
-              data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn });
+              progress("Précision indisponible — diarisation OpenAI (secours)…");
+              data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, signal });
             }
             local.push({ offset: data.offsetSec ?? 0, length: data.lengthSec ?? 0, raw: data.raw ?? [], voices: data.voices, windows: data.windows });
             method = data.method || method;
@@ -263,31 +345,32 @@ export async function diarizeServerMp3Parts(opts: {
           pieces.push(...local);
           break;
         } catch (err) {
+          if (signal.aborted) throw err;
           if (subTotal < 4 && isSlow(err)) {
             // One slow part is cut alone; later parts follow only if it keeps happening.
             if (subTotal === split) slowParts += 1;
             if (slowParts >= 2) split = Math.max(split, subTotal * 2);
-            progress?.(`Partie ${i + 1}/${partCount} trop lente — découpe plus fine…`);
+            progress(`Partie ${i + 1}/${partCount} trop lente — découpe plus fine…`);
             continue;
           }
           throw err;
         }
       }
       done += 1;
-      progress?.(`Diarisation ${done}/${partCount}…`);
+      progress(`Diarisation ${done}/${partCount}…`);
     };
 
-    progress?.(`Diarisation 0/${partCount}…`);
+    progress(`Diarisation 0/${partCount}…`);
     const order = Array.from({ length: partCount }, (_, i) => i);
     // The first parts run alone so later ones reuse the same speaker voices.
     const seed = Math.min(partCount, 2);
     for (const i of order.slice(0, seed)) await runPart(i);
-    await mapPool(order.slice(seed), isAppleWebKit() ? 2 : DIARIZE_PARALLEL, runPart);
+    await mapPool(order.slice(seed), isAppleWebKit() ? 2 : DIARIZE_PARALLEL, runPart, stop);
 
     const raw = assemblePieces(pieces, speakerCount);
     if (!raw.length) {
       throw new Error(
-        "Aucune parole détectée (fichier trop court, silence, ou séance trop bruitée). Réessayez avec un autre enregistrement.",
+        "Aucune parole détectée (fichier trop court, silence, ou séance trop bruitée). Réessayez avec un autre enregistrement. [assemblage · vide]",
       );
     }
     const result = buildDiarizationResult({ title: opts.title, createdAt, method, raw });
@@ -299,6 +382,7 @@ export async function diarizeServerMp3Parts(opts: {
       precision,
     };
   } finally {
+    stop.abort();
     void postOnce({ ...base(), phase: "done" }, null, 10_000).catch(() => undefined);
   }
 }

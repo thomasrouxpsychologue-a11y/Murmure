@@ -309,7 +309,7 @@ export async function whisperTranscribeDiarized(
   const timing = delay.then(() => (cancel.signal.aborted ? [] : wordTimes(key, wav, deadline, cancel.signal)));
   try {
     let res = await diarize;
-    if (res.status === 400 && opts.refs?.length && /known_speaker|reference/i.test(res.body)) {
+    if ((res.status === 400 || res.status === 422) && opts.refs?.length) {
       const left = deadline - Date.now();
       if (left > 5_000) res = await postDiarize(key, wav, [], left);
     }

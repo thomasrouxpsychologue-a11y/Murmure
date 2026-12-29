@@ -35,11 +35,11 @@ export const MAX_AUDIO_SECONDS = 2 * 60 * 60;
 /** Encoders pad the end of a file; a recording of exactly 2 h stays accepted. */
 export const MAX_AUDIO_TOLERANCE_SECONDS = 5;
 /** Seconds of audio one preparation step decodes. */
-export const PREPARE_STEP_SECONDS = 20 * 60;
+export const PREPARE_STEP_SECONDS = 5 * 60;
 /** A preparation request chains further steps only while under this time. */
-export const PREPARE_BUDGET_MS = 5_000;
+export const PREPARE_BUDGET_MS = 6_000;
 /** Most steps one preparation request chains. */
-export const PREPARE_MAX_STEPS = 2;
+export const PREPARE_MAX_STEPS = 8;
 /** Upper bound on prepared parts for MAX_AUDIO_SECONDS. */
 export const MAX_PREPARED_PARTS =
   Math.ceil(MAX_AUDIO_SECONDS / (SEGMENT_SECONDS - CHUNK_OVERLAP_SECONDS)) + 2;
