@@ -11,7 +11,7 @@ import type {
 export const SHORT_TURN_SEC = 1.2;
 
 /** Merge gap for Markdown turns only — timeline keeps atomic segments. */
-export const TURN_MERGE_GAP_SEC = 0.35;
+export const TURN_MERGE_GAP_SEC = 2;
 
 function speakerKey(raw: string): string {
   return (raw || "A").trim().toUpperCase() || "A";
@@ -21,7 +21,7 @@ function isHumanLabel(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
   if (/^\d+(?:_\d+)?:[A-Za-z0-9_-]+$/.test(trimmed)) return false;
-  if (/^[A-Z]$/.test(trimmed)) return false;
+  if (/^[A-Z]$/.test(trimmed) || /^S\d+$/.test(trimmed)) return false;
   if (/^SPEAKER[_\s]?\d+$/i.test(trimmed)) return false;
   return trimmed.length > 2;
 }
@@ -198,7 +198,9 @@ export function resultToTurns(
     if (
       last &&
       last.speakerId === seg.speakerId &&
-      seg.start - last.end <= TURN_MERGE_GAP_SEC
+      seg.start - last.end <= TURN_MERGE_GAP_SEC &&
+      // Another speaker still talking through the pause keeps the turns apart.
+      !result.segments.some((o) => o.speakerId !== seg.speakerId && o.start < seg.start && o.end > last.end)
     ) {
       last.text = `${last.text} ${seg.text}`.trim();
       last.end = Math.max(last.end, seg.end);

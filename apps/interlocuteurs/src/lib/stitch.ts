@@ -8,8 +8,9 @@
  */
 
 import type { RawDiarizedSegment } from "./diarization-types";
+import type { Voice } from "./link-speakers";
 
-export type Piece = { offset: number; length: number; raw: RawDiarizedSegment[] };
+export type Piece = { offset: number; length: number; raw: RawDiarizedSegment[]; voices?: Record<string, Voice> };
 
 type Seg = { speaker: string; start: number; end: number; confidence?: number; words: string[] };
 type Word = { seg: Seg; i: number; key: string; t: number };

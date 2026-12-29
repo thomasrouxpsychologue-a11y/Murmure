@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useRef, useState } from "react";
+import { MAX_SPEAKER_COUNT, MAX_VOCABULARY_CHARS } from "../lib/import-options";
 import { MURMURE_LIVE_URL } from "../lib/murmure-link";
 import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
 import { useDiarize, type Engine } from "../lib/use-diarize";
@@ -230,6 +231,43 @@ export function DiarizeApp({ surface }: Props) {
                 </div>
               </>
             ) : null}
+
+            <fieldset className="import-options" disabled={d.busy}>
+              <legend className="engine-legend">Options (facultatif)</legend>
+              <label className="import-option">
+                <span>Nombre de locuteurs</span>
+                <select
+                  id="speaker-count"
+                  value={d.speakerCount}
+                  onChange={(e) => d.setSpeakerCount(e.target.value)}
+                >
+                  <option value="">Automatique</option>
+                  {Array.from({ length: MAX_SPEAKER_COUNT }, (_, i) => (
+                    <option key={i + 1} value={String(i + 1)}>
+                      {i + 1}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="import-option import-option-wide">
+                <span>Vocabulaire : noms et mots fréquents</span>
+                <input
+                  id="vocabulary"
+                  type="text"
+                  value={d.vocabulary}
+                  maxLength={MAX_VOCABULARY_CHARS}
+                  placeholder="Ex. Camille, EMDR, supervision"
+                  autoComplete="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  enterKeyHint="done"
+                  onChange={(e) => d.setVocabulary(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") e.currentTarget.blur();
+                  }}
+                />
+              </label>
+            </fieldset>
 
             <div className="cta-row">
               {/*

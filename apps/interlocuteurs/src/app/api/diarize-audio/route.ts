@@ -12,6 +12,8 @@ import {
   type DiarizedSegment,
   type SpeakerReference,
 } from "../../../lib/openai";
+import { parseSpeakerCount, parseVocabulary } from "../../../lib/import-options";
+import type { Voice } from "../../../lib/link-speakers";
 import { hasPrecisionBackend, precisionDiarizeAudio } from "../../../lib/precision-client";
 import {
   STAGE_MAX_PARTS,
@@ -29,6 +31,7 @@ import {
   stageAudioChunk,
   subRange,
 } from "../../../lib/server-mp3-pipeline";
+import { voiceEmbeddings } from "../../../lib/voice-embedding";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -92,6 +95,7 @@ async function stabilizeSpeakers(
   pcm: Uint8Array,
   refs: SpeakerReference[],
   scope: string,
+  maxRefs: number,
 ): Promise<RawDiarizedSegment[]> {
   const known = new Set(refs.map((r) => r.name));
   const mapping = new Map<string, string>();
@@ -103,14 +107,14 @@ async function stabilizeSpeakers(
       continue;
     }
     let name: string | null = null;
-    if (count < 4) {
+    if (count < maxRefs) {
       const best = segments
         .filter((x) => x.speaker === s.speaker && x.start != null && x.end != null)
         .sort((a, b) => b.end! - b.start! - (a.end! - a.start!))[0];
       if (best && best.end! - best.start! >= 2.5) {
         const sample = pcmSlice(pcm, best.start!, Math.min(best.end!, best.start! + 6));
         if (sample.length >= 2.5 * PCM_BYTES_PER_SEC) {
-          name = await addSpeakerRef(sub, uploadId, sample);
+          name = await addSpeakerRef(sub, uploadId, sample, maxRefs);
           if (name) count += 1;
         }
       }
@@ -130,11 +134,13 @@ type PartPayload = {
   lengthSec: number;
   overlapSec: number;
   raw: RawDiarizedSegment[];
+  voices?: Record<string, Voice>;
   method: string;
   precision: boolean;
 };
 
 async function handlePart(form: FormData, viewerSub: string, uploadId: string, engine: string) {
+  const started = Date.now();
   const chunkIndex = int(form, "chunkIndex", NaN);
   const subTotal = int(form, "subTotal", 1);
   const subIndex = int(form, "subIndex", 0);
@@ -153,10 +159,12 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
   if (cached) return json(cached);
 
   const whole = await readPartPcm(viewerSub, uploadId, chunkIndex);
-  const range = subRange(whole.length, subIndex, subTotal);
+  const range = subRange(whole, subIndex, subTotal);
   const pcm = whole.subarray(range.start, range.end);
   const file = pcmToFile(pcm);
   const scope = `${chunkIndex}_${subIndex}`;
+  const speakerCount = parseSpeakerCount(str(form, "speakerCount"));
+  const vocabulary = parseVocabulary(str(form, "vocabulary"));
 
   let raw: RawDiarizedSegment[] = [];
   let method = "gpt-4o-transcribe-diarize";
@@ -176,9 +184,11 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
   }
   if (!precision) {
     const refs = await readSpeakerRefs(viewerSub, uploadId);
-    const { segments } = await whisperTranscribeDiarized(file, { refs });
-    raw = await stabilizeSpeakers(viewerSub, uploadId, segments, pcm, refs, scope);
+    const { segments } = await whisperTranscribeDiarized(file, { refs, vocabulary });
+    raw = await stabilizeSpeakers(viewerSub, uploadId, segments, pcm, refs, scope, Math.min(4, speakerCount ?? 4));
   }
+  const linkable = speakerCount !== 1 && (meta.partCount > 1 || subTotal > 1 || Boolean(speakerCount));
+  const voices = linkable && raw.length ? await voiceEmbeddings(pcm, raw, Math.max(2_000, started + 28_000 - Date.now())).catch(() => ({})) : {};
 
   const payload: PartPayload = {
     ok: true,
@@ -190,6 +200,7 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
     lengthSec: pcm.length / PCM_BYTES_PER_SEC,
     overlapSec: range.overlapSec,
     raw,
+    voices,
     method,
     precision,
   };

@@ -929,3 +929,64 @@ textarea {
     max-height: min(58vh, 22rem);
   }
 }
+
+.import-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.7rem 0.9rem;
+  min-width: 0;
+  margin: 0 0 1.1rem;
+  padding: 0;
+  border: none;
+  text-align: left;
+}
+
+.import-options:disabled {
+  opacity: 0.6;
+}
+
+.import-option {
+  display: grid;
+  gap: 0.3rem;
+  flex: 0 1 11rem;
+  min-width: 0;
+  font-size: 0.82rem;
+  color: rgba(243, 239, 228, 0.75);
+}
+
+.import-option-wide {
+  flex: 1 1 16rem;
+}
+
+.dropzone-mobile .import-option {
+  flex-basis: 100%;
+}
+
+/* 16px keeps iOS Safari from zooming into the field. */
+.import-option select,
+.import-option input {
+  width: 100%;
+  min-height: 2.6rem;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  padding: 0.5rem 0.7rem;
+  background: rgba(8, 14, 11, 0.45);
+  color: var(--paper);
+  font: inherit;
+  font-size: 16px;
+}
+
+.import-option option {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.import-option input::placeholder {
+  color: rgba(243, 239, 228, 0.4);
+}
+
+.import-option select:focus-visible,
+.import-option input:focus-visible {
+  outline: 2px solid var(--copper);
+  outline-offset: 1px;
+}

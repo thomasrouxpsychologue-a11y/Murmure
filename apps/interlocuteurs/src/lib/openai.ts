@@ -37,6 +37,7 @@ function buildAudioMultipart(
   bytes: Uint8Array,
   refs: SpeakerReference[],
   fields: Record<string, string> = DIARIZE_FIELDS,
+  keywords: string[] = [],
 ): { body: Buffer; contentType: string } {
   const boundary = `----InterlocuteursForm${Date.now().toString(16)}${Math.random().toString(16).slice(2, 8)}`;
   const parts: Buffer[] = [];
@@ -50,6 +51,7 @@ function buildAudioMultipart(
   parts.push(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
   push("\r\n");
   for (const [k, v] of Object.entries(fields)) field(k, v);
+  for (const k of keywords) field("keywords[]", k);
   for (const ref of refs) {
     field("known_speaker_names[]", ref.name);
     field(
@@ -118,8 +120,9 @@ async function postDiarize(
   timeoutMs: number,
   fields: Record<string, string> = DIARIZE_FIELDS,
   cancel?: AbortSignal,
+  keywords: string[] = [],
 ): Promise<{ status: number; body: string }> {
-  const { body, contentType } = buildAudioMultipart(bytes, refs, fields);
+  const { body, contentType } = buildAudioMultipart(bytes, refs, fields, keywords);
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   cancel?.addEventListener("abort", () => ac.abort(), { once: true });
@@ -184,9 +187,19 @@ function readOpenAiJson(body: string): DiarizeApiJson {
 }
 
 /** French words of one part, retried once in place when time allows. */
-async function frenchText(key: string, wav: Uint8Array, deadline: number, cancel: AbortSignal): Promise<string> {
+async function frenchText(
+  key: string,
+  wav: Uint8Array,
+  deadline: number,
+  cancel: AbortSignal,
+  keywords: string[],
+): Promise<string> {
+  const send = (hints: string[]) =>
+    postDiarize(key, wav, [], Math.max(1, deadline - Date.now()), FRENCH_TEXT_FIELDS, cancel, hints);
   const once = async () => {
-    const res = await postDiarize(key, wav, [], Math.max(1, deadline - Date.now()), FRENCH_TEXT_FIELDS, cancel);
+    let res = await send(keywords);
+    // Vocabulary is only a hint: never fail an import over it.
+    if (keywords.length && (res.status === 400 || res.status === 422)) res = await send([]);
     checkOpenAiStatus(res);
     return (readOpenAiJson(res.body).text ?? "").trim();
   };
@@ -218,7 +231,7 @@ export async function segmentsToFrench<T extends { text: string }>(
  */
 export async function whisperTranscribeDiarized(
   file: File,
-  opts: { refs?: SpeakerReference[]; timeoutMs?: number } = {},
+  opts: { refs?: SpeakerReference[]; timeoutMs?: number; vocabulary?: string[] } = {},
 ): Promise<{ text: string; segments: DiarizedSegment[] }> {
   const key = sanitizeApiKey(process.env.OPENAI_API_KEY);
   if (!key) throw new DiarizeError("OPENAI_API_KEY manquante.", 500);
@@ -250,7 +263,7 @@ export async function whisperTranscribeDiarized(
   const deadline = started + timeoutMs;
   const french = delay.then(async (): Promise<SentencePair[]> => {
     if (cancel.signal.aborted) return [];
-    const text = await frenchText(key, wav, deadline, cancel.signal);
+    const text = await frenchText(key, wav, deadline, cancel.signal, opts.vocabulary ?? []);
     return text ? transcriptToFrench(key, text, deadline, cancel.signal) : [];
   });
   french.catch(() => undefined);

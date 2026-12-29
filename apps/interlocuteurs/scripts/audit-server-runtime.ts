@@ -10,6 +10,8 @@ import { bundledFfmpegPath } from "../src/lib/ffmpeg-normalize";
 import { join } from "node:path";
 
 process.env.OPENAI_API_KEY = "stub-key";
+// The real model runs once, in the dedicated check below.
+process.env.VOICE_EMBEDDINGS = "off";
 Object.assign(process.env, { NODE_ENV: "production" });
 
 const ff = bundledFfmpegPath();
@@ -22,6 +24,9 @@ let frenchCalls = 0;
 let spokenEnglish = false;
 let translateFails = false;
 let translateCalls = 0;
+let keywordsSeen: string[] = [];
+let rejectKeywords = false;
+let refsSeen = 0;
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (!String(input).includes("api.openai.com")) return realFetch(input, init);
@@ -44,6 +49,14 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     assert.ok(!body.includes("known_speaker"));
   } else {
     assert.ok(body.includes('name="language"\r\n\r\nfr\r\n'), "diarization call asks for French");
+  }
+  const keywords = [...Buffer.from(init!.body as Uint8Array).toString("utf8").matchAll(/name="keywords\[\]"\r\n\r\n([^\r]*)\r\n/g)].map((m) => m[1]!);
+  if (isFrenchCall) {
+    keywordsSeen = keywords;
+    if (rejectKeywords && keywords.length) return new Response('{"error":{"code":"invalid_value"}}', { status: 400 });
+  } else {
+    assert.equal(keywords.length, 0, "no keywords on the diarization call");
+    refsSeen = body.split('name="known_speaker_names[]"').length - 1;
   }
   if (isFrenchCall && frenchFailures > 0) {
     frenchFailures -= 1;
@@ -87,7 +100,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-28b");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-29a");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -156,6 +169,43 @@ async function main() {
       assert.equal((await call({ ...base, phase: "part", chunkIndex: 0 })).status, 410);
       console.log(`ok ${name}: ${prep.parts.length} slice(s) → ${run.json.partCount} parts`);
     }
+
+    // Cuts land in pauses without adding parts; options reach the right call.
+    const { wrapPcm16k } = await import("../src/lib/wav-split");
+    const { planParts, subRange } = await import("../src/lib/server-mp3-pipeline");
+    const pauses = [30, 70];
+    const pcm = new Int16Array(100 * 16000);
+    for (let i = 0; i < pcm.length; i++) {
+      const t = i / 16000;
+      pcm[i] = pauses.some((p) => Math.abs(t - p) < 0.4) ? 0 : Math.round(8000 * Math.sin((2 * Math.PI * 220 * i) / 16000));
+    }
+    const wav = wrapPcm16k(new Uint8Array(pcm.buffer));
+    const inner = subRange(new Uint8Array(pcm.buffer, 20 * 32000, 24 * 32000), 1, 2);
+    assert.ok(Math.abs(20 + inner.start / 32000 + inner.overlapSec / 2 - 30) < 0.4, "sub-split in a pause");
+    for (const direct of [true, false]) {
+      const up: { parts: File[]; uploadName: string } = direct
+        ? { parts: Array.from({ length: Math.ceil(wav.length / 400_000) }, (_, i) => new File([wav.subarray(i * 400_000, (i + 1) * 400_000) as BlobPart], "p.wav")), uploadName: "p.wav" }
+        : await prepareClientWhisperParts(new File([wav as BlobPart], "p.wav"), "p.wav");
+      const ob = { uploadId: `opt_${Date.now()}_${direct}`, engine: "openai", originalName: up.uploadName, chunkTotal: up.parts.length, speakerCount: 2, vocabulary: "Thévenet, EMDR" };
+      for (let i = 0; i < up.parts.length; i++) await call({ ...ob, phase: "stage", chunkIndex: i }, up.parts[i]);
+      const run = await call({ ...ob, phase: "run", chunkIndex: 0 });
+      assert.equal(run.json.partCount, planParts(pcm.length).length);
+      run.json.partStartsSec.slice(1).forEach((st: number, i: number) => assert.ok(Math.abs(st + 1 - pauses[i]!) < 0.4, `cut at ${st + 1}`));
+      if (!direct) delete process.env.VOICE_EMBEDDINGS;
+      const first = await call({ ...ob, phase: "part", chunkIndex: 0 });
+      process.env.VOICE_EMBEDDINGS = "off";
+      assert.equal(first.status, 200, JSON.stringify(first.json));
+      assert.deepEqual(keywordsSeen, ["Thévenet", "EMDR"]);
+      if (!direct) assert.equal(first.json.voices.S1.vec.length, 256, "voice embedding computed");
+      assert.ok(first.json.lengthSec <= 45);
+      rejectKeywords = true;
+      const second = await call({ ...ob, phase: "part", chunkIndex: 1 });
+      rejectKeywords = false;
+      assert.equal(second.status, 200, "rejected vocabulary does not fail the import");
+      assert.equal(refsSeen, 2);
+      await call({ ...ob, phase: "done" });
+    }
+    console.log("ok cuts in pauses, voice embeddings, vocabulary keywords");
 
     // Session-length input: preparation advances in bounded, idempotent steps.
     const { PREPARE_MAX_STEPS, PREPARE_STEP_SECONDS, SEGMENT_SECONDS, STAGE_TOTAL_BYTES } = await import("../src/lib/audio-limits");

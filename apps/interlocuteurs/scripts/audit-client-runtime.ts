@@ -14,9 +14,13 @@ import { AuthSessionError, signInPath } from "../src/lib/api-fetch";
 import { sniffAudioExt } from "../src/lib/audio-file";
 import { CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES, STAGE_SLICE_LIMIT, STAGE_TOTAL_BYTES } from "../src/lib/audio-limits";
 import { prepareClientWhisperParts } from "../src/lib/client-audio-chunk";
+import { buildDiarizationResult, resultToTurns } from "../src/lib/diarization-build";
 import { stitchPieces } from "../src/lib/diarize-chunks";
+import { parseSpeakerCount, parseVocabulary } from "../src/lib/import-options";
+import { linkSpeakers } from "../src/lib/link-speakers";
 import { looksForeign, looksFrench, transcriptSentences, withFrenchText } from "../src/lib/french-transcript";
 import { GatewayError, readJsonResponse } from "../src/lib/http-json";
+import type { Piece } from "../src/lib/stitch";
 import { isTransientNetworkError } from "../src/lib/transient-network";
 import { parseWavInfo } from "../src/lib/wav-split";
 
@@ -166,6 +170,44 @@ async function main() {
     ["B", "Merci d'être venus aujourd'hui.", 2.5],
   ]);
   console.log("ok French transcript on speaker turns");
+
+  const voice = (...v: number[]) => {
+    const n = Math.hypot(...v);
+    return { vec: v.map((x) => x / n) };
+  };
+  const pieces: Piece[] = [
+    { offset: 0, length: 40, raw: [{ speaker: "S1", text: "un", start: 0, end: 15 }, { speaker: "S2", text: "deux", start: 16, end: 30 }], voices: { S1: voice(1, 0.1, 0), S2: voice(0, 1, 0.1) } },
+    { offset: 38, length: 40, raw: [{ speaker: "1_0:A", text: "trois", start: 3, end: 15 }, { speaker: "1_0:B", text: "quatre", start: 16, end: 30 }, { speaker: "1_0:C", text: "oui", start: 31, end: 31.3 }], voices: { "1_0:A": voice(0.1, 1, 0), "1_0:B": voice(1, 0, 0.1) } },
+    { offset: 76, length: 40, raw: [{ speaker: "2_0:A", text: "cinq", start: 3, end: 20 }], voices: { "2_0:A": voice(0, 0.1, 1) } },
+  ];
+  const labels = (count?: number) => linkSpeakers(pieces, count).flatMap((p) => p.raw.map((r) => r.speaker));
+  const auto = labels();
+  assert.deepEqual(auto.slice(0, 4), ["S1", "S2", "S2", "S1"]);
+  assert.equal(new Set(auto).size, 3);
+  assert.equal(new Set(labels(2)).size, 2);
+  assert.equal(new Set(labels(1)).size, 1);
+  const bare = pieces.map((p) => ({ ...p, voices: undefined }));
+  assert.equal(new Set(linkSpeakers(bare, 2).flatMap((p) => p.raw.map((r) => r.speaker))).size, 2);
+  assert.equal(buildDiarizationResult({ title: "t", method: "m", raw: [{ speaker: "S10", text: "x", start: 0, end: 1 }] }).speakers[0]!.label, "Locuteur 1");
+  console.log("ok voices linked across parts, speaker count honoured");
+
+  const turns = resultToTurns(buildDiarizationResult({ title: "t", method: "m", raw: [
+    { speaker: "S1", text: "un", start: 0, end: 2 },
+    { speaker: "S1", text: "deux", start: 3.5, end: 5 },
+    { speaker: "S2", text: "trois", start: 5.1, end: 6 },
+    { speaker: "S1", text: "quatre", start: 6.1, end: 7 },
+    { speaker: "S1", text: "cinq", start: 12, end: 13 },
+  ] }));
+  assert.deepEqual(turns.map((t) => t.text), ["un deux", "trois", "quatre", "cinq"]);
+  console.log("ok same-speaker turns merged over short pauses");
+
+  assert.equal(parseSpeakerCount("2"), 2);
+  assert.equal(parseSpeakerCount(""), undefined);
+  assert.equal(parseSpeakerCount("99"), undefined);
+  assert.deepEqual(parseVocabulary(" Jean-Marc Thévenet, EMDR;emdr\n<a>b> , -- "), ["Jean-Marc Thévenet", "EMDR", "a b"]);
+  assert.match(app, /id="speaker-count"/);
+  assert.match(app, /id="vocabulary"/);
+  console.log("ok optional speaker count and vocabulary");
 }
 
 main().catch((err) => {

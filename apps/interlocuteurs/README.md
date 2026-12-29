@@ -18,13 +18,16 @@
 - `phase=part` décode une fenêtre d’au plus 45 s (chevauchement 2 s) en PCM 16 kHz et lance deux appels OpenAI en parallèle ; le résultat est mis en cache, donc un nouvel essai est sans risque.
 - Transcription en français : `gpt-4o-transcribe-diarize` (`language=fr`) fournit les locuteurs et les temps, `gpt-transcribe` (`languages[]=fr`) fournit le texte, réparti ensuite sur les tours de parole. Le modèle de diarisation rend souvent en anglais une vraie réunion en français. Aucun `prompt` n’est envoyé aux modèles de transcription.
 - Tout passage dans une autre langue est traduit en français phrase par phrase (`gpt-5.4-mini`, `gpt-4.1-mini` en secours) avant d’être renvoyé. Les locuteurs et les temps restent les mêmes.
-- Les parties sont recollées mot à mot sur le chevauchement, sans répéter le texte commun.
-- Les erreurs passagères (réseau, 429, 5xx, pages HTML de passerelle) sont réessayées ; une partie trop lente est redécoupée.
+- Les coupes entre parties sont placées dans un silence proche, sans ajouter de partie.
+- Chaque voix reçoit une empreinte vocale calculée sur le serveur (modèle WeSpeaker, voir `models/README.md`). Une fois toutes les parties transcrites, les voix sont regroupées pour garder les mêmes locuteurs sur tout l’import. Si le modèle est indisponible ou désactivé (`VOICE_EMBEDDINGS=off`), les étiquettes d’OpenAI sont conservées.
+- Les parties sont recollées mot à mot sur le chevauchement, sans répéter le texte commun. Deux tours consécutifs du même locuteur séparés de 2 s au plus sont réunis.
+- Options facultatives : nombre de locuteurs (1 à 10) et vocabulaire, envoyé à `gpt-transcribe` par `keywords[]`.
+- Les erreurs passagères (réseau, 429, 5xx, pages HTML de passerelle) sont réessayées ; une partie trop lente est redécoupée, et les suivantes aussi si cela se répète.
 - `phase=done` libère l’import.
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-28b`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-29a`).
 
 | Secret | Rôle |
 |--------|------|
