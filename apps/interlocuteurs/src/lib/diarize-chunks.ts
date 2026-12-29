@@ -17,6 +17,7 @@ import { turnsToMarkdown } from "./diarize-md";
 import { GatewayError, readJsonResponse } from "./http-json";
 import type { ImportOptions } from "./import-options";
 import type { Voice } from "./link-speakers";
+import { guessAudioSeconds, ImportEta, SEED_PARTS } from "./import-eta";
 import { stitchPieces, type Piece } from "./stitch";
 import { assemblePieces, type VoiceWindow } from "./turn-refinement";
 import { backoff, isDocumentHidden, isRetryableStatus, isTransientNetworkError } from "./transient-network";
@@ -38,6 +39,7 @@ type ApiResponse = {
   prepareStep?: number;
   preparedSec?: number;
   partCount?: number;
+  durationSec?: number;
   partStartsSec?: number[];
   overlapSec?: number;
   offsetSec?: number;
@@ -236,6 +238,7 @@ export async function diarizeServerMp3Parts(opts: {
   title: string;
   engine: DiarizeEngine;
   onProgress?: (msg: string) => void;
+  onRemaining?: (ms: number | null) => void;
   originalName?: string;
   originalMime?: string;
   options?: ImportOptions;
@@ -262,21 +265,33 @@ export async function diarizeServerMp3Parts(opts: {
   const stage = (i: number) =>
     post({ ...base(), phase: "stage", chunkIndex: i, chunkTotal: total }, opts.parts[i]!, STAGE_TIMEOUT_MS, progress, { signal });
 
+  const uploadParallel = isAppleWebKit() ? 1 : 3;
+  const partParallel = isAppleWebKit() ? 2 : DIARIZE_PARALLEL;
+  const head = new Uint8Array(await opts.parts[0]!.arrayBuffer());
+  const size = opts.parts.reduce((n, p) => n + p.size, 0);
+  const eta = new ImportEta(total, guessAudioSeconds(head, size), uploadParallel, partParallel);
+  const report = () => {
+    if (!signal.aborted) opts.onRemaining?.(eta.remainingMs() || null);
+  };
+
   try {
     // Upload every slice, then prepare separately so each request stays short.
     let sent = 0;
     const uploadOne = async (i: number) => {
       await stage(i);
       sent += 1;
+      eta.sliceDone();
       progress(`Envoi audio ${sent}/${total}…`);
+      report();
     };
     progress(`Envoi audio 0/${total}…`);
     const indices = opts.parts.map((_, i) => i);
     if (total > 1) {
       await uploadOne(0);
-      await mapPool(indices.slice(1), isAppleWebKit() ? 1 : 3, uploadOne, stop);
+      await mapPool(indices.slice(1), uploadParallel, uploadOne, stop);
     }
 
+    eta.startPrepare();
     progress("Conversion audio sur le serveur…");
     let prepared: ApiResponse | null = null;
     for (let repair = 0; repair < 4 && !prepared; repair++) {
@@ -296,6 +311,8 @@ export async function diarizeServerMp3Parts(opts: {
     }
     // Long recordings are converted a few minutes per request.
     while (prepared && !prepared.prepared && prepared.prepareStep) {
+      eta.prepareStepDone(prepared.preparedSec ?? 0);
+      report();
       const minutes = Math.round((prepared.preparedSec ?? 0) / 60);
       progress(`Conversion audio sur le serveur · ${minutes} min prêtes…`);
       const step = prepared.prepareStep;
@@ -313,6 +330,9 @@ export async function diarizeServerMp3Parts(opts: {
       throw new Error("Préparation audio incomplète. Réimportez le fichier. [préparation · incomplète]");
     }
 
+    eta.startTranscribe(partCount, prepared.durationSec ?? 0);
+    report();
+
     const pieces: Piece[] = [];
     let method = "gpt-4o-transcribe-diarize";
     let precision = false;
@@ -321,6 +341,7 @@ export async function diarizeServerMp3Parts(opts: {
     let slowParts = 0;
 
     const runPart = async (i: number) => {
+      eta.partStarted(i);
       for (let subTotal = split; ; subTotal *= 2) {
         const local: Piece[] = [];
         try {
@@ -357,15 +378,17 @@ export async function diarizeServerMp3Parts(opts: {
         }
       }
       done += 1;
+      eta.partDone(i);
       progress(`Diarisation ${done}/${partCount}…`);
+      report();
     };
 
     progress(`Diarisation 0/${partCount}…`);
     const order = Array.from({ length: partCount }, (_, i) => i);
     // The first parts run alone so later ones reuse the same speaker voices.
-    const seed = Math.min(partCount, 2);
+    const seed = Math.min(partCount, SEED_PARTS);
     for (const i of order.slice(0, seed)) await runPart(i);
-    await mapPool(order.slice(seed), isAppleWebKit() ? 2 : DIARIZE_PARALLEL, runPart, stop);
+    await mapPool(order.slice(seed), partParallel, runPart, stop);
 
     const raw = assemblePieces(pieces, speakerCount);
     if (!raw.length) {
@@ -393,6 +416,7 @@ export async function diarizePartsParallel(opts: {
   engine: DiarizeEngine;
   onProgress?: (msg: string) => void;
   options?: ImportOptions;
+  onRemaining?: (ms: number | null) => void;
 }) {
   let parts = opts.gateway.parts;
   for (const size of [CHUNK_RETRY_BYTES, MIN_UPLOAD_BYTES, 0]) {
@@ -403,11 +427,13 @@ export async function diarizePartsParallel(opts: {
         engine: opts.engine,
         onProgress: opts.onProgress,
         options: opts.options,
+        onRemaining: opts.onRemaining,
         originalName: opts.gateway.uploadName,
         originalMime: opts.gateway.uploadMime,
       });
     } catch (err) {
       if (statusOf(err) !== 413 || !size) throw err;
+      opts.onRemaining?.(null);
       opts.onProgress?.("Envoi refusé (413) — nouvel essai avec des morceaux plus petits…");
       parts = await resliceParts(parts, size);
     }

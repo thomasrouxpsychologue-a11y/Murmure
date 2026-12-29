@@ -23,6 +23,7 @@ import { withTimedText } from "../src/lib/word-timing";
 import { looksForeign, looksFrench, transcriptSentences, withFrenchText } from "../src/lib/french-transcript";
 import { GatewayError, readJsonResponse } from "../src/lib/http-json";
 import type { Piece } from "../src/lib/stitch";
+import { formatRemaining, guessAudioSeconds, ImportEta } from "../src/lib/import-eta";
 import { isTransientNetworkError } from "../src/lib/transient-network";
 import { parseWavInfo } from "../src/lib/wav-split";
 
@@ -78,6 +79,7 @@ async function main() {
         for (const p of r.parts) assert.ok(p.size <= CLIENT_UPLOAD_BYTES && p.size < GATEWAY_MAX_BYTES);
         const joined = Buffer.from(await new Blob(r.parts).arrayBuffer());
         assert.ok(joined.equals(bytes), `${name} round trip`);
+        if (name === "a.mp3") assert.ok(Math.abs(guessAudioSeconds(bytes, bytes.length) - 20) < 2);
       }
       console.log(`ok ${name}: ${Math.ceil(bytes.length / CLIENT_UPLOAD_BYTES)} slice(s)`);
     }
@@ -94,6 +96,7 @@ async function main() {
       assert.ok(decodeAdpcm(joined.subarray(ADPCM_HEADER_BYTES)).length >= samples * 2);
       const sec = samples / 16000;
       assert.ok(Math.abs(sec - 30) < 0.05, `${codec} duration ${sec}`);
+      assert.ok(Math.abs(guessAudioSeconds(joined, joined.length) - 30) < 0.05);
       for (const p of r.parts) assert.ok(p.size <= CLIENT_UPLOAD_BYTES);
       console.log(`ok wav ${codec} ${rate}Hz ${ch}ch → 16 kHz mono ADPCM ${sec.toFixed(2)}s in ${r.parts.length} slices`);
     }
@@ -301,6 +304,33 @@ async function main() {
   assert.deepEqual([messages.length, seen.length], after, "nothing runs after a failed import");
   globalThis.fetch = realFetch;
   console.log("ok a failed import stops its other requests and names the step");
+
+  const eta = new ImportEta(4, 180, 1, 2, 0);
+  assert.equal(eta.remainingMs(0), null, "no estimate before the first request");
+  eta.sliceDone();
+  const first = eta.remainingMs(1_000)!;
+  assert.ok(first > 3_000, "estimate covers the later phases");
+  eta.startPrepare(4_000);
+  eta.prepareStepDone(90, 5_000);
+  assert.ok(eta.remainingMs(5_000)! > 0);
+  eta.startTranscribe(4, 180, 6_000);
+  const finish = (i: number, at: number) => eta.partDone(i, at);
+  eta.partStarted(0, 6_000);
+  finish(0, 16_000);
+  assert.equal(eta.remainingMs(16_000), 20_000);
+  eta.partStarted(1, 16_000);
+  finish(1, 26_000);
+  assert.equal(eta.remainingMs(26_000), 10_000);
+  eta.partStarted(2, 26_000);
+  eta.partStarted(3, 26_000);
+  finish(2, 34_000);
+  assert.ok(eta.remainingMs(34_000)! < 2_000, "a part already running is nearly done");
+  finish(3, 36_000);
+  assert.equal(eta.remainingMs(36_000), 0);
+  assert.equal(formatRemaining(12_000), "environ 15 s restantes");
+  assert.equal(formatRemaining(58_000), "environ 1 min restante");
+  assert.equal(formatRemaining(150_000), "environ 3 min restantes");
+  console.log("ok remaining-time estimate");
 }
 
 main().catch((err) => {

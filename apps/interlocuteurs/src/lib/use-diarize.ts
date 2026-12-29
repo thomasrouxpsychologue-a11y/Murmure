@@ -89,6 +89,7 @@ export function useDiarize(
   const lockOpenAi = Boolean(opts.lockOpenAi);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [remainingMs, setRemainingMs] = useState<number | null>(null);
   const [title, setTitle] = useState("Diarisation");
   const [result, setResult] = useState<DiarizationResult | null>(null);
   const [meta, setMeta] = useState<string | null>(null);
@@ -232,6 +233,7 @@ export function useDiarize(
   const runDiarize = useCallback<RunDiarizeFn>(
     async (file, optsRun) => {
       setBusy(true);
+      setRemainingMs(null);
       if (!optsRun?.gatewayPrepared) {
         setStatusMsg(null);
       }
@@ -317,6 +319,7 @@ export function useDiarize(
           engine: effectiveEngine,
           onProgress: setStatusMsg,
           options: { speakerCount: parseSpeakerCount(speakerCount), vocabulary: parseVocabulary(vocabulary) },
+          onRemaining: setRemainingMs,
         });
 
         pendingRetryRef.current = null;
@@ -368,6 +371,7 @@ export function useDiarize(
         }
       } finally {
         void wakeLock?.release().catch(() => undefined);
+        setRemainingMs(null);
         setBusy(false);
       }
     },
@@ -445,6 +449,7 @@ export function useDiarize(
   return {
     busy,
     statusMsg,
+    remainingMs,
     title,
     setTitle,
     result,

@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRef, useState } from "react";
 import { MAX_SPEAKER_COUNT, MAX_VOCABULARY_CHARS } from "../lib/import-options";
+import { formatRemaining } from "../lib/import-eta";
 import { MURMURE_LIVE_URL } from "../lib/murmure-link";
 import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
 import { useDiarize, type Engine } from "../lib/use-diarize";
@@ -314,6 +315,9 @@ export function DiarizeApp({ surface }: Props) {
                 role="status"
               >
                 {d.statusMsg}
+                {d.busy && d.remainingMs ? (
+                  <span className="remaining-time">· {formatRemaining(d.remainingMs)}</span>
+                ) : null}
               </p>
             ) : null}
             {d.authSessionLost ? (
