@@ -43,6 +43,7 @@ async function request(
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), Math.max(1, deadline - Date.now()));
   const stop = () => ac.abort();
+  if (cancel?.aborted) stop();
   cancel?.addEventListener("abort", stop, { once: true });
   let status: number;
   let body: string;
@@ -98,16 +99,14 @@ async function request(
   throw new DiarizeError("Traduction en français illisible.", 503, true);
 }
 
-/** Each passage in French, in the same order. */
-export async function passagesToFrench(
+async function translate(
   key: string,
   passages: string[],
   deadline: number,
-  cancel?: AbortSignal,
+  cancel: AbortSignal | undefined,
+  models: (typeof MODELS)[number][] = [...MODELS],
 ): Promise<string[]> {
-  if (!passages.length) return [];
   let failure: DiarizeError = new DiarizeError("Aucun modèle OpenAI disponible pour la traduction en français.", 500);
-  let models: (typeof MODELS)[number][] = [...MODELS];
   for (let attempt = 0; attempt < 2 && models.length; attempt++) {
     if (attempt > 0) {
       if (cancel?.aborted || deadline - Date.now() < 6_000) break;
@@ -123,14 +122,34 @@ export async function passagesToFrench(
         out = await request(key, passages, models[0]!, deadline, cancel);
         if (!out) break;
       }
-      if (!out.some(looksForeign)) return out;
-      failure = new DiarizeError("La traduction en français est incomplète. Nouvel essai dans un instant.", 503, true);
+      return out;
     } catch (err) {
       if (!(err instanceof DiarizeError) || !err.retryable) throw err;
       failure = err;
     }
   }
   throw failure;
+}
+
+/**
+ * Each passage in French, in the same order.
+ * A passage that still looks foreign is translated once more by the other
+ * model. The word check cannot tell every title or loanword from foreign
+ * speech, so that second answer is final and the check never fails an import.
+ */
+export async function passagesToFrench(
+  key: string,
+  passages: string[],
+  deadline: number,
+  cancel?: AbortSignal,
+): Promise<string[]> {
+  if (!passages.length) return [];
+  const out = await translate(key, passages, deadline, cancel);
+  const doubtful = out.map((_, i) => i).filter((i) => looksForeign(out[i]!));
+  if (!doubtful.length) return out;
+  const again = await translate(key, doubtful.map((i) => out[i]!), deadline, cancel, [...MODELS].reverse());
+  doubtful.forEach((i, k) => (out[i] = again[k]!));
+  return out;
 }
 
 /** A transcript cut into sentences, each with its French version. */

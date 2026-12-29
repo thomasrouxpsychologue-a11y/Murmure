@@ -159,6 +159,15 @@ async function main() {
   const mixed = "Bonjour à tous. Thanks for coming with us today.";
   const [s1, s2] = transcriptSentences(mixed);
   assert.ok(!looksForeign(s1!) && looksForeign(s2!));
+  for (const t of [
+    "Game of Thrones, tu mets Game of Thrones, genre l'épisode qui va sortir là.",
+    "Tu regardes The Lord of the Rings ce soir.",
+    "On a fait un call to action pour le kick-off.",
+    "Je regarde 鬼滅の刃 en ce moment.",
+  ]) assert.ok(!looksForeign(t), `foreign title inside French: ${t}`);
+  for (const t of ["But I didn't watch it.", "I think we should talk about Game of Thrones today.", "今日は会議に来てくれてありがとう。"]) {
+    assert.ok(looksForeign(t), `foreign sentence: ${t}`);
+  }
   const translated = withFrenchText(
     [
       { speaker: "A", text: "Bonjour à tous.", start: 0, end: 2 },

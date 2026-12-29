@@ -138,6 +138,7 @@ async function postDiarize(
   const { body, contentType } = buildAudioMultipart(bytes, refs, fields, keywords);
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
+  if (cancel?.aborted) ac.abort();
   cancel?.addEventListener("abort", () => ac.abort(), { once: true });
   try {
     const res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
@@ -274,6 +275,9 @@ export async function whisperTranscribeDiarized(
   const key = sanitizeApiKey(process.env.OPENAI_API_KEY);
   if (!key) throw new DiarizeError("OPENAI_API_KEY manquante.", 500);
 
+  const timeoutMs = opts.timeoutMs ?? OPENAI_CALL_TIMEOUT_MS;
+  const started = Date.now();
+  const deadline = started + timeoutMs;
   let bytes: Uint8Array = new Uint8Array(await file.arrayBuffer());
   if (!bytes.length) throw new DiarizeError("Fichier audio vide.", 422);
   if (needsOpenAiNormalize(bytes, file.name, file.type)) {
@@ -283,11 +287,9 @@ export async function whisperTranscribeDiarized(
   const durationSec = pcm.length / PCM_BYTES_PER_SEC;
   if (durationSec < 0.3 || isSilentPcm(pcm)) return { text: "", segments: [] };
   const wav = wrapPcm16k(pcm);
-  const timeoutMs = opts.timeoutMs ?? OPENAI_CALL_TIMEOUT_MS;
-  const started = Date.now();
 
   const cancel = new AbortController();
-  const diarize = postDiarize(key, wav, opts.refs ?? [], timeoutMs);
+  const diarize = postDiarize(key, wav, opts.refs ?? [], Math.max(1, deadline - Date.now()));
   // Two uploads opened at the same instant sometimes leave the diarization call hanging.
   let release = () => {};
   const delay = new Promise<void>((resolve) => {
@@ -298,7 +300,6 @@ export async function whisperTranscribeDiarized(
     };
     cancel.signal.addEventListener("abort", release, { once: true });
   });
-  const deadline = started + timeoutMs;
   const french = delay.then(async (): Promise<SentencePair[]> => {
     if (cancel.signal.aborted) return [];
     const text = await frenchText(key, wav, deadline, cancel.signal, opts.vocabulary ?? []);
@@ -309,7 +310,7 @@ export async function whisperTranscribeDiarized(
   try {
     let res = await diarize;
     if (res.status === 400 && opts.refs?.length && /known_speaker|reference/i.test(res.body)) {
-      const left = timeoutMs - (Date.now() - started);
+      const left = deadline - Date.now();
       if (left > 5_000) res = await postDiarize(key, wav, [], left);
     }
 

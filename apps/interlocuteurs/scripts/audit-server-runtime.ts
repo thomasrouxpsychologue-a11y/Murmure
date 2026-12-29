@@ -29,8 +29,11 @@ let rejectKeywords = false;
 let refsSeen = 0;
 let timingMode: "none" | "ok" | "fail" = "none";
 let timingCalls = 0;
+let spoken: string | null = null;
+let hang = false;
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  if (hang && /api\.openai\.com|precision\.invalid/.test(String(input))) return new Promise<Response>(() => undefined);
   if (!String(input).includes("api.openai.com")) return realFetch(input, init);
   openAiCalls += 1;
   if (String(input).endsWith("/chat/completions")) {
@@ -38,7 +41,10 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (translateFails) return new Response("{}", { status: 500 });
     const req = JSON.parse(String(init!.body)) as { messages: { content: string }[] };
     const { passages } = JSON.parse(req.messages[1]!.content) as { passages: string[] };
-    const out = passages.map((p) => (p === "Thanks for the meeting." ? "Merci pour la réunion." : p));
+    const second = (req as { model?: string }).model === "gpt-4.1-mini";
+    const out = passages.map((p) =>
+      p === "Thanks for the meeting." ? "Merci pour la réunion." : second && p === "Where is the budget?" ? "Où est le budget ?" : p,
+    );
     return Response.json({ choices: [{ message: { content: JSON.stringify({ passages: out }) } }] });
   }
   const body = Buffer.from(init!.body as Uint8Array).toString("latin1");
@@ -83,7 +89,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (isFrenchCall) {
     const second = spokenEnglish ? "Thanks for the meeting." : "Merci pour la réunion.";
-    return Response.json({ text: `Bonjour à tous. ${second}`, languages: [{ code: "fr" }] });
+    return Response.json({ text: spoken ?? `Bonjour à tous. ${second}`, languages: [{ code: "fr" }] });
   }
   return Response.json({
     text: "bonjour",
@@ -113,7 +119,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-29b");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-29c");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -329,6 +335,54 @@ async function main() {
     spokenEnglish = false;
     await call({ ...base, phase: "done" });
     console.log("ok missing-slice repair, OpenAI failure mapping and French transcript");
+
+    // Foreign titles inside French never block an import; foreign sentences are still translated.
+    const tb = { ...base, uploadId: `titles_${Date.now()}` };
+    for (let i = 0; i < prep.parts.length; i++) await call({ ...tb, phase: "stage", chunkIndex: i }, prep.parts[i]);
+    assert.equal((await call({ ...tb, phase: "run" })).status, 200);
+    const titled = "Game of Thrones, tu mets Game of Thrones, genre l'épisode qui va sortir là.";
+    spoken = `${titled} Call of Duty ou The Last of Us ? Where is the budget?`;
+    const titles = await call({ ...tb, phase: "part", chunkIndex: 0 });
+    spoken = null;
+    assert.equal(titles.status, 200, JSON.stringify(titles.json));
+    assert.equal(titles.json.raw.map((s: { text: string }) => s.text).join(" "), `${titled} Call of Duty ou The Last of Us ? Où est le budget ?`);
+    console.log("ok foreign titles pass and foreign sentences are translated");
+
+    // Every request answers within the 24 s budget, even when a backend never does.
+    const { REQUEST_BUDGET_MS } = await import("../src/lib/audio-limits");
+    const { startBudget } = await import("../src/lib/request-budget");
+    assert.equal(REQUEST_BUDGET_MS, 24_000);
+    assert.ok(startBudget(REQUEST_BUDGET_MS, 0).workEnd < REQUEST_BUDGET_MS);
+    const realSetTimeout = globalThis.setTimeout;
+    const armed: number[] = [];
+    globalThis.setTimeout = ((fn: () => void, ms = 0, ...rest: unknown[]) => {
+      if (ms < 18_500 || ms > 60_000) return realSetTimeout(fn, ms, ...rest);
+      armed.push(ms);
+      return realSetTimeout(fn, ms - 18_000, ...rest);
+    }) as unknown as typeof setTimeout;
+    try {
+      openAiMode = "slow";
+      const slow = await call({ ...tb, phase: "part", chunkIndex: 0, subIndex: 0, subTotal: 2 });
+      openAiMode = "ok";
+      assert.equal(slow.status, 503);
+      assert.equal(slow.json.code, "slow", "a slow part ends inside the budget and can be split");
+      hang = true;
+      process.env.DIARIZE_PRECISION_URL = "http://precision.invalid";
+      process.env.DIARIZE_PRECISION_TOKEN = "stub";
+      for (const engine of ["openai", "precision"]) {
+        const stuck = await call({ ...tb, engine, phase: "part", chunkIndex: 0, subIndex: 1, subTotal: 2 });
+        assert.equal(stuck.status, 503);
+        assert.equal(stuck.json.retryable, true);
+      }
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      hang = false;
+      delete process.env.DIARIZE_PRECISION_URL;
+      delete process.env.DIARIZE_PRECISION_TOKEN;
+    }
+    assert.ok(armed.length >= 6 && armed.every((ms) => ms <= REQUEST_BUDGET_MS), `timers ${armed}`);
+    await call({ ...tb, phase: "done" });
+    console.log("ok requests stay within the 24 s budget");
 
     const junk = await call({ uploadId: `junk_${Date.now()}`, phase: "run", chunkTotal: 1, originalName: "x.mp3" }, new Blob([new Uint8Array(5000).fill(7)]));
     assert.equal(junk.status, 422);

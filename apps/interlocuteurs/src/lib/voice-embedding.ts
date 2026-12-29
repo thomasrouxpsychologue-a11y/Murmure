@@ -238,7 +238,8 @@ function sampleOf(view: DataView, total: number, spans: Span[]): { x: Float32Arr
 
 /** One unit-length embedding per speaker label that has enough speech. */
 export async function voiceEmbeddings(pcm: Uint8Array, segments: Span[], budgetMs = BUDGET_MS): Promise<Record<string, Voice>> {
-  if (process.env.VOICE_EMBEDDINGS === "off") return {};
+  if (process.env.VOICE_EMBEDDINGS === "off" || budgetMs <= 0) return {};
+  const deadline = Date.now() + Math.min(BUDGET_MS, budgetMs);
   const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
   const total = Math.floor(pcm.length / 2);
   const by = new Map<string, Span[]>();
@@ -250,18 +251,8 @@ export async function voiceEmbeddings(pcm: Uint8Array, segments: Span[], budgetM
     .slice(0, MAX_VOICES);
 
   const out: Record<string, Voice> = {};
-  const deadline = Date.now() + Math.min(BUDGET_MS, budgetMs);
   for (const s of samples) {
-    const left = deadline - Date.now();
-    if (left <= 0) break;
-    let timer: NodeJS.Timeout | undefined;
-    const vec = await Promise.race([
-      embed(s.x),
-      new Promise<null>((r) => {
-        timer = setTimeout(() => r(null), left);
-      }),
-    ]);
-    clearTimeout(timer);
+    const vec = await embedWithin(s.x, deadline - Date.now());
     if (!vec) break;
     const norm = Math.hypot(...vec);
     if (!norm || !Number.isFinite(norm)) continue;
@@ -306,6 +297,7 @@ export function scanVoices(pcm: Uint8Array, budgetMs: number): VoiceScan {
   const starts = [...new Set(grid)];
   let queue = [0, 2, 1, 3].flatMap((phase) => starts.filter((_, i) => i % 4 === phase));
   let deadline = Date.now() + budgetMs;
+  let halt = () => {};
 
   const run = async () => {
     while (queue.length && Date.now() < deadline) {
@@ -319,7 +311,12 @@ export function scanVoices(pcm: Uint8Array, budgetMs: number): VoiceScan {
         energy += x[i]! * x[i]!;
       }
       if (Math.sqrt(energy / x.length) < 30) continue;
-      const vec = await embedWithin(x, deadline - Date.now());
+      const vec = await Promise.race([
+        embedWithin(x, deadline - Date.now()),
+        new Promise<null>((r) => {
+          halt = () => r(null);
+        }),
+      ]);
       if (!vec) {
         queue.unshift(start);
         return;
@@ -333,6 +330,7 @@ export function scanVoices(pcm: Uint8Array, budgetMs: number): VoiceScan {
   return {
     finish: async (boundaries = [], extraMs = 0) => {
       deadline = 0;
+      halt();
       await running;
       if (extraMs > 0 && boundaries.length && queue.length) {
         queue = queue.filter((s) => boundaries.some((b) => Math.abs(b - (s + WINDOW_SEC / 2)) <= 3));

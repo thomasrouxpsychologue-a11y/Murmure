@@ -50,10 +50,53 @@ export function looksFrench(text: string): boolean {
   return fr > en;
 }
 
-/** Whether a passage still looks like another language after translation. */
+/** Further French words, used only to judge a translated passage. */
+const MORE_FRENCH = new Set(
+  "un tu te ta ton tes ma mes sa son ses leur leurs y en moi toi lui eux quoi quand comme où ou donc ni si suis es sommes êtes ai avons avez ont était étaient sera vais va vont veux veut peux peut faut fais font dit dire mets mettre genre voilà ouais ben bah hein euh bon là ici trop peu rien tout tous toute toutes même encore déjà jamais toujours chez sans sous entre depuis pendant vers enfin après avant parce puisque alors celui celle ceux cet ces mon notre nos vos".split(" "),
+);
+/** Lowercase words that join the capitalised words of a title. */
+const TITLE_JOINERS = new Set("of the to in and for with a an on at de du des la le les et".split(" "));
+const ELISION = /^(?:[cdjlmnst]|qu|jusqu|lorsqu|puisqu)'\p{L}/u;
+
+function isFrenchWord(w: string): boolean {
+  return FRENCH.has(w) || MORE_FRENCH.has(w) || ELISION.test(w) || (/[àâçèêëîïôùûœ]/.test(w) && !ENGLISH.has(w));
+}
+
+/**
+ * Whether a passage still looks like another language after translation.
+ * Capitalised runs such as titles and names ("Game of Thrones", "The Voice")
+ * are left out, so they cannot outweigh the French around them.
+ */
 export function looksForeign(text: string): boolean {
-  if (/[^\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}]/u.test(text)) return true;
-  const { fr, en } = languageCounts(text);
+  const clean = text.replace(/’/g, "'");
+  const words = clean.match(/[\p{L}\p{M}]+(?:'[\p{L}\p{M}]+)*/gu) ?? [];
+  if (!words.length) return false;
+  const lower = words.map((w) => w.toLowerCase());
+  const other = words.filter((w) => /[^\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}]/u.test(w)).length;
+  const cap = words.map((w, i) => /^\p{Lu}/u.test(w) && lower[i] !== "i" && !lower[i]!.startsWith("i'") && (lower[i] === "the" || !ENGLISH.has(lower[i]!)));
+
+  // A title is a run of capitalised words, possibly joined by short lowercase ones.
+  const title = new Array<boolean>(words.length).fill(false);
+  for (let i = 0; i < words.length; i++) {
+    if (!cap[i]) continue;
+    let j = i + 1;
+    while (j < words.length && !cap[j] && j - i <= 2 && TITLE_JOINERS.has(words[j]!)) j++;
+    if (j < words.length && cap[j]) title.fill(true, i, j + 1);
+  }
+  // An all-caps or fully title-cased sentence is not a title inside a sentence.
+  const titled = title.filter(Boolean).length;
+  const skip = titled <= words.length * 0.7;
+
+  let fr = 0;
+  let en = 0;
+  let counted = 0;
+  lower.forEach((w, i) => {
+    if (skip && title[i]) return;
+    counted++;
+    if (isFrenchWord(w)) fr++;
+    else if (ENGLISH.has(w)) en++;
+  });
+  if (other) return fr === 0 || other > counted / 2;
   return en >= 2 && en > fr;
 }
 
