@@ -2,9 +2,12 @@
 
 import Link from "next/link";
 import { useRef, useState } from "react";
+import { MAX_SPEAKER_COUNT, MAX_VOCABULARY_CHARS } from "../lib/import-options";
+import { formatRemaining } from "../lib/import-eta";
 import { MURMURE_LIVE_URL } from "../lib/murmure-link";
 import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
 import { useDiarize, type Engine } from "../lib/use-diarize";
+import { DiarizationHistory } from "./DiarizationHistory";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
 
 export type DiarizeSurface = "mobile" | "desktop";
@@ -231,6 +234,43 @@ export function DiarizeApp({ surface }: Props) {
               </>
             ) : null}
 
+            <fieldset className="import-options" disabled={d.busy}>
+              <legend className="engine-legend">Options (facultatif)</legend>
+              <label className="import-option">
+                <span>Nombre de locuteurs</span>
+                <select
+                  id="speaker-count"
+                  value={d.speakerCount}
+                  onChange={(e) => d.setSpeakerCount(e.target.value)}
+                >
+                  <option value="">Automatique</option>
+                  {Array.from({ length: MAX_SPEAKER_COUNT }, (_, i) => (
+                    <option key={i + 1} value={String(i + 1)}>
+                      {i + 1}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="import-option import-option-wide">
+                <span>Vocabulaire : noms et mots fréquents</span>
+                <input
+                  id="vocabulary"
+                  type="text"
+                  value={d.vocabulary}
+                  maxLength={MAX_VOCABULARY_CHARS}
+                  placeholder="Ex. Camille, EMDR, supervision"
+                  autoComplete="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  enterKeyHint="done"
+                  onChange={(e) => d.setVocabulary(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") e.currentTarget.blur();
+                  }}
+                />
+              </label>
+            </fieldset>
+
             <div className="cta-row">
               {/*
                 Label→input (not only button.click) — more reliable on iOS Safari
@@ -276,6 +316,9 @@ export function DiarizeApp({ surface }: Props) {
                 role="status"
               >
                 {d.statusMsg}
+                {d.busy && d.remainingMs ? (
+                  <span className="remaining-time">· {formatRemaining(d.remainingMs)}</span>
+                ) : null}
               </p>
             ) : null}
             {d.authSessionLost ? (
@@ -324,6 +367,10 @@ export function DiarizeApp({ surface }: Props) {
 
         {d.result ? (
           <DiarizeResultPanel
+            key={d.saved.entry?.id}
+            saveState={d.saved.saveState}
+            saveError={d.saved.saveError}
+            onRetrySave={d.saved.retrySave}
             title={d.title}
             meta={d.meta}
             result={d.result}
@@ -338,6 +385,18 @@ export function DiarizeApp({ surface }: Props) {
             surface={surface}
           />
         ) : null}
+
+        <DiarizationHistory
+          activeId={d.saved.entry?.id ?? null}
+          disabled={d.busy}
+          hideEngine={isMobile}
+          onOpen={d.reopen}
+          onDeleted={(id) => {
+            if (d.saved.entry?.id !== id) return;
+            d.saved.clear();
+            d.reportError("Diarisation supprimée de l’historique.");
+          }}
+        />
 
         <p className="build-chip" role="status">
           {d.apiStatus == null

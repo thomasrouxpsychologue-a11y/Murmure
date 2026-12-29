@@ -14,6 +14,7 @@ import {
   narrationPlainText,
   sendToMurmureJournal,
 } from "../lib/murmure-link";
+import type { SaveState } from "../lib/use-history";
 import { DiarizationTimeline } from "./DiarizationTimeline";
 import { SpeakerEditor, speakerColor } from "./SpeakerEditor";
 
@@ -31,6 +32,9 @@ type Props = {
   /** Compact export row for narrow screens. */
   compact?: boolean;
   surface?: "mobile" | "desktop";
+  saveState?: SaveState;
+  saveError?: string | null;
+  onRetrySave?: () => void;
 };
 
 export function DiarizeResultPanel({
@@ -46,6 +50,9 @@ export function DiarizeResultPanel({
   onNewAudio,
   compact,
   surface,
+  saveState,
+  saveError,
+  onRetrySave,
 }: Props) {
   const [handoffMsg, setHandoffMsg] = useState<string | null>(null);
   const [handoffBusy, setHandoffBusy] = useState(false);
@@ -137,6 +144,19 @@ export function DiarizeResultPanel({
           </button>
         </div>
       </div>
+      {saveState === "saving" || saveState === "saved" ? (
+        <p className="save-state" role="status">
+          {saveState === "saving" ? "Enregistrement dans l’historique…" : "Enregistré dans l’historique."}
+        </p>
+      ) : null}
+      {saveState === "error" ? (
+        <div className="save-state save-state-error" role="alert">
+          <span>{saveError || "Enregistrement dans l’historique impossible."}</span>
+          <button type="button" className="ghost-btn" onClick={onRetrySave}>
+            Réessayer l’enregistrement
+          </button>
+        </div>
+      ) : null}
       {handoffMsg ? (
         <p className="status-line" role="status">
           {handoffMsg}

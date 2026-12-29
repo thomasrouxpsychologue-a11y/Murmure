@@ -10,30 +10,92 @@ import { bundledFfmpegPath } from "../src/lib/ffmpeg-normalize";
 import { join } from "node:path";
 
 process.env.OPENAI_API_KEY = "stub-key";
+// The real model runs once, in the dedicated check below.
+process.env.VOICE_EMBEDDINGS = "off";
 Object.assign(process.env, { NODE_ENV: "production" });
 
 const ff = bundledFfmpegPath();
 
 let openAiCalls = 0;
 let openAiMode: "ok" | "500" | "429" | "401" | "slow" = "ok";
+let diarizeEnglish = false;
+let frenchFailures = 0;
+let frenchCalls = 0;
+let spokenEnglish = false;
+let translateFails = false;
+let translateCalls = 0;
+let keywordsSeen: string[] = [];
+let rejectKeywords = false;
+let refsSeen = 0;
+let timingMode: "none" | "ok" | "fail" = "none";
+let timingCalls = 0;
+let spoken: string | null = null;
+let hang = false;
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  if (hang && /api\.openai\.com|precision\.invalid/.test(String(input))) return new Promise<Response>(() => undefined);
   if (!String(input).includes("api.openai.com")) return realFetch(input, init);
   openAiCalls += 1;
+  if (String(input).endsWith("/chat/completions")) {
+    translateCalls += 1;
+    if (translateFails) return new Response("{}", { status: 500 });
+    const req = JSON.parse(String(init!.body)) as { messages: { content: string }[] };
+    const { passages } = JSON.parse(req.messages[1]!.content) as { passages: string[] };
+    const second = (req as { model?: string }).model === "gpt-4.1-mini";
+    const out = passages.map((p) =>
+      p === "Thanks for the meeting." ? "Merci pour la réunion." : second && p === "Where is the budget?" ? "Où est le budget ?" : p,
+    );
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ passages: out }) } }] });
+  }
   const body = Buffer.from(init!.body as Uint8Array).toString("latin1");
   assert.ok(body.includes("RIFF"), "OpenAI receives WAV");
   assert.ok(!body.includes('name="prompt"'));
+  if (body.includes('name="model"\r\n\r\nwhisper-1\r\n')) {
+    timingCalls += 1;
+    assert.ok(body.includes('name="language"\r\n\r\nfr\r\n'), "word timing call asks for French");
+    assert.ok(body.includes('name="timestamp_granularities[]"\r\n\r\nword\r\n'));
+    assert.ok(!body.includes("known_speaker") && !body.includes("keywords[]"));
+    if (timingMode === "fail") return new Response("{}", { status: 500 });
+    if (timingMode === "none") return Response.json({ text: "" });
+    const said = spokenEnglish ? "Thanks for the meeting" : "Merci pour la réunion";
+    const at = (text: string, t: number) => text.split(" ").map((word, i) => ({ word, start: t + i * 0.5, end: t + i * 0.5 + 0.4 }));
+    return Response.json({ text: "texte ignoré", words: [...at("Bonjour à tous", 1), ...at(said, 6)] });
+  }
+  const isFrenchCall = body.includes('name="model"\r\n\r\ngpt-transcribe\r\n');
+  if (isFrenchCall) {
+    frenchCalls += 1;
+    assert.ok(body.includes('name="languages[]"\r\n\r\nfr\r\n'), "French text call asks for French");
+    assert.ok(!body.includes("known_speaker"));
+  } else {
+    assert.ok(body.includes('name="language"\r\n\r\nfr\r\n'), "diarization call asks for French");
+  }
+  const keywords = [...Buffer.from(init!.body as Uint8Array).toString("utf8").matchAll(/name="keywords\[\]"\r\n\r\n([^\r]*)\r\n/g)].map((m) => m[1]!);
+  if (isFrenchCall) {
+    keywordsSeen = keywords;
+    if (rejectKeywords && keywords.length) return new Response('{"error":{"code":"invalid_value"}}', { status: 400 });
+  } else {
+    assert.equal(keywords.length, 0, "no keywords on the diarization call");
+    refsSeen = body.split('name="known_speaker_names[]"').length - 1;
+  }
+  if (isFrenchCall && frenchFailures > 0) {
+    frenchFailures -= 1;
+    return new Response("{}", { status: 500 });
+  }
   if (openAiMode === "500") return new Response("{}", { status: 500 });
   if (openAiMode === "429") return new Response('{"error":{"code":"rate_limit"}}', { status: 429 });
   if (openAiMode === "401") return new Response("{}", { status: 401 });
   if (openAiMode === "slow") {
     return new Promise((_, reject) => init!.signal!.addEventListener("abort", () => reject(new Error("aborted"))));
   }
+  if (isFrenchCall) {
+    const second = spokenEnglish ? "Thanks for the meeting." : "Merci pour la réunion.";
+    return Response.json({ text: spoken ?? `Bonjour à tous. ${second}`, languages: [{ code: "fr" }] });
+  }
   return Response.json({
     text: "bonjour",
     segments: [
-      { speaker: body.includes("known_speaker_names") ? "S1" : "A", text: "bonjour", start: 0.5, end: 4 },
-      { speaker: "B", text: "salut", start: 5, end: 9 },
+      { speaker: body.includes("known_speaker_names") ? "S1" : "A", text: diarizeEnglish ? "Hello everyone." : "Bonjour à tous.", start: 0.5, end: 4 },
+      { speaker: "B", text: diarizeEnglish ? "Thanks for the meeting." : "Merci pour la réunion.", start: 5, end: 9 },
     ],
   });
 }) as typeof fetch;
@@ -57,7 +119,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-27c");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-29d");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -127,6 +189,52 @@ async function main() {
       console.log(`ok ${name}: ${prep.parts.length} slice(s) → ${run.json.partCount} parts`);
     }
 
+    // Cuts land in pauses without adding parts; options reach the right call.
+    const { wrapPcm16k } = await import("../src/lib/wav-split");
+    const { planParts, subRange } = await import("../src/lib/server-mp3-pipeline");
+    const pauses = [30, 70];
+    const pcm = new Int16Array(100 * 16000);
+    for (let i = 0; i < pcm.length; i++) {
+      const t = i / 16000;
+      pcm[i] = pauses.some((p) => Math.abs(t - p) < 0.4) ? 0 : Math.round(8000 * Math.sin((2 * Math.PI * 220 * i) / 16000));
+    }
+    const wav = wrapPcm16k(new Uint8Array(pcm.buffer));
+    const inner = subRange(new Uint8Array(pcm.buffer, 20 * 32000, 24 * 32000), 1, 2);
+    assert.ok(Math.abs(20 + inner.start / 32000 + inner.overlapSec / 2 - 30) < 0.4, "sub-split in a pause");
+    for (const direct of [true, false]) {
+      const up: { parts: File[]; uploadName: string } = direct
+        ? { parts: Array.from({ length: Math.ceil(wav.length / 400_000) }, (_, i) => new File([wav.subarray(i * 400_000, (i + 1) * 400_000) as BlobPart], "p.wav")), uploadName: "p.wav" }
+        : await prepareClientWhisperParts(new File([wav as BlobPart], "p.wav"), "p.wav");
+      const ob = { uploadId: `opt_${Date.now()}_${direct}`, engine: "openai", originalName: up.uploadName, chunkTotal: up.parts.length, speakerCount: 2, vocabulary: "Thévenet, EMDR" };
+      for (let i = 0; i < up.parts.length; i++) await call({ ...ob, phase: "stage", chunkIndex: i }, up.parts[i]);
+      const run = await call({ ...ob, phase: "run", chunkIndex: 0 });
+      assert.equal(run.json.partCount, planParts(pcm.length).length);
+      run.json.partStartsSec.slice(1).forEach((st: number, i: number) => assert.ok(Math.abs(st + 1 - pauses[i]!) < 0.4, `cut at ${st + 1}`));
+      if (!direct) {
+        delete process.env.VOICE_EMBEDDINGS;
+        timingMode = "ok";
+      }
+      const first = await call({ ...ob, phase: "part", chunkIndex: 0 });
+      process.env.VOICE_EMBEDDINGS = "off";
+      timingMode = "none";
+      assert.equal(first.status, 200, JSON.stringify(first.json));
+      assert.deepEqual(keywordsSeen, ["Thévenet", "EMDR"]);
+      if (!direct) {
+        assert.equal(first.json.voices.S1.vec.length, 256, "voice embedding computed");
+        assert.deepEqual(first.json.raw.map((s: { text: string }) => s.text), ["Bonjour à tous.", "Merci pour la réunion."]);
+        assert.deepEqual(first.json.raw[1].wordTimes.slice(0, 2), [6, 6.4], "measured word times returned");
+        assert.ok(first.json.windows.length > 0 && first.json.windows[0].v.length > 300, "voice windows returned");
+      }
+      assert.ok(first.json.lengthSec <= 45);
+      rejectKeywords = true;
+      const second = await call({ ...ob, phase: "part", chunkIndex: 1 });
+      rejectKeywords = false;
+      assert.equal(second.status, 200, "rejected vocabulary does not fail the import");
+      assert.equal(refsSeen, 2);
+      await call({ ...ob, phase: "done" });
+    }
+    console.log("ok cuts in pauses, voice embeddings, vocabulary keywords");
+
     // Session-length input: preparation advances in bounded, idempotent steps.
     const { PREPARE_MAX_STEPS, PREPARE_STEP_SECONDS, SEGMENT_SECONDS, STAGE_TOTAL_BYTES } = await import("../src/lib/audio-limits");
     const { sql } = await import("../src/lib/db");
@@ -194,9 +302,87 @@ async function main() {
     openAiMode = "slow";
     await assert.rejects(whisperTranscribeDiarized(new File([bytes], "m.mp3"), { timeoutMs: 200 }), (e: { code?: string }) => e.code === "slow");
     openAiMode = "ok";
-    assert.equal((await call({ ...base, phase: "part", chunkIndex: 0 })).status, 200);
+    frenchFailures = 2;
+    const noFrench = await call({ ...base, phase: "part", chunkIndex: 0 });
+    assert.equal(noFrench.status, 503, "no diarized fallback when the French text fails");
+    assert.equal(noFrench.json.retryable, true);
+    translateFails = true;
+    const noTranslation = await call({ ...base, phase: "part", chunkIndex: 0 });
+    assert.equal(noTranslation.status, 503, "no untranslated fallback");
+    translateFails = false;
+    spokenEnglish = true;
+    diarizeEnglish = true;
+    frenchFailures = 1;
+    const before = frenchCalls;
+    const fr = await call({ ...base, phase: "part", chunkIndex: 0 });
+    assert.equal(fr.status, 200);
+    assert.equal(frenchCalls - before, 2, "French text retried once");
+    assert.deepEqual(fr.json.raw.map((s: { text: string }) => s.text), ["Bonjour à tous.", "Merci pour la réunion."]);
+    assert.deepEqual(fr.json.raw.map((s: { start: number; end: number }) => [s.start, s.end]), [[0.5, 4], [5, 9]]);
+    assert.ok(translateCalls > 0);
+    timingMode = "ok";
+    const timed = await whisperTranscribeDiarized(new File([bytes], "m.mp3"));
+    assert.deepEqual(timed.segments.map((s) => [s.speaker, s.text, s.wordTimes?.[0]]), [
+      ["A", "Bonjour à tous.", 1],
+      ["B", "Merci pour la réunion.", 6],
+    ]);
+    timingMode = "fail";
+    const untimed = await whisperTranscribeDiarized(new File([bytes], "m.mp3"));
+    assert.deepEqual(untimed.segments.map((s) => [s.text, s.wordTimes]), [["Bonjour à tous.", undefined], ["Merci pour la réunion.", undefined]]);
+    assert.ok(timingCalls > 0);
+    timingMode = "none";
+    diarizeEnglish = false;
+    spokenEnglish = false;
     await call({ ...base, phase: "done" });
-    console.log("ok missing-slice repair and OpenAI failure mapping");
+    console.log("ok missing-slice repair, OpenAI failure mapping and French transcript");
+
+    // Foreign titles inside French never block an import; foreign sentences are still translated.
+    const tb = { ...base, uploadId: `titles_${Date.now()}` };
+    for (let i = 0; i < prep.parts.length; i++) await call({ ...tb, phase: "stage", chunkIndex: i }, prep.parts[i]);
+    assert.equal((await call({ ...tb, phase: "run" })).status, 200);
+    const titled = "Game of Thrones, tu mets Game of Thrones, genre l'épisode qui va sortir là.";
+    spoken = `${titled} Call of Duty ou The Last of Us ? Where is the budget?`;
+    const titles = await call({ ...tb, phase: "part", chunkIndex: 0 });
+    spoken = null;
+    assert.equal(titles.status, 200, JSON.stringify(titles.json));
+    assert.equal(titles.json.raw.map((s: { text: string }) => s.text).join(" "), `${titled} Call of Duty ou The Last of Us ? Où est le budget ?`);
+    console.log("ok foreign titles pass and foreign sentences are translated");
+
+    // Every request answers within the 24 s budget, even when a backend never does.
+    const { REQUEST_BUDGET_MS } = await import("../src/lib/audio-limits");
+    const { startBudget } = await import("../src/lib/request-budget");
+    assert.equal(REQUEST_BUDGET_MS, 24_000);
+    assert.ok(startBudget(REQUEST_BUDGET_MS, 0).workEnd < REQUEST_BUDGET_MS);
+    const realSetTimeout = globalThis.setTimeout;
+    const armed: number[] = [];
+    globalThis.setTimeout = ((fn: () => void, ms = 0, ...rest: unknown[]) => {
+      if (ms < 18_500 || ms > 60_000) return realSetTimeout(fn, ms, ...rest);
+      armed.push(ms);
+      return realSetTimeout(fn, ms - 18_000, ...rest);
+    }) as unknown as typeof setTimeout;
+    try {
+      openAiMode = "slow";
+      const slow = await call({ ...tb, phase: "part", chunkIndex: 0, subIndex: 0, subTotal: 2 });
+      openAiMode = "ok";
+      assert.equal(slow.status, 503);
+      assert.equal(slow.json.code, "slow", "a slow part ends inside the budget and can be split");
+      hang = true;
+      process.env.DIARIZE_PRECISION_URL = "http://precision.invalid";
+      process.env.DIARIZE_PRECISION_TOKEN = "stub";
+      for (const engine of ["openai", "precision"]) {
+        const stuck = await call({ ...tb, engine, phase: "part", chunkIndex: 0, subIndex: 1, subTotal: 2 });
+        assert.equal(stuck.status, 503);
+        assert.equal(stuck.json.retryable, true);
+      }
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      hang = false;
+      delete process.env.DIARIZE_PRECISION_URL;
+      delete process.env.DIARIZE_PRECISION_TOKEN;
+    }
+    assert.ok(armed.length >= 6 && armed.every((ms) => ms <= REQUEST_BUDGET_MS), `timers ${armed}`);
+    await call({ ...tb, phase: "done" });
+    console.log("ok requests stay within the 24 s budget");
 
     const junk = await call({ uploadId: `junk_${Date.now()}`, phase: "run", chunkTotal: 1, originalName: "x.mp3" }, new Blob([new Uint8Array(5000).fill(7)]));
     assert.equal(junk.status, 422);
@@ -205,6 +391,102 @@ async function main() {
     console.log("ok unreadable audio → 422, oversized slice → 413");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+
+  // History: saved per viewer, survives the end of the import, deletable.
+  {
+    const history = await import("../src/app/api/history/route");
+    const store = await import("../src/lib/history-store");
+    const { sliceBytes } = await import("../src/lib/history-client");
+    const { HISTORY_WRITE_BYTES } = await import("../src/lib/history-types");
+    const { buildDiarizationResult } = await import("../src/lib/diarization-build");
+    const { sql } = await import("../src/lib/db");
+    const { readdirSync } = await import("node:fs");
+    const applied = (await sql<{ name: string }>("select name from schema_migrations")).map((r) => r.name).sort();
+    assert.deepEqual(applied, readdirSync(new URL("../migrations/", import.meta.url)).filter((f) => f.endsWith(".sql")).sort());
+
+    const get = async (q: string) => {
+      const res = await history.GET(new Request(`http://local/api/history?${q}`));
+      return { status: res.status, json: await res.json() };
+    };
+    const post = async (fields: Record<string, string | number>, chunk?: Uint8Array) => {
+      const form = new FormData();
+      for (const [k, v] of Object.entries(fields)) form.append(k, String(v));
+      if (chunk) form.append("chunk", new Blob([chunk as BlobPart]), "chunk.bin");
+      const res = await history.POST(new Request("http://local/api/history", { method: "POST", body: form }));
+      return { status: res.status, json: await res.json() };
+    };
+    const save = async (entry: { id: string }, mode: string) => {
+      const chunks = sliceBytes(new TextEncoder().encode(JSON.stringify(entry)), HISTORY_WRITE_BYTES);
+      const transferId = `tr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      let last = { status: 0, json: {} as { entry?: { id: string } } };
+      for (let index = 0; index < chunks.length; index++) {
+        last = await post({ action: "save", id: entry.id, transferId, index, total: chunks.length, mode }, chunks[index]);
+        if (last.status !== 200) break;
+      }
+      return { ...last, transferId, chunks };
+    };
+    const load = async (id: string) => {
+      const first = await get(`id=${id}&index=0`);
+      assert.equal(first.status, 200);
+      const parts = [Buffer.from(first.json.data, "base64")];
+      for (let i = 1; i < first.json.total; i++) parts.push(Buffer.from((await get(`id=${id}&index=${i}`)).json.data, "base64"));
+      return JSON.parse(Buffer.concat(parts).toString("utf8"));
+    };
+
+    const result = buildDiarizationResult({
+      title: "Séance audit",
+      method: "gpt-4o-transcribe-diarize",
+      raw: [
+        { speaker: "A", text: "Bonjour à vous", start: 0, end: 2, confidence: 0.9 },
+        { speaker: "B", text: "Merci", start: 1.5, end: 2.4 },
+      ],
+    });
+    const entry = { id: `dia_audit_${Date.now()}`, result, markdown: "# Séance audit\n", precision: false, uploadParts: 3 };
+    const created = await save(entry, "create");
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    assert.deepEqual(await load(entry.id), JSON.parse(JSON.stringify(entry)));
+    const listed = (await get("offset=0")).json.entries.find((e: { id: string }) => e.id === entry.id);
+    assert.equal(listed.title, "Séance audit");
+    assert.equal(listed.startedAt, result.createdAt);
+    assert.equal(listed.segmentCount, 2);
+
+    // Large edit goes through several slices.
+    const edited = {
+      ...entry,
+      result: { ...result, speakers: result.speakers.map((s, i) => (i ? s : { ...s, label: "Alice" })) },
+      markdown: "Édition éèà ".repeat(60_000),
+    };
+    const updated = await save(edited, "update");
+    assert.ok(updated.chunks.length > 1);
+    assert.equal(updated.status, 200, JSON.stringify(updated.json));
+    const replay = await post(
+      { action: "save", id: entry.id, transferId: updated.transferId, index: updated.chunks.length - 1, total: updated.chunks.length, mode: "update" },
+      updated.chunks.at(-1),
+    );
+    assert.equal(replay.json.entry.id, entry.id, "a retried last slice is idempotent");
+    assert.deepEqual(await load(entry.id), JSON.parse(JSON.stringify(edited)));
+    assert.equal((await sql("select 1 from diarization_history_uploads where transfer_id = $1", [updated.transferId])).length, 0);
+
+    // Another viewer sees nothing.
+    assert.equal((await store.listHistory("bob")).entries.length, 0);
+    await assert.rejects(store.readHistoryChunk("bob", entry.id, 0), /historique/);
+    await store.deleteHistory("bob", entry.id);
+    assert.equal((await get(`id=${entry.id}`)).status, 200);
+
+    // Temporary import cleanup leaves history alone.
+    const up = `hist_${Date.now()}`;
+    await stageAudioChunk({ sub: "user:dev", uploadId: up, chunkIndex: 0, chunkTotal: 1, bytes: new Uint8Array([1]) });
+    await clearStagedAudio("user:dev", up);
+    assert.equal((await get(`id=${entry.id}`)).status, 200);
+
+    assert.equal((await post({ action: "save", id: entry.id, transferId: "tr_bad_1234", index: 0, total: 1, mode: "create" }, new TextEncoder().encode("{}"))).status, 400);
+    assert.equal((await post({ action: "save", id: entry.id, transferId: "tr_big_1234", index: 0, total: 1, mode: "create" }, new Uint8Array(HISTORY_WRITE_BYTES + 1))).status, 413);
+
+    assert.equal((await post({ action: "delete", id: entry.id })).status, 200);
+    assert.equal((await get(`id=${entry.id}`)).status, 404);
+    assert.equal((await save(entry, "update")).status, 404, "an edit does not bring back a deleted entry");
+    console.log("ok history save, edit, viewer scope and delete");
   }
 
   // A published host without a database fails fast and says why.

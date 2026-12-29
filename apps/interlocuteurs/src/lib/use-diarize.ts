@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { parseSpeakerCount, parseVocabulary } from "./import-options";
 import {
   apiFetch,
   AUTH_SESSION_MESSAGE,
@@ -10,17 +11,16 @@ import {
 } from "./api-fetch";
 import { attachSniffedMetaToPickedFile, displayTitleFromFileName } from "./audio-file";
 import { GATEWAY_MAX_BYTES, UPLOAD_MAX_BYTES } from "./client-audio-chunk";
-import { renameSpeaker } from "./diarization-build";
-import type { DiarizationResult } from "./diarization-types";
 import {
   diarizePartsParallel,
   ensureGatewayParts,
   type GatewayParts,
 } from "./diarize-chunks";
-import { diarizationToMarkdown } from "./export-diarization";
-import { readJsonResponse } from "./http-json";
+import { resultMeta } from "./history-types";
+import { GatewayError, readJsonResponse } from "./http-json";
 import { withBackgroundRetries } from "./transient-network";
 import { validatePlaudAudioFile } from "./plaud-audio";
+import { useSavedResult } from "./use-history";
 
 export type ApiStatus = {
   diarizeReady?: boolean;
@@ -69,6 +69,13 @@ type RunDiarizeFn = (
   },
 ) => Promise<void>;
 
+const FAILURE_TAG = /\s\[[^\]]+ · [^\]]+\]$/;
+
+/** Name the failing step and its status unless the error already does. */
+function withStep(message: string, step: string, status: string): string {
+  return FAILURE_TAG.test(message) ? message : `${message} [${step} · ${status}]`;
+}
+
 function formatPickSize(bytes: number): string {
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} Ko`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
@@ -81,21 +88,22 @@ export function useDiarize(
   const lockOpenAi = Boolean(opts.lockOpenAi);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [title, setTitle] = useState("Diarisation");
-  const [result, setResult] = useState<DiarizationResult | null>(null);
-  const [meta, setMeta] = useState<string | null>(null);
+  const [remainingMs, setRemainingMs] = useState<number | null>(null);
+  const saved = useSavedResult();
+  const { clear: clearResult, create: createResult, open: openResult } = saved;
   const [apiStatus, setApiStatus] = useState<ApiStatus | null>(null);
   const [engine, setEngine] = useState<Engine>(
     lockOpenAi ? "openai" : defaultEngine,
   );
   const [engineTouched, setEngineTouched] = useState(false);
-  const [showMd, setShowMd] = useState(false);
-  const [markdown, setMarkdown] = useState("");
+  const [speakerCount, setSpeakerCount] = useState("");
+  const [vocabulary, setVocabulary] = useState("");
   const [authSessionLost, setAuthSessionLost] = useState(false);
   const pendingRetryRef = useRef<{ file: File; gateway: GatewayParts } | null>(null);
   const retryingRef = useRef(false);
   const busyRef = useRef(false);
   const runDiarizeRef = useRef<RunDiarizeFn | null>(null);
+  const statusFailureRef = useRef("réseau");
 
   busyRef.current = busy;
 
@@ -127,7 +135,9 @@ export function useDiarize(
     try {
       const d = await withBackgroundRetries(
         async () => {
+          statusFailureRef.current = "réseau";
           const r = await apiFetch("/api/status", { timeoutMs: 20_000 });
+          statusFailureRef.current = `HTTP ${r.status}`;
           const body = await readJsonResponse<ApiStatus>(r, "Statut indisponible");
           if (!r.ok) throw new TypeError(body.setupHint || "Statut indisponible");
           return body;
@@ -137,6 +147,8 @@ export function useDiarize(
       applyStatus(d);
       return d;
     } catch (err) {
+      if (err instanceof GatewayError) statusFailureRef.current = `HTTP ${err.status}`;
+      else if (err instanceof Error && err.name === "TimeoutError") statusFailureRef.current = "délai dépassé";
       if (isAuthSessionError(err)) {
         setAuthSessionLost(true);
         setApiStatus(SESSION_LOST_STATUS);
@@ -217,16 +229,15 @@ export function useDiarize(
   const runDiarize = useCallback<RunDiarizeFn>(
     async (file, optsRun) => {
       setBusy(true);
+      setRemainingMs(null);
       if (!optsRun?.gatewayPrepared) {
         setStatusMsg(null);
       }
-      setResult(null);
-      setMarkdown("");
-      setMeta(null);
-      setShowMd(false);
+      clearResult();
 
       let gateway: GatewayParts | null = optsRun?.gatewayPrepared ?? null;
       let wakeLock: { release: () => Promise<void> } | null = null;
+      let step = "vérification";
       try {
         try {
           const wl = (navigator as Navigator & { wakeLock?: { request: (t: "screen") => Promise<{ release: () => Promise<void> }> } }).wakeLock;
@@ -236,6 +247,7 @@ export function useDiarize(
         }
         setStatusMsg("Vérification de la session Cursor…");
         const liveStatus = await refreshStatus();
+        if (liveStatus) statusFailureRef.current = "HTTP 200 indisponible";
         if (!liveStatus) {
           throw new Error(
             "Impossible de vérifier la session. Vérifiez la connexion, rouvrez depuis Cursor, puis réessayez.",
@@ -257,6 +269,7 @@ export function useDiarize(
           throw new Error(liveStatus.setupHint || "Stockage temporaire audio non configuré sur le serveur.");
         }
 
+        step = "lecture";
         if (!file.size) throw new Error("Fichier audio vide.");
         if (file.size > UPLOAD_MAX_BYTES) {
           throw new Error(`Fichier trop volumineux (max ${Math.round(UPLOAD_MAX_BYTES / (1024 * 1024))} Mo).`);
@@ -264,7 +277,6 @@ export function useDiarize(
 
         const picked = gateway ? file : await attachSniffedMetaToPickedFile(file);
         const entryTitle = optsRun?.titleHint || displayTitleFromFileName(picked.name) || "Diarisation";
-        setTitle(entryTitle);
 
         // Desktop may select precision before secrets exist → OpenAI fallback.
         let effectiveEngine: Engine = lockOpenAi ? "openai" : engine;
@@ -292,60 +304,58 @@ export function useDiarize(
           }
         }
 
-        const { result: built, markdown: md, method, precision } = await diarizePartsParallel({
+        step = "import";
+        const { result: built, markdown: md, precision } = await diarizePartsParallel({
           gateway,
           title: entryTitle,
           engine: effectiveEngine,
           onProgress: setStatusMsg,
+          options: { speakerCount: parseSpeakerCount(speakerCount), vocabulary: parseVocabulary(vocabulary) },
+          onRemaining: setRemainingMs,
         });
 
         pendingRetryRef.current = null;
         setAuthSessionLost(false);
-        setResult(built);
-        setMarkdown(md.trim() || "");
-        setTitle(built.title || entryTitle);
-        setMeta(
-          [
-            `${built.segments.length} segments`,
-            parts.length > 1 ? `${parts.length} parties` : null,
-            built.segments.filter((s) => s.overlap).length
-              ? `${built.segments.filter((s) => s.overlap).length} chevauchements`
-              : null,
-            built.segments.filter((s) => s.shortTurn).length
-              ? `${built.segments.filter((s) => s.shortTurn).length} tours courts`
-              : null,
-            method || null,
-            precision ? "précision pyannote" : "OpenAI",
-          ]
-            .filter(Boolean)
-            .join(" · "),
-        );
+        setStatusMsg("Enregistrement dans l’historique…");
+        await createResult({
+          result: built,
+          markdown: md.trim() || "",
+          precision,
+          uploadParts: parts.length,
+        });
         setStatusMsg("Narration prête — ouvrez Murmure pour le résumé.");
       } catch (err) {
         if (isAuthSessionError(err)) {
           setAuthSessionLost(true);
           if (gateway) pendingRetryRef.current = { file, gateway };
           setStatusMsg(
-            err instanceof Error
-              ? err.message
-              : new AuthSessionError().message,
+            withStep(
+              err instanceof Error ? err.message : new AuthSessionError().message,
+              step,
+              step === "vérification" ? statusFailureRef.current : "session",
+            ),
           );
         } else {
-          const raw =
-            err instanceof Error ? err.message : "Diarisation impossible.";
+          const raw = withStep(
+            err instanceof Error ? err.message : "Diarisation impossible.",
+            step,
+            step === "vérification" ? statusFailureRef.current : "erreur locale",
+          );
+          const tag = raw.match(FAILURE_TAG)?.[0] ?? "";
           const msg = /failed to fetch|load failed|networkerror|TypeError/i.test(
             raw,
           )
-            ? "Connexion interrompue (Safari). Gardez l’écran allumé et réimportez le fichier Plaud."
+            ? `Connexion interrompue (Safari). Gardez l’écran allumé et réimportez le fichier Plaud.${tag}`
             : raw;
           setStatusMsg(msg);
         }
       } finally {
         void wakeLock?.release().catch(() => undefined);
+        setRemainingMs(null);
         setBusy(false);
       }
     },
-    [engine, lockOpenAi, refreshStatus],
+    [engine, lockOpenAi, refreshStatus, clearResult, createResult, speakerCount, vocabulary],
   );
 
   runDiarizeRef.current = runDiarize;
@@ -353,11 +363,8 @@ export function useDiarize(
   const beginImport = useCallback((message: string) => {
     setBusy(true);
     setStatusMsg(message);
-    setResult(null);
-    setMarkdown("");
-    setMeta(null);
-    setShowMd(false);
-  }, []);
+    clearResult();
+  }, [clearResult]);
 
   const importPickedFile = useCallback(
     async (file: File, clearInput: () => void) => {
@@ -388,20 +395,21 @@ export function useDiarize(
         if (isAuthSessionError(err)) {
           setAuthSessionLost(true);
         }
-        setStatusMsg(msg);
+        setStatusMsg(withStep(msg, "lecture", "erreur locale"));
       }
     },
     [beginImport, runDiarize],
   );
 
-  function onRename(speakerId: string, label: string) {
-    setResult((prev) => {
-      if (!prev) return prev;
-      const next = renameSpeaker(prev, speakerId, label);
-      setMarkdown(diarizationToMarkdown(next));
-      return next;
-    });
-  }
+  const reopen = useCallback(
+    async (id: string) => {
+      if (busyRef.current) return false;
+      if (!(await openResult(id))) return false;
+      setStatusMsg("Diarisation rouverte depuis l’historique.");
+      return true;
+    },
+    [openResult],
+  );
 
   const reportError = useCallback((message: string) => {
     setBusy(false);
@@ -419,21 +427,27 @@ export function useDiarize(
   return {
     busy,
     statusMsg,
-    title,
-    setTitle,
-    result,
-    meta,
+    remainingMs,
+    saved,
+    title: saved.entry?.result.title ?? "Diarisation",
+    result: saved.entry?.result ?? null,
+    meta: saved.entry ? resultMeta(saved.entry, lockOpenAi) : null,
     apiStatus,
     engine,
     setEngine: chooseEngine,
-    showMd,
-    setShowMd,
-    markdown,
-    setMarkdown,
+    speakerCount,
+    setSpeakerCount,
+    vocabulary,
+    setVocabulary,
+    showMd: saved.showMd,
+    setShowMd: saved.setShowMd,
+    markdown: saved.entry?.markdown ?? "",
+    setMarkdown: saved.setMarkdown,
     runDiarize,
     importPickedFile,
     beginImport,
-    onRename,
+    onRename: saved.rename,
+    reopen,
     reportError,
     authSessionLost,
     reconnectSession,

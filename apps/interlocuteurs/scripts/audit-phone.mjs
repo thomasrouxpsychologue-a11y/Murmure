@@ -19,4 +19,4 @@ for (const script of steps) {
     process.exit(r.status || 1);
   }
 }
-console.log("\nAUDIT_OK interlocuteurs-phone-audit-2026-12-27c (session, no Web Audio, 413, formats, retries, OpenAI)");
+console.log("\nAUDIT_OK interlocuteurs-phone-audit-2026-12-29d (session, no Web Audio, 413, formats, retries, OpenAI)");

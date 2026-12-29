@@ -229,6 +229,14 @@ textarea {
   font-size: 0.95rem;
 }
 
+.remaining-time {
+  display: inline-block;
+  margin-left: 0.5rem;
+  color: var(--ok);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .progress-pulse {
   width: 100%;
   height: 3px;
@@ -928,4 +936,174 @@ textarea {
   .segment-list {
     max-height: min(58vh, 22rem);
   }
+}
+
+.import-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.7rem 0.9rem;
+  min-width: 0;
+  margin: 0 0 1.1rem;
+  padding: 0;
+  border: none;
+  text-align: left;
+}
+
+.import-options:disabled {
+  opacity: 0.6;
+}
+
+.import-option {
+  display: grid;
+  gap: 0.3rem;
+  flex: 0 1 11rem;
+  min-width: 0;
+  font-size: 0.82rem;
+  color: rgba(243, 239, 228, 0.75);
+}
+
+.import-option-wide {
+  flex: 1 1 16rem;
+}
+
+.dropzone-mobile .import-option {
+  flex-basis: 100%;
+}
+
+/* 16px keeps iOS Safari from zooming into the field. */
+.import-option select,
+.import-option input {
+  width: 100%;
+  min-height: 2.6rem;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  padding: 0.5rem 0.7rem;
+  background: rgba(8, 14, 11, 0.45);
+  color: var(--paper);
+  font: inherit;
+  font-size: 16px;
+}
+
+.import-option option {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.import-option input::placeholder {
+  color: rgba(243, 239, 228, 0.4);
+}
+
+.import-option select:focus-visible,
+.import-option input:focus-visible {
+  outline: 2px solid var(--copper);
+  outline-offset: 1px;
+}
+
+/* Diarization history */
+.save-state {
+  margin: 0 0 0.9rem;
+  font-size: 0.85rem;
+  color: rgba(125, 184, 138, 0.95);
+}
+
+.save-state-error,
+.history-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  color: var(--warn);
+  font-size: 0.9rem;
+}
+
+.history {
+  margin-top: 2.25rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--line);
+}
+
+.history-title {
+  margin: 0 0 0.9rem;
+  font-family: var(--font-display);
+  font-size: 1.3rem;
+  font-weight: 600;
+}
+
+.history-empty {
+  margin: 0;
+  color: rgba(243, 239, 228, 0.6);
+  font-size: 0.92rem;
+}
+
+.history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.6rem;
+}
+
+.history-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 0.9rem;
+  background: rgba(8, 14, 11, 0.35);
+}
+
+.history-item.is-active {
+  border-color: rgba(196, 107, 58, 0.7);
+}
+
+.history-open {
+  flex: 1 1 14rem;
+  min-width: 0;
+  display: grid;
+  gap: 0.2rem;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.history-open:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.history-item-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.history-item-meta {
+  font-size: 0.82rem;
+  color: rgba(243, 239, 228, 0.6);
+  overflow-wrap: anywhere;
+}
+
+.history-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.history-delete,
+.history-actions .ghost-btn {
+  padding: 0.5rem 0.9rem;
+  font-size: 0.85rem;
+}
+
+.history-danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.history-more {
+  margin-top: 0.8rem;
 }

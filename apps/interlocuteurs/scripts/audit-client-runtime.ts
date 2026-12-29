@@ -14,8 +14,16 @@ import { AuthSessionError, signInPath } from "../src/lib/api-fetch";
 import { sniffAudioExt } from "../src/lib/audio-file";
 import { CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES, STAGE_SLICE_LIMIT, STAGE_TOTAL_BYTES } from "../src/lib/audio-limits";
 import { prepareClientWhisperParts } from "../src/lib/client-audio-chunk";
-import { stitchPieces } from "../src/lib/diarize-chunks";
+import { buildDiarizationResult, resultToTurns } from "../src/lib/diarization-build";
+import { diarizeServerMp3Parts, stitchPieces } from "../src/lib/diarize-chunks";
+import { parseSpeakerCount, parseVocabulary } from "../src/lib/import-options";
+import { linkSpeakers } from "../src/lib/link-speakers";
+import { assemblePieces, packVoice, refineTurns, unpackVoice } from "../src/lib/turn-refinement";
+import { withTimedText } from "../src/lib/word-timing";
+import { looksForeign, looksFrench, transcriptSentences, withFrenchText } from "../src/lib/french-transcript";
 import { GatewayError, readJsonResponse } from "../src/lib/http-json";
+import type { Piece } from "../src/lib/stitch";
+import { formatRemaining, guessAudioSeconds, ImportEta } from "../src/lib/import-eta";
 import { isTransientNetworkError } from "../src/lib/transient-network";
 import { parseWavInfo } from "../src/lib/wav-split";
 
@@ -41,6 +49,16 @@ async function main() {
   assert.doesNotMatch(openai, /^\s*prompt:/m);
   assert.ok(STAGE_SLICE_LIMIT * CLIENT_UPLOAD_BYTES >= STAGE_TOTAL_BYTES);
   console.log("ok no Web Audio anywhere, /mobile OpenAI-only, no OpenAI prompt");
+
+  const { HISTORY_READ_BYTES, HISTORY_WRITE_BYTES, resultMeta } = await import("../src/lib/history-types");
+  const { sliceBytes } = await import("../src/lib/history-client");
+  assert.ok(HISTORY_WRITE_BYTES <= CLIENT_UPLOAD_BYTES);
+  assert.ok(Math.ceil((HISTORY_READ_BYTES * 4) / 3) < GATEWAY_MAX_BYTES / 2);
+  assert.deepEqual(sliceBytes(new Uint8Array(10), 4).map((s) => s.length), [4, 4, 2]);
+  const meta = { result: { title: "t", createdAt: "", method: "pyannote-whisperx", speakers: [], segments: [], durationSec: 0, rawSegmentCount: 0 }, precision: true, uploadParts: 2 };
+  assert.match(resultMeta(meta), /pyannote/);
+  assert.doesNotMatch(resultMeta(meta, true), /pyannote|précision/);
+  console.log("ok history transfers stay under the gateway budget");
 
   const dir = mkdtempSync(join(tmpdir(), "audit-client-"));
   try {
@@ -71,6 +89,7 @@ async function main() {
         for (const p of r.parts) assert.ok(p.size <= CLIENT_UPLOAD_BYTES && p.size < GATEWAY_MAX_BYTES);
         const joined = Buffer.from(await new Blob(r.parts).arrayBuffer());
         assert.ok(joined.equals(bytes), `${name} round trip`);
+        if (name === "a.mp3") assert.ok(Math.abs(guessAudioSeconds(bytes, bytes.length) - 20) < 2);
       }
       console.log(`ok ${name}: ${Math.ceil(bytes.length / CLIENT_UPLOAD_BYTES)} slice(s)`);
     }
@@ -87,6 +106,7 @@ async function main() {
       assert.ok(decodeAdpcm(joined.subarray(ADPCM_HEADER_BYTES)).length >= samples * 2);
       const sec = samples / 16000;
       assert.ok(Math.abs(sec - 30) < 0.05, `${codec} duration ${sec}`);
+      assert.ok(Math.abs(guessAudioSeconds(joined, joined.length) - 30) < 0.05);
       for (const p of r.parts) assert.ok(p.size <= CLIENT_UPLOAD_BYTES);
       console.log(`ok wav ${codec} ${rate}Hz ${ch}ch → 16 kHz mono ADPCM ${sec.toFixed(2)}s in ${r.parts.length} slices`);
     }
@@ -134,6 +154,193 @@ async function main() {
   ]).map((s) => s.text).join(" ");
   assert.equal(unmatched, "alpha beta gamma deux trois quatre cinq six");
   console.log("ok overlap stitching");
+
+  const french = "Est-ce que vous avez bien dormi cette semaine ? Oui, beaucoup mieux depuis mardi.";
+  const aligned = withFrenchText(
+    [
+      { speaker: "A", text: "Did you sleep well this week?", start: 0, end: 3 },
+      { speaker: "B", text: "Uh", start: 3.1, end: 3.2 },
+      { speaker: "B", text: "Yes, much better since Tuesday.", start: 3.5, end: 6 },
+    ],
+    french,
+  );
+  assert.deepEqual(aligned.map((s) => [s.speaker, s.text]), [
+    ["A", "Est-ce que vous avez bien dormi cette semaine ?"],
+    ["B", "Oui, beaucoup mieux depuis mardi."],
+  ]);
+  assert.ok(looksFrench(french) && !looksFrench("Did you sleep well this week?"));
+  const mixed = "Bonjour à tous. Thanks for coming with us today.";
+  const [s1, s2] = transcriptSentences(mixed);
+  assert.ok(!looksForeign(s1!) && looksForeign(s2!));
+  for (const t of [
+    "Game of Thrones, tu mets Game of Thrones, genre l'épisode qui va sortir là.",
+    "Tu regardes The Lord of the Rings ce soir.",
+    "On a fait un call to action pour le kick-off.",
+    "Je regarde 鬼滅の刃 en ce moment.",
+  ]) assert.ok(!looksForeign(t), `foreign title inside French: ${t}`);
+  for (const t of ["But I didn't watch it.", "I think we should talk about Game of Thrones today.", "今日は会議に来てくれてありがとう。"]) {
+    assert.ok(looksForeign(t), `foreign sentence: ${t}`);
+  }
+  const translated = withFrenchText(
+    [
+      { speaker: "A", text: "Bonjour à tous.", start: 0, end: 2 },
+      { speaker: "B", text: "Thanks for coming with us today.", start: 2.5, end: 5 },
+    ],
+    mixed,
+    [{ source: s1!, french: s1! }, { source: s2!, french: "Merci d'être venus aujourd'hui." }],
+  );
+  assert.deepEqual(translated.map((s) => [s.speaker, s.text, s.start]), [
+    ["A", "Bonjour à tous.", 0],
+    ["B", "Merci d'être venus aujourd'hui.", 2.5],
+  ]);
+  console.log("ok French transcript on speaker turns");
+
+  const voice = (...v: number[]) => {
+    const n = Math.hypot(...v);
+    return { vec: v.map((x) => x / n) };
+  };
+  const pieces: Piece[] = [
+    { offset: 0, length: 40, raw: [{ speaker: "S1", text: "un", start: 0, end: 15 }, { speaker: "S2", text: "deux", start: 16, end: 30 }], voices: { S1: voice(1, 0.1, 0), S2: voice(0, 1, 0.1) } },
+    { offset: 38, length: 40, raw: [{ speaker: "1_0:A", text: "trois", start: 3, end: 15 }, { speaker: "1_0:B", text: "quatre", start: 16, end: 30 }, { speaker: "1_0:C", text: "oui", start: 31, end: 31.3 }], voices: { "1_0:A": voice(0.1, 1, 0), "1_0:B": voice(1, 0, 0.1) } },
+    { offset: 76, length: 40, raw: [{ speaker: "2_0:A", text: "cinq", start: 3, end: 20 }], voices: { "2_0:A": voice(0, 0.1, 1) } },
+  ];
+  const labels = (count?: number) => linkSpeakers(pieces, count).flatMap((p) => p.raw.map((r) => r.speaker));
+  const auto = labels();
+  assert.deepEqual(auto.slice(0, 4), ["S1", "S2", "S2", "S1"]);
+  assert.equal(new Set(auto).size, 3);
+  assert.equal(new Set(labels(2)).size, 2);
+  assert.equal(new Set(labels(1)).size, 1);
+  const bare = pieces.map((p) => ({ ...p, voices: undefined }));
+  assert.equal(new Set(linkSpeakers(bare, 2).flatMap((p) => p.raw.map((r) => r.speaker))).size, 2);
+  assert.equal(buildDiarizationResult({ title: "t", method: "m", raw: [{ speaker: "S10", text: "x", start: 0, end: 1 }] }).speakers[0]!.label, "Locuteur 1");
+  console.log("ok voices linked across parts, speaker count honoured");
+
+  // Word times place French words even when the engine answered in English.
+  const said = ["Je dors mal depuis lundi.", "Et vous ?"];
+  const timedSaid = withTimedText(
+    [
+      { speaker: "A", text: "I have been sleeping badly since Monday and you know", start: 0, end: 2.2 },
+      { speaker: "B", text: "You?", start: 2.4, end: 3.4 },
+    ],
+    said.map((s) => ({ source: s, french: s })),
+    [["Je", 0.1], ["dors", 0.4], ["mal", 0.8], ["depuis", 1.1], ["lundi", 1.5], ["Et", 2.5], ["vous", 2.8]].map(([word, t]) => ({ word: String(word), start: Number(t), end: Number(t) + 0.25 })),
+    4,
+  )!;
+  assert.deepEqual(timedSaid.map((s) => [s.speaker, s.text]), [["A", said[0]], ["B", said[1]]]);
+  assert.equal(withTimedText(timedSaid, [{ source: said[0]!, french: said[0]! }], [{ word: "autre", start: 0, end: 1 }], 4), null);
+
+  const va = voice(1, 0, 0, 0).vec;
+  const vb = voice(0, 1, 0, 0).vec;
+  assert.ok(unpackVoice(packVoice(va))[0]! > 0.99);
+  const line = (speaker: string, text: string, t: number, seg: number) =>
+    text.split(" ").map((w, i) => ({ speaker, text: w, start: t + i * 0.4, end: t + i * 0.4 + 0.3, seg }));
+  const win = (t: number, v: number[]) => ({ t, d: 2, v: packVoice(v) });
+  const flat = (l: { text: string }[]) => l.map((s) => s.text).join(" ");
+  const talk = [
+    ...line("S1", "Bonjour merci d'être venu ce matin.", 0, 0),
+    ...line("S2", "Merci de me recevoir aujourd'hui.", 3, 1),
+    ...line("S1", "Oui.", 5.5, 2),
+    ...line("S2", "Je voulais vous parler du travail.", 6, 3),
+    // The engine gave this sentence to the wrong speaker.
+    ...line("S2", "Racontez moi ce qui se passe là-bas.", 9, 3),
+    ...line("S1", "Prenez votre temps pour répondre.", 12, 4),
+  ];
+  const wins = [0, 1, 9, 10, 11, 12, 13].map((t) => win(t, va)).concat([3, 4, 5, 6, 7].map((t) => win(t, vb)));
+  const refined = refineTurns(talk, wins, { S1: [va], S2: [vb] });
+  assert.equal(flat(refined), flat(talk), "refinement keeps every word in order");
+  const who = (w: string) => refined.find((s) => s.text.split(" ").includes(w))!.speaker;
+  assert.equal(who("Racontez"), "S1", "voice print corrects a mislabelled sentence");
+  assert.equal(who("voulais"), "S2");
+  assert.equal(who("Oui."), "S1", "short interjection kept");
+
+  const cut = [...line("S1", "Je pense que nous pouvons y aller", 0, 0), ...line("S2", "demain. Non je préfère rester ici.", 3, 1)];
+  const reviewed = refineTurns(cut, [], {});
+  assert.deepEqual(reviewed.map((s) => [s.speaker, s.text]), [
+    ["S1", "Je pense que nous pouvons y aller"],
+    ["S1", "demain."],
+    ["S2", "Non je préfère rester ici."],
+  ]);
+  const assembled = assemblePieces([
+    { offset: 0, length: 10, raw: [{ speaker: "S1", text: "un deux trois quatre", start: 7, end: 10, wordTimes: [7, 7.3, 8.2, 8.5, 8.8, 9.1, 9.4, 9.7] }] },
+    { offset: 8, length: 10, raw: [{ speaker: "S1", text: "deux trois quatre cinq ?", start: 0, end: 4, wordTimes: [0.2, 0.5, 0.8, 1.1, 1.4, 1.7, 3, 3.3] }] },
+  ]);
+  assert.equal(flat(assembled), "un deux trois quatre cinq ?");
+  assert.equal(flat(assemblePieces(pieces)), flat(stitchPieces(linkSpeakers(pieces))), "untimed parts keep the plain join");
+  console.log("ok word timing, voice check and boundary review");
+
+  const turns = resultToTurns(buildDiarizationResult({ title: "t", method: "m", raw: [
+    { speaker: "S1", text: "un", start: 0, end: 2 },
+    { speaker: "S1", text: "deux", start: 3.5, end: 5 },
+    { speaker: "S2", text: "trois", start: 5.1, end: 6 },
+    { speaker: "S1", text: "quatre", start: 6.1, end: 6.8 },
+    { speaker: "S1", text: "cinq.", start: 12, end: 13 },
+    { speaker: "S1", text: "six", start: 16, end: 17 },
+    { speaker: "S1", text: "sept", start: 20, end: 21 },
+    { speaker: "S2", text: "huit", start: 21.2, end: 22 },
+  ] }));
+  assert.deepEqual(turns.map((t) => t.text), ["un deux", "trois", "quatre", "cinq.", "six sept", "huit"]);
+  console.log("ok same-speaker turns merged over short pauses");
+
+  assert.equal(parseSpeakerCount("2"), 2);
+  assert.equal(parseSpeakerCount(""), undefined);
+  assert.equal(parseSpeakerCount("99"), undefined);
+  assert.deepEqual(parseVocabulary(" Jean-Marc Thévenet, EMDR;emdr\n<a>b> , -- "), ["Jean-Marc Thévenet", "EMDR", "a b"]);
+  assert.match(app, /id="speaker-count"/);
+  assert.match(app, /id="vocabulary"/);
+  console.log("ok optional speaker count and vocabulary");
+
+  // A failed import stops its other requests and names the failing step.
+  const realFetch = globalThis.fetch;
+  const seen: string[] = [];
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const form = init!.body as FormData;
+    const phase = String(form.get("phase"));
+    const i = Number(form.get("chunkIndex"));
+    seen.push(`${phase}:${i}`);
+    if (phase === "run") return Response.json({ ok: true, prepared: true, partCount: 6 });
+    if (phase !== "part") return Response.json({ ok: true });
+    if (i < 2) return Response.json({ ok: true, offsetSec: i * 40, lengthSec: 40, raw: [] });
+    if (i === 2) return Response.json({ error: "Échec.", retryable: false }, { status: 500 });
+    await new Promise((r) => setTimeout(r, 50));
+    return Response.json({ error: "Occupé.", retryable: true }, { status: 503 });
+  }) as typeof fetch;
+  const messages: string[] = [];
+  await assert.rejects(
+    diarizeServerMp3Parts({ parts: [new File(["x"], "a")], title: "t", engine: "openai", onProgress: (m) => messages.push(m) }),
+    /Échec\. \[transcription 3\/6 · HTTP 500\]/,
+  );
+  const after = [messages.length, seen.length];
+  await new Promise((r) => setTimeout(r, 1_500));
+  assert.deepEqual([messages.length, seen.length], after, "nothing runs after a failed import");
+  globalThis.fetch = realFetch;
+  console.log("ok a failed import stops its other requests and names the step");
+
+  const eta = new ImportEta(4, 180, 1, 2, 0);
+  assert.equal(eta.remainingMs(0), null, "no estimate before the first request");
+  eta.sliceDone();
+  const first = eta.remainingMs(1_000)!;
+  assert.ok(first > 3_000, "estimate covers the later phases");
+  eta.startPrepare(4_000);
+  eta.prepareStepDone(90, 5_000);
+  assert.ok(eta.remainingMs(5_000)! > 0);
+  eta.startTranscribe(4, 180, 6_000);
+  const finish = (i: number, at: number) => eta.partDone(i, at);
+  eta.partStarted(0, 6_000);
+  finish(0, 16_000);
+  assert.equal(eta.remainingMs(16_000), 20_000);
+  eta.partStarted(1, 16_000);
+  finish(1, 26_000);
+  assert.equal(eta.remainingMs(26_000), 10_000);
+  eta.partStarted(2, 26_000);
+  eta.partStarted(3, 26_000);
+  finish(2, 34_000);
+  assert.ok(eta.remainingMs(34_000)! < 2_000, "a part already running is nearly done");
+  finish(3, 36_000);
+  assert.equal(eta.remainingMs(36_000), 0);
+  assert.equal(formatRemaining(12_000), "environ 15 s restantes");
+  assert.equal(formatRemaining(58_000), "environ 1 min restante");
+  assert.equal(formatRemaining(150_000), "environ 3 min restantes");
+  console.log("ok remaining-time estimate");
 }
 
 main().catch((err) => {

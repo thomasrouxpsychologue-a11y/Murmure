@@ -45,4 +45,6 @@ export type RawDiarizedSegment = {
   start?: number;
   end?: number;
   confidence?: number;
+  /** Measured [start, end] of each word of `text`, flattened. */
+  wordTimes?: number[];
 };

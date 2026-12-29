@@ -86,7 +86,19 @@ export async function apiFetch(input: RequestInfo | URL, init: ApiFetchInit = {}
   const { timeoutMs, ...rest } = init;
   const headers = apiHeaders(rest.headers);
   const ac = timeoutMs && timeoutMs > 0 ? new AbortController() : null;
-  const timer = ac && setTimeout(() => ac.abort(), timeoutMs);
+  let timedOut = false;
+  const timer =
+    ac &&
+    setTimeout(() => {
+      timedOut = true;
+      ac.abort();
+    }, timeoutMs);
+  const outer = rest.signal;
+  const forward = () => ac?.abort();
+  if (ac && outer) {
+    if (outer.aborted) ac.abort();
+    else outer.addEventListener("abort", forward, { once: true });
+  }
   let res: Response;
   try {
     res = await fetch(input, {
@@ -107,7 +119,7 @@ export async function apiFetch(input: RequestInfo | URL, init: ApiFetchInit = {}
       });
     }
   } catch (err) {
-    if (ac?.signal.aborted) {
+    if (timedOut) {
       const e = new Error("Délai dépassé en attendant le serveur (timeout).");
       e.name = "TimeoutError";
       throw e;
@@ -115,6 +127,7 @@ export async function apiFetch(input: RequestInfo | URL, init: ApiFetchInit = {}
     throw err;
   } finally {
     if (timer) clearTimeout(timer);
+    outer?.removeEventListener("abort", forward);
   }
 
   if (res.type === "opaqueredirect" || res.status === 0) {
