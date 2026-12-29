@@ -349,11 +349,12 @@ async function main() {
   const finished = [0, 1, 2].map((index) => ({ engine: "openai" as const, index, subTotal: 1, subIndex: 0 }));
   assert.equal(countFinished(finished), 3);
   calls.length = 0;
+  notes.length = 0;
   state = { state: { ...base, staged: [], uploaded: true, finished }, prepared: true, partCount: 3 };
   const second = await diarizeServerMp3Parts({ ...resumeOpts, parts: [], resume: (await findImport(job)).point! });
   assert.ok(!calls.some((c) => /^(stage|run)/.test(c)), "upload and preparation are not repeated");
   assert.deepEqual(second.result, once.result);
-  assert.match(notes[1]!, /3\/3 parties déjà transcrites/);
+  assert.match(notes[0]!, /3\/3 parties déjà transcrites/);
   calls.length = 0;
   fail = true;
   state = { state: { ...base, staged: [], uploaded: true, finished: finished.slice(0, 1), active: [{ engine: "openai", index: 1, subTotal: 2, subIndex: 0 }] }, prepared: true, partCount: 3 };
