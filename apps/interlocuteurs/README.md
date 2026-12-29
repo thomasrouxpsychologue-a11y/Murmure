@@ -28,6 +28,12 @@
 - L’historique s’affiche sur `/`, `/mobile` et `/desktop`. On peut y rouvrir ou supprimer une diarisation.
 - `/api/history` transfère les entrées par morceaux sous la limite de la passerelle. Les tables `audio_stage_*` restent temporaires.
 
+## Icône et installation
+
+- `src/app/favicon.ico` (16, 32, 48 px), `src/app/apple-icon.png` (180 px), `public/icons/icon-192.png`, `src/app/icon.png` (512 px) et `public/icons/icon-maskable-512.png` pour les masques Android.
+- Le manifeste est demandé avec les cookies de session, sinon la passerelle privée le refuse.
+- Une installation depuis `/desktop` ouvre `/desktop` (`/manifest-desktop.webmanifest`) ; depuis `/` ou `/mobile`, elle ouvre `/mobile` (`/manifest.webmanifest`).
+
 ## Live
 
 **https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-29d`).

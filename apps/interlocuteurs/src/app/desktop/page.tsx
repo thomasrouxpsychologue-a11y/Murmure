@@ -1,5 +1,11 @@
 import { DiarizeApp } from "../../components/DiarizeApp";
+import { ManifestLink } from "../../components/ManifestLink";
 
 export default function DesktopPage() {
-  return <DiarizeApp surface="desktop" />;
+  return (
+    <>
+      <ManifestLink surface="desktop" />
+      <DiarizeApp surface="desktop" />
+    </>
+  );
 }
