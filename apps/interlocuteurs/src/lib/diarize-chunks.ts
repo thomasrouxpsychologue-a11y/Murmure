@@ -2,9 +2,10 @@
  * Client: upload slices → server prepare → short idempotent part requests → stitch.
  */
 
+import { canSplitWindow, runWindows, type PartWindow } from "./adaptive-parts";
 import { apiFetch, isAuthSessionError } from "./api-fetch";
 import { isAppleWebKit } from "./audio-file";
-import { CHUNK_RETRY_BYTES, CLIENT_UPLOAD_BYTES, DIARIZE_PARALLEL, MIN_UPLOAD_BYTES } from "./audio-limits";
+import { CHUNK_OVERLAP_SECONDS, CHUNK_RETRY_BYTES, CLIENT_UPLOAD_BYTES, DIARIZE_PARALLEL, MIN_UPLOAD_BYTES, REQUEST_BUDGET_MS } from "./audio-limits";
 import {
   prepareClientWhisperParts,
   resliceParts,
@@ -49,6 +50,10 @@ type ApiResponse = {
   windows?: VoiceWindow[];
   method?: string;
   precision?: boolean;
+  deferred?: boolean;
+  diarizeMs?: number;
+  budgetMs?: number;
+  resumeMs?: number;
 };
 
 class ApiError extends Error {
@@ -326,7 +331,7 @@ export async function diarizeServerMp3Parts(opts: {
       if (!prepared.prepared && prepared.prepareStep === step) break;
     }
     const partCount = prepared?.partCount || 0;
-    if (!prepared?.prepared || partCount < 1) {
+    if (!prepared?.prepared || partCount < 1 || !(prepared.durationSec! > 0)) {
       throw new Error("Préparation audio incomplète. Réimportez le fichier. [préparation · incomplète]");
     }
 
@@ -337,58 +342,68 @@ export async function diarizeServerMp3Parts(opts: {
     let method = "gpt-4o-transcribe-diarize";
     let precision = false;
     let done = 0;
-    let split = 1;
-    let slowParts = 0;
-
-    const runPart = async (i: number) => {
-      eta.partStarted(i);
-      for (let subTotal = split; ; subTotal *= 2) {
-        const local: Piece[] = [];
-        try {
-          for (let subIndex = 0; subIndex < subTotal; subIndex++) {
-            const fields = () => ({ ...base(), phase: "part", chunkIndex: i, chunkTotal: partCount, subIndex, subTotal, ...hints });
-            const canSplit = subTotal < 4;
-            const stopOn = (err: unknown, attempt: number) =>
-              (err instanceof ApiError && err.code === "fallback") || (canSplit && isSlow(err) && attempt >= 2);
-            let data: ApiResponse;
-            try {
-              data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, signal });
-            } catch (err) {
-              if (!(err instanceof ApiError && err.code === "fallback")) throw err;
-              engine = "openai";
-              progress("Précision indisponible — diarisation OpenAI (secours)…");
-              data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, signal });
-            }
-            local.push({ offset: data.offsetSec ?? 0, length: data.lengthSec ?? 0, raw: data.raw ?? [], voices: data.voices, windows: data.windows });
-            method = data.method || method;
-            precision = precision || Boolean(data.precision);
-          }
-          pieces.push(...local);
-          break;
-        } catch (err) {
-          if (signal.aborted) throw err;
-          if (subTotal < 4 && isSlow(err)) {
-            // One slow part is cut alone; later parts follow only if it keeps happening.
-            if (subTotal === split) slowParts += 1;
-            if (slowParts >= 2) split = Math.max(split, subTotal * 2);
-            progress(`Partie ${i + 1}/${partCount} trop lente — découpe plus fine…`);
-            continue;
-          }
-          throw err;
-        }
-      }
-      done += 1;
-      eta.partDone(i);
-      progress(`Diarisation ${done}/${partCount}…`);
-      report();
-    };
 
     progress(`Diarisation 0/${partCount}…`);
-    const order = Array.from({ length: partCount }, (_, i) => i);
-    // The first parts run alone so later ones reuse the same speaker voices.
-    const seed = Math.min(partCount, SEED_PARTS);
-    for (const i of order.slice(0, seed)) await runPart(i);
-    await mapPool(order.slice(seed), partParallel, runPart, stop);
+    const durationSec = prepared.durationSec ?? 0;
+    const starts = prepared.partStartsSec ?? [0];
+    let busyMs = 0;
+    let calls = 0;
+    const send = async (w: PartWindow) => {
+      let chunkIndex = 0;
+      while (chunkIndex + 1 < starts.length && starts[chunkIndex + 1]! * 1000 <= w.fromMs) chunkIndex++;
+      const fields = () => ({
+        ...base(),
+        phase: "part",
+        chunkIndex,
+        chunkTotal: partCount,
+        fromMs: w.fromMs,
+        ...(w.toMs != null ? { toMs: w.toMs } : {}),
+        ...(w.exactFrom ? { exactFrom: 1 } : {}),
+        ...hints,
+      });
+      const spanSec = ((w.toMs ?? durationSec * 1000) - w.fromMs) / 1000;
+      // A call the host cut off is shortened too; the app's own "slow" here means the piece is already minimal.
+      const cutByHost = (err: unknown) => !(err instanceof ApiError) && isSlow(err) && canSplitWindow(spanSec);
+      const stopOn = (err: unknown) => (err instanceof ApiError && err.code === "fallback") || cutByHost(err);
+      const began = Date.now();
+      let data: ApiResponse;
+      try {
+        try {
+          data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, signal });
+        } catch (err) {
+          if (!(err instanceof ApiError && err.code === "fallback")) throw err;
+          engine = "openai";
+          progress("Précision indisponible — diarisation OpenAI (secours)…");
+          data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, signal });
+        }
+      } catch (err) {
+        if (signal.aborted || !cutByHost(err)) throw err;
+        data = { deferred: true, lengthSec: spanSec, diarizeMs: REQUEST_BUDGET_MS };
+      }
+      busyMs += Date.now() - began;
+      return { ...data, lengthSec: data.lengthSec ?? 0 };
+    };
+    await runWindows({
+      durationMs: Math.round(durationSec * 1000),
+      plannedCutsMs: starts.slice(1).map((s) => Math.round((s + CHUNK_OVERLAP_SECONDS / 2) * 1000)),
+      parallel: partParallel,
+      seed: SEED_PARTS,
+      send,
+      onResult: (_w, data) => {
+        pieces.push({ offset: data.offsetSec ?? 0, length: data.lengthSec, raw: data.raw ?? [], voices: data.voices, windows: data.windows });
+        method = data.method || method;
+        precision = precision || Boolean(data.precision);
+      },
+      onSplit: () => progress("OpenAI répond lentement — découpe plus fine…"),
+      onCovered: (coveredSec) => {
+        calls += 1;
+        eta.covered(coveredSec, busyMs, calls);
+        done = Math.min(partCount, Math.floor((coveredSec / durationSec) * partCount + 0.01));
+        progress(`Diarisation ${done}/${partCount}…`);
+        report();
+      },
+      onFailure: () => stop.abort(),
+    });
 
     const raw = assemblePieces(pieces, speakerCount);
     if (!raw.length) {

@@ -2,7 +2,7 @@
  * Turn every passage of a transcript into French before anyone sees it.
  */
 
-import { DiarizeError } from "./diarize-error";
+import { DiarizeError, isQuotaRefusal, quotaError } from "./diarize-error";
 import { looksForeign, transcriptSentences, type SentencePair } from "./french-transcript";
 
 const MODELS = [
@@ -71,14 +71,12 @@ async function request(
     cancel?.removeEventListener("abort", stop);
   }
 
+  if (isQuotaRefusal(status, body)) throw quotaError();
   if (status === 404 || ((status === 400 || status === 403) && /model/i.test(body))) return null;
   if (status === 401 || status === 403) {
     throw new DiarizeError("Clé OpenAI refusée (401/403). Vérifiez OPENAI_API_KEY dans les secrets Cursor.", 500);
   }
   if (status === 429) {
-    if (/insufficient_quota|billing/i.test(body)) {
-      throw new DiarizeError("Quota OpenAI épuisé. Vérifiez la facturation du compte OpenAI.", 500);
-    }
     throw new DiarizeError("OpenAI saturé (429). Nouvel essai dans un instant.", 429, true);
   }
   if (status === 408 || status === 409 || status >= 500) {

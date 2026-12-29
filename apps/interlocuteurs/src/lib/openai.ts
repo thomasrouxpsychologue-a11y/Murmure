@@ -1,9 +1,11 @@
+import { canSplitWindow } from "./adaptive-parts";
 import { OPENAI_CALL_TIMEOUT_MS, PCM_BYTES_PER_SEC } from "./audio-limits";
-import { DiarizeError } from "./diarize-error";
+import { DiarizeError, isQuotaError, isQuotaRefusal, quotaError } from "./diarize-error";
+import { coveredBy, readDiarizeStream } from "./diarize-stream";
 import { needsOpenAiNormalize, normalizeToPcmWav16k } from "./ffmpeg-normalize";
 import { looksFrench, withFrenchText, type SentencePair } from "./french-transcript";
 import { passagesToFrench, transcriptToFrench } from "./translate-french";
-import { withTimedText, type TimedWord } from "./word-timing";
+import { timedTextUntil, withTimedText, type TimedWord } from "./word-timing";
 import { isSilentPcm, wavPcm, wrapPcm16k } from "./wav-split";
 
 const DIARIZE_FIELDS = {
@@ -32,6 +34,16 @@ const WORD_TIME_FIELDS = {
 const WORD_TIME_DELAY_MS = 500;
 /** How long a finished part waits for word times before placing words without them. */
 const WORD_TIME_GRACE_MS = 4_000;
+/** Shortest beginning of a slow call worth keeping. */
+const MIN_KEPT_SEC = 8;
+/** Time kept after a cut-short call to assemble and store its result. */
+const KEPT_RESERVE_MS = 600;
+/** Stop waiting once the rest of a call is expected this far past the deadline. */
+const HOPELESS = 1.3;
+/** Prepare to keep a partial result once the call is expected this close to the deadline. */
+const AT_RISK = 0.85;
+/** OpenAI delivers segments about 25 s of audio at a time. */
+const BURST_SEC = 25;
 
 export function sanitizeApiKey(value: string | undefined | null): string {
   if (!value) return "";
@@ -149,22 +161,96 @@ async function postDiarize(
     });
     return { status: res.status, body: await res.text() };
   } catch (err) {
-    if (ac.signal.aborted) {
-      throw new DiarizeError("Diarisation vocale trop lente (timeout OpenAI).", 503, true, "slow");
-    }
-    throw new DiarizeError(
-      `Réseau OpenAI indisponible : ${err instanceof Error ? err.message : "échec"}`,
-      503,
-      true,
-    );
+    if (ac.signal.aborted) throw tooSlow();
+    throw unreachable(err);
   } finally {
     clearTimeout(timer);
+  }
+}
+
+const tooSlow = () => new DiarizeError("Diarisation vocale trop lente (timeout OpenAI).", 503, true, "slow");
+const unreachable = (err: unknown) =>
+  new DiarizeError(`Réseau OpenAI indisponible : ${err instanceof Error ? err.message : "échec"}`, 503, true);
+
+type DiarizeReply = {
+  status: number;
+  body: string;
+  /** Set when only the beginning arrived: seconds covered and when they arrived. */
+  kept?: { untilSec: number; at: number };
+};
+
+/** Diarization call read as a stream, so a call that runs out of time keeps what it delivered. */
+async function streamDiarize(
+  key: string,
+  bytes: Uint8Array,
+  refs: SpeakerReference[],
+  deadline: number,
+  durationSec: number,
+  cancel: AbortSignal,
+  onHeard?: (segments: DiarizedSegment[]) => void,
+): Promise<DiarizeReply> {
+  const { body, contentType } = buildAudioMultipart(bytes, refs, { ...DIARIZE_FIELDS, stream: "true" });
+  const started = Date.now();
+  const ac = new AbortController();
+  const abort = () => ac.abort();
+  const timer = setTimeout(abort, Math.max(1, deadline - started));
+  if (cancel.aborted) abort();
+  cancel.addEventListener("abort", abort, { once: true });
+  const usable = (covered: number) => covered >= MIN_KEPT_SEC && covered < durationSec;
+  let covered = 0;
+  const reserve = setTimeout(() => {
+    if (usable(covered)) abort();
+  }, Math.max(1, deadline - KEPT_RESERVE_MS - started));
+  let heard = 0;
+  try {
+    const res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": contentType },
+      body: new Uint8Array(body.buffer, body.byteOffset, body.byteLength) as BodyInit,
+      signal: ac.signal,
+    });
+    if (!res.ok || !res.body || !/event-stream/i.test(res.headers.get("content-type") ?? "")) {
+      return { status: res.status, body: await res.text() };
+    }
+    let gaveUp = false;
+    const out = await readDiarizeStream(res.body, ac.signal, (sec, at, segments) => {
+      covered = sec;
+      if (!usable(sec)) return false;
+      const limit = deadline - KEPT_RESERVE_MS;
+      // A pause before the end of a burst must not make the call look slower.
+      const done = Math.max(sec, Math.floor((sec + 5) / BURST_SEC) * BURST_SEC);
+      const expected = started + ((at - started) * durationSec) / done;
+      if (segments.length > heard && expected - started > (deadline - started) * AT_RISK) {
+        heard = segments.length;
+        onHeard?.(parseDiarizeResponse({ segments }, durationSec).segments);
+      }
+      gaveUp = Date.now() >= limit || expected - started > (deadline - started) * HOPELESS;
+      return gaveUp;
+    });
+    if (out.error && isQuotaRefusal(429, out.error)) throw quotaError();
+    if (out.complete) return { status: 200, body: JSON.stringify({ text: out.text, segments: out.segments }) };
+    const untilSec = coveredBy(out.segments);
+    if (usable(untilSec)) {
+      return { status: 200, body: JSON.stringify({ segments: out.segments }), kept: { untilSec, at: out.lastAt } };
+    }
+    if (ac.signal.aborted || gaveUp) throw tooSlow();
+    throw new DiarizeError("Réponse OpenAI interrompue.", 503, true);
+  } catch (err) {
+    if (err instanceof DiarizeError) throw err;
+    if (ac.signal.aborted) throw tooSlow();
+    throw unreachable(err);
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(reserve);
+    cancel.removeEventListener("abort", abort);
+    abort();
   }
 }
 
 function checkOpenAiStatus(res: { status: number; body: string }): void {
   if (res.status >= 200 && res.status < 300) return;
   const clipped = res.body.slice(0, 280);
+  if (isQuotaRefusal(res.status, res.body)) throw quotaError();
   if (res.status === 401 || res.status === 403) {
     throw new DiarizeError(
       "Clé OpenAI refusée (401/403). Vérifiez OPENAI_API_KEY dans les secrets Cursor.",
@@ -172,9 +258,6 @@ function checkOpenAiStatus(res: { status: number; body: string }): void {
     );
   }
   if (res.status === 429) {
-    if (/insufficient_quota|billing/i.test(res.body)) {
-      throw new DiarizeError("Quota OpenAI épuisé. Vérifiez la facturation du compte OpenAI.", 500);
-    }
     throw new DiarizeError("OpenAI saturé (429). Nouvel essai dans un instant.", 429, true);
   }
   if (res.status === 408 || res.status === 409 || res.status >= 500) {
@@ -228,11 +311,12 @@ async function frenchText(
 }
 
 /** Timed words of one part. Optional: any failure yields none. */
-async function wordTimes(key: string, wav: Uint8Array, deadline: number, cancel: AbortSignal): Promise<TimedWord[]> {
+async function wordTimes(key: string, wav: Uint8Array, deadline: number, cancel: AbortSignal, onQuota: (err: DiarizeError) => void): Promise<TimedWord[]> {
   try {
     await new Promise((r) => setTimeout(r, WORD_TIME_DELAY_MS));
     if (cancel.aborted) return [];
     const res = await postDiarize(key, wav, [], Math.max(1, deadline - Date.now()), WORD_TIME_FIELDS, cancel);
+    if (isQuotaRefusal(res.status, res.body)) onQuota(quotaError());
     if (res.status < 200 || res.status >= 300) return [];
     const words = (JSON.parse(res.body) as { words?: TimedWord[] }).words;
     return Array.isArray(words) ? words.filter((w) => w && typeof w.word === "string") : [];
@@ -270,8 +354,15 @@ export async function segmentsToFrench<T extends { text: string }>(
  */
 export async function whisperTranscribeDiarized(
   file: File,
-  opts: { refs?: SpeakerReference[]; timeoutMs?: number; vocabulary?: string[] } = {},
-): Promise<{ text: string; segments: DiarizedSegment[] }> {
+  opts: { refs?: SpeakerReference[]; timeoutMs?: number; vocabulary?: string[]; adaptive?: boolean; onHeard?: (segments: DiarizedSegment[]) => void } = {},
+): Promise<{
+  text: string;
+  segments: DiarizedSegment[];
+  /** Time the diarization call took. */
+  diarizeMs?: number;
+  /** Set when only this many seconds from the start were transcribed. */
+  keptSec?: number;
+}> {
   const key = sanitizeApiKey(process.env.OPENAI_API_KEY);
   if (!key) throw new DiarizeError("OPENAI_API_KEY manquante.", 500);
 
@@ -289,7 +380,20 @@ export async function whisperTranscribeDiarized(
   const wav = wrapPcm16k(pcm);
 
   const cancel = new AbortController();
-  const diarize = postDiarize(key, wav, opts.refs ?? [], Math.max(1, deadline - Date.now()));
+  const refs = opts.refs ?? [];
+  const sentAt = Date.now();
+  const call = (withRefs: SpeakerReference[], stream = Boolean(opts.adaptive) && canSplitWindow(durationSec)): Promise<DiarizeReply> =>
+    stream
+      ? streamDiarize(key, wav, withRefs, deadline, durationSec, cancel.signal, opts.onHeard)
+      : postDiarize(key, wav, withRefs, Math.max(1, deadline - Date.now()), DIARIZE_FIELDS, cancel.signal);
+  const diarize = call(refs);
+  // Exhausted credits seen by any of the calls end the wait at once.
+  let quota: DiarizeError | null = null;
+  const onQuota = (err: unknown) => {
+    if (!isQuotaError(err) || quota) return;
+    quota = err;
+    cancel.abort();
+  };
   // Two uploads opened at the same instant sometimes leave the diarization call hanging.
   let release = () => {};
   const delay = new Promise<void>((resolve) => {
@@ -305,30 +409,51 @@ export async function whisperTranscribeDiarized(
     const text = await frenchText(key, wav, deadline, cancel.signal, opts.vocabulary ?? []);
     return text ? transcriptToFrench(key, text, deadline, cancel.signal) : [];
   });
-  french.catch(() => undefined);
-  const timing = delay.then(() => (cancel.signal.aborted ? [] : wordTimes(key, wav, deadline, cancel.signal)));
+  french.catch(onQuota);
+  const timing = delay.then(() => (cancel.signal.aborted ? [] : wordTimes(key, wav, deadline, cancel.signal, onQuota)));
+  const refused = (r: DiarizeReply) => (r.status === 400 || r.status === 422) && !isQuotaRefusal(r.status, r.body);
   try {
     let res = await diarize;
-    if ((res.status === 400 || res.status === 422) && opts.refs?.length) {
-      const left = deadline - Date.now();
-      if (left > 5_000) res = await postDiarize(key, wav, [], left);
+    if (refused(res) && opts.adaptive && /stream/i.test(res.body) && deadline - Date.now() > 5_000) {
+      res = await call(refs, false);
+    }
+    if (refused(res) && refs.length && deadline - Date.now() > 5_000) {
+      res = await call([], false);
     }
 
     checkOpenAiStatus(res);
+    const diarizeMs = Math.max(1, (res.kept?.at ?? Date.now()) - sentAt);
     const diarized = parseDiarizeResponse(readOpenAiJson(res.body), durationSec);
-    if (!diarized.segments.length) return diarized;
+    if (!diarized.segments.length) {
+      if (res.kept) throw tooSlow();
+      return diarized;
+    }
 
     release();
+    if (res.kept) {
+      const wait = Math.max(0, deadline - KEPT_RESERVE_MS / 2 - Date.now());
+      const [pairs, timed] = await Promise.all([
+        within<SentencePair[] | null>(french.catch(() => null), wait, null),
+        within<TimedWord[]>(timing, wait, []),
+      ]);
+      if (quota) throw quota;
+      const keptSec = res.kept.untilSec;
+      const segments = pairs?.length ? timedTextUntil(diarized.segments, pairs, timed, durationSec, keptSec) : null;
+      if (!segments?.length) throw tooSlow();
+      return { text: segments.map((s) => s.text).join(" "), segments, diarizeMs, keptSec };
+    }
     const pairs = await french;
     if (!pairs.length) {
       // No words heard by the French model: keep only diarized text that is French.
       const segments = await segmentsToFrench(key, diarized.segments.filter((s) => looksFrench(s.text)), deadline);
-      return { text: segments.map((s) => s.text).join(" "), segments };
+      return { text: segments.map((s) => s.text).join(" "), segments, diarizeMs };
     }
     const source = pairs.map((p) => p.source).join(" ");
     const timed = await within<TimedWord[]>(timing, Math.min(WORD_TIME_GRACE_MS, deadline - Date.now()), []);
     const segments = withTimedText(diarized.segments, pairs, timed, durationSec) ?? withFrenchText(diarized.segments, source, pairs);
-    return { text: segments.map((s) => s.text).join(" "), segments };
+    return { text: segments.map((s) => s.text).join(" "), segments, diarizeMs };
+  } catch (err) {
+    throw quota ?? err;
   } finally {
     cancel.abort();
   }

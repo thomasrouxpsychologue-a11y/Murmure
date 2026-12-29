@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
-import { PCM_BYTES_PER_SEC, PCM_RATE } from "../../../lib/audio-limits";
+import { canSplitWindow } from "../../../lib/adaptive-parts";
+import { CHUNK_OVERLAP_SECONDS, PCM_BYTES_PER_SEC, PCM_RATE } from "../../../lib/audio-limits";
 import type { RawDiarizedSegment } from "../../../lib/diarization-types";
-import { DiarizeError } from "../../../lib/diarize-error";
+import { DiarizeError, isQuotaError } from "../../../lib/diarize-error";
 import {
   hasOpenAiKey,
   rateLimit,
@@ -27,6 +28,7 @@ import {
   readPartPcm,
   readPreparedWavMeta,
   readSpeakerRefs,
+  readWindowPcm,
   prepareStep,
   stageAudioChunk,
   subRange,
@@ -155,6 +157,9 @@ type PartPayload = {
   windows?: VoiceWindow[];
   method: string;
   precision: boolean;
+  diarizeMs?: number;
+  budgetMs?: number;
+  resumeMs?: number;
 };
 
 async function handlePart(form: FormData, viewerSub: string, uploadId: string, engine: string, budget: RequestBudget) {
@@ -171,15 +176,37 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
   const meta = await readPreparedWavMeta(viewerSub, uploadId);
   if (chunkIndex >= meta.partCount) return jsonError("Index de partie audio hors limites.", 400);
 
-  const key = `${engine}:${chunkIndex}:${subTotal}:${subIndex}`;
+  // Clients that size their own calls name a stretch of the whole recording.
+  const adaptive = str(form, "fromMs") !== "";
+  const fromMs = int(form, "fromMs", 0);
+  const toMs = str(form, "toMs") ? int(form, "toMs", 0) : undefined;
+  const exactFrom = str(form, "exactFrom") === "1";
+  if (adaptive && (!(fromMs >= 0) || (toMs !== undefined && !(toMs > fromMs)))) {
+    return jsonError("Fenêtre audio hors limites.", 400);
+  }
+
+  const key = adaptive
+    ? `${engine}:w:${fromMs}:${toMs ?? "end"}:${exactFrom ? 1 : 0}`
+    : `${engine}:${chunkIndex}:${subTotal}:${subIndex}`;
   const cached = await readCachedResult<PartPayload>(viewerSub, uploadId, key);
   if (cached) return json(cached);
 
-  const whole = await readPartPcm(viewerSub, uploadId, chunkIndex);
-  const range = subRange(whole, subIndex, subTotal);
-  const pcm = whole.subarray(range.start, range.end);
+  let pcm: Uint8Array;
+  let offsetSec: number;
+  let overlapSec: number;
+  if (adaptive) {
+    ({ pcm, offsetSec } = await readWindowPcm(viewerSub, uploadId, { fromMs, toMs, exactFrom }));
+    overlapSec = fromMs > 0 ? CHUNK_OVERLAP_SECONDS : 0;
+  } else {
+    const whole = await readPartPcm(viewerSub, uploadId, chunkIndex);
+    const range = subRange(whole, subIndex, subTotal);
+    pcm = whole.subarray(range.start, range.end);
+    offsetSec = (meta.partStartsSec[chunkIndex] ?? 0) + range.start / PCM_BYTES_PER_SEC;
+    overlapSec = range.overlapSec;
+  }
   const file = pcmToFile(pcm);
-  const scope = `${chunkIndex}_${subIndex}`;
+  const scope = adaptive ? `0_${fromMs}` : `${chunkIndex}_${subIndex}`;
+  const sentSec = pcm.length / PCM_BYTES_PER_SEC;
   const speakerCount = parseSpeakerCount(str(form, "speakerCount"));
   const vocabulary = parseVocabulary(str(form, "vocabulary"));
 
@@ -196,31 +223,69 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
       precision = true;
       if (hasOpenAiKey()) raw = await segmentsToFrench(sanitizeApiKey(process.env.OPENAI_API_KEY), raw, budget.workEnd);
     } catch (err) {
-      if (!hasOpenAiKey()) throw err;
+      if (!hasOpenAiKey() || isQuotaError(err)) throw err;
       console.warn("precision diarize failed, falling back to OpenAI", err instanceof Error ? err.message : err);
       throw new DiarizeError("Précision indisponible, bascule vers OpenAI.", 503, true, "fallback");
     }
   }
   let scan: VoiceScan | null = null;
   let windows: VoiceWindow[] = [];
+  let pace: Pick<PartPayload, "diarizeMs" | "budgetMs" | "resumeMs"> = {};
+  // Voices of what a slow call has delivered so far, ready in case it is cut short.
+  const early: { voices: Promise<Record<string, Voice>> | null; names: Map<string, string> } = { voices: null, names: new Map() };
   try {
     if (!precision) {
       const refs = await readSpeakerRefs(viewerSub, uploadId);
       if (budget.left() < MIN_TRANSCRIBE_MS) throw outOfTime();
       if (speakerCount !== 1) scan = scanVoices(pcm, budget.left());
-      const { segments } = await whisperTranscribeDiarized(file, { refs, vocabulary, timeoutMs: budget.left() });
+      const budgetMs = budget.left();
+      const began = Date.now();
+      let heard: Awaited<ReturnType<typeof whisperTranscribeDiarized>>;
+      try {
+        const whole = pcm;
+        const onHeard = (segments: DiarizedSegment[]) => {
+          if (speakerCount === 1 || !segments.length) return;
+          early.voices = voiceEmbeddings(whole, segments, budget.left()).catch(() => ({}));
+        };
+        heard = await whisperTranscribeDiarized(file, { refs, vocabulary, timeoutMs: budgetMs, adaptive, onHeard });
+      } catch (err) {
+        if (!adaptive || !(err instanceof DiarizeError) || err.code !== "slow" || !canSplitWindow(sentSec)) throw err;
+        // The client sends this stretch again in shorter pieces.
+        console.warn(`diarize-audio slow call on ${sentSec.toFixed(1)} s`);
+        return json({ ok: true, phase: "part", deferred: true, chunkIndex, offsetSec, lengthSec: sentSec, diarizeMs: Date.now() - began, budgetMs });
+      }
+      const { segments, diarizeMs, keptSec } = heard;
+      if (adaptive) pace = { diarizeMs, budgetMs };
+      if (keptSec != null) {
+        pcm = pcm.subarray(0, Math.floor(keptSec * PCM_RATE) * 2);
+        pace.resumeMs = Math.round((offsetSec + keptSec - CHUNK_OVERLAP_SECONDS) * 1000);
+      }
       raw = await stabilizeSpeakers(viewerSub, uploadId, segments, pcm, refs, scope, Math.min(4, speakerCount ?? 4), budget);
+      segments.forEach((s, i) => early.names.set(s.speaker, raw[i]!.speaker));
     }
   } finally {
     if (scan) windows = await scan.finish();
   }
-  const multi = meta.partCount > 1 || subTotal > 1;
+  if (pace.resumeMs != null) {
+    const kept = pcm.length / PCM_BYTES_PER_SEC;
+    windows = windows.filter((w) => w.t + w.d <= kept + 0.01);
+  }
+  const multi = meta.partCount > 1 || subTotal > 1 || (adaptive && (fromMs > 0 || toMs !== undefined || pace.resumeMs != null));
   const several = new Set(raw.map((s) => s.speaker)).size > 1;
   const linkable = speakerCount !== 1 && (multi || Boolean(speakerCount) || (several && windows.length > 0));
-  const voices = linkable && raw.length ? await voiceEmbeddings(pcm, raw, budget.left()).catch(() => ({})) : {};
+  let voices: Record<string, Voice> = {};
+  if (linkable && raw.length && early.voices && pace.resumeMs != null) {
+    const got = await beforeDeadline<Record<string, Voice>>(early.voices, budget.workEnd, () => ({}));
+    for (const [label, v] of Object.entries(got)) {
+      const name = early.names.get(label);
+      if (name) voices[name] = v;
+    }
+  } else if (linkable && raw.length) {
+    voices = await voiceEmbeddings(pcm, raw, budget.left()).catch(() => ({}));
+  }
   if (scan && raw.some((s) => s.wordTimes) && (multi || several)) {
     const changes = raw.slice(1).flatMap((s, i) => (s.speaker !== raw[i]!.speaker ? [s.wordTimes?.[0] ?? s.start ?? 0] : []));
-    windows = await scan.finish(changes, Math.min(SCAN_EXTRA_MS, budget.left()));
+    if (pace.resumeMs == null) windows = await scan.finish(changes, Math.min(SCAN_EXTRA_MS, budget.left()));
   } else {
     windows = [];
   }
@@ -231,14 +296,15 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
     chunkIndex,
     subIndex,
     subTotal,
-    offsetSec: (meta.partStartsSec[chunkIndex] ?? 0) + range.start / PCM_BYTES_PER_SEC,
+    offsetSec,
     lengthSec: pcm.length / PCM_BYTES_PER_SEC,
-    overlapSec: range.overlapSec,
+    overlapSec,
     raw,
     voices,
     windows,
     method,
     precision,
+    ...pace,
   };
   // A slow cache write must not hold back a finished result.
   await beforeDeadline(cacheResult(viewerSub, uploadId, key, payload), budget.end - 100, () => undefined);

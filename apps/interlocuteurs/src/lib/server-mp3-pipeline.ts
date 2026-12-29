@@ -735,6 +735,45 @@ export async function readPartPcm(sub: string, uploadId: string, index: number):
   return readRange(safeSub, id, l, part.start, part.end);
 }
 
+/** Furthest a cut chosen during the import may move into a pause. */
+const WINDOW_SEARCH = PCM_RATE;
+const toSample = (ms: number) => Math.round((ms * PCM_RATE) / 1000);
+
+/** Where a cut asked for at `ms` lands. The same `ms` always gives the same sample. */
+async function windowCut(sub: string, id: string, l: Layout, ms: number): Promise<number> {
+  const at = toSample(ms);
+  const planned = partsOf(l)
+    .slice(1)
+    .map((p) => p.start + HALF_OVERLAP)
+    .find((c) => Math.round((c * 1000) / PCM_RATE) === ms);
+  if (planned != null) return planned;
+  const from = Math.max(0, at - WINDOW_SEARCH - PCM_RATE);
+  const to = Math.min(l.samples, at + WINDOW_SEARCH + PCM_RATE);
+  const audio = await readRange(sub, id, l, from, to);
+  return from + quietestCut(audio, at - WINDOW_SEARCH - from, at + WINDOW_SEARCH - from, at - from);
+}
+
+/** PCM between two cuts chosen during the import, with the usual overlap on inner sides. */
+export async function readWindowPcm(
+  sub: string,
+  uploadId: string,
+  w: { fromMs: number; toMs?: number; exactFrom?: boolean },
+): Promise<{ pcm: Uint8Array; offsetSec: number }> {
+  const safeSub = safeSubDir(sub);
+  const id = assertUploadId(uploadId);
+  const meta = await loadUpload(safeSub, id);
+  const l = meta?.kind === "wav" ? parseLayout(meta) : null;
+  if (!l) throw expired("Préparation audio expirée. Réimportez le fichier.");
+  const a = toSample(w.fromMs);
+  const b = w.toMs == null ? l.samples : toSample(w.toMs);
+  if (!(a >= 0 && b > a && b <= l.samples) || b - a > PART_SAMPLES + PCM_RATE) {
+    throw new DiarizeError("Fenêtre audio hors limites.", 400);
+  }
+  const start = a === 0 ? 0 : w.exactFrom ? a : Math.max(0, (await windowCut(safeSub, id, l, w.fromMs)) - HALF_OVERLAP);
+  const end = w.toMs == null ? l.samples : Math.min(l.samples, (await windowCut(safeSub, id, l, w.toMs)) + HALF_OVERLAP);
+  return { pcm: await readRange(safeSub, id, l, start, end), offsetSec: start / PCM_RATE };
+}
+
 async function readRange(safeSub: string, id: string, l: Layout, start: number, end: number): Promise<Uint8Array> {
   const part = { start, end };
   const src: Source = { sub: safeSub, id, offsets: l.offsets ?? [], size: l.size ?? 0 };

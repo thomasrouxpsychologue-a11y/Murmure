@@ -74,6 +74,7 @@ export class ImportEta {
   private partsDone = 0;
   private partMsTotal = 0;
   private readonly inFlight = new Map<number, number>();
+  private flow: { coveredSec: number; busyMs: number; calls: number; at: number } | null = null;
 
   constructor(
     private readonly slices: number,
@@ -124,6 +125,23 @@ export class ImportEta {
     this.inFlight.delete(i);
   }
 
+  /** Progress of calls whose length varies: audio covered so far and time spent by all calls. */
+  covered(coveredSec: number, busyMs: number, calls: number, now = Date.now()) {
+    this.flow = { coveredSec, busyMs, calls, at: now };
+  }
+
+  private flowMs(now: number): number {
+    const f = this.flow!;
+    const left = Math.max(0, this.audioSec - f.coveredSec);
+    if (left < 0.05 || f.coveredSec <= 0) return 0;
+    const work = (f.busyMs / f.coveredSec) * left;
+    const perCall = f.busyMs / f.calls;
+    const lanes = Math.max(1, Math.min(this.partParallel, Math.ceil(work / perCall)));
+    const alone = f.calls < SEED_PARTS ? Math.min(work, perCall) : 0;
+    const total = alone + (work - alone) / lanes;
+    return Math.max(perCall * 0.1, total - (now - f.at));
+  }
+
   private partMs(): number {
     if (this.partsDone) return this.partMsTotal / this.partsDone;
     const length = Math.min(SEGMENT_SECONDS, this.audioSec / this.parts + CHUNK_OVERLAP_SECONDS);
@@ -131,6 +149,7 @@ export class ImportEta {
   }
 
   private transcribeMs(now: number): number {
+    if (this.flow) return this.flowMs(now);
     const left = this.parts - this.partsDone;
     if (left <= 0) return 0;
     const cost = this.partMs();
