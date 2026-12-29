@@ -100,6 +100,12 @@ if (typeof window !== "undefined") {
   });
 }
 
+/** Latest content of an entry, including edits not yet stored. */
+export async function readHistoryEntry(id: string): Promise<HistoryEntry> {
+  await flush(id);
+  return pending.get(id)?.entry ?? loadHistoryEntry(id);
+}
+
 /** The result on screen, kept in sync with its history entry. */
 export function useSavedResult() {
   const [entry, setEntry] = useState<HistoryEntry | null>(null);
