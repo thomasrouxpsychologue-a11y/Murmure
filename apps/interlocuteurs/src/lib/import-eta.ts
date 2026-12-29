@@ -6,13 +6,14 @@
 
 import { readAdpcmHeader } from "./adpcm";
 import { sniffAudioExt } from "./audio-file";
-import { CHUNK_OVERLAP_SECONDS, MAX_AUDIO_SECONDS, PCM_RATE, SEGMENT_SECONDS } from "./audio-limits";
+import { PREFERRED_WINDOW_SEC } from "./adaptive-parts";
+import { CHUNK_OVERLAP_SECONDS, MAX_AUDIO_SECONDS, PCM_RATE } from "./audio-limits";
 import { parseWavInfo } from "./wav-split";
 
 /** Typical wall time of one transcription request per second of audio. */
 const TYPICAL_PART_RATIO = 0.32;
 const TYPICAL_PREPARE_MS = 1_500;
-/** Transcription parts that run one after another before the rest run in parallel. */
+/** Transcription parts that run one after another when voice references could not be chosen up front. */
 export const SEED_PARTS = 2;
 
 const MP3_KBPS_V1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
@@ -56,8 +57,8 @@ export function guessAudioSeconds(head: Uint8Array, size: number): number {
 }
 
 function partsFor(seconds: number): number {
-  if (seconds <= SEGMENT_SECONDS) return 1;
-  return Math.ceil((seconds - CHUNK_OVERLAP_SECONDS) / (SEGMENT_SECONDS - CHUNK_OVERLAP_SECONDS));
+  if (seconds <= PREFERRED_WINDOW_SEC) return 1;
+  return Math.ceil((seconds - CHUNK_OVERLAP_SECONDS) / (PREFERRED_WINDOW_SEC - CHUNK_OVERLAP_SECONDS));
 }
 
 export class ImportEta {
@@ -71,9 +72,8 @@ export class ImportEta {
   private preparedSec = 0;
   private audioSec: number;
   private parts: number;
-  private partsDone = 0;
-  private partMsTotal = 0;
-  private readonly inFlight = new Map<number, number>();
+  seedParts = 0;
+  private flow: { coveredSec: number; busyMs: number; calls: number; at: number } | null = null;
 
   constructor(
     private readonly slices: number,
@@ -114,42 +114,29 @@ export class ImportEta {
     if (audioSec > 0) this.audioSec = audioSec;
   }
 
-  partStarted(i: number, now = Date.now()) {
-    this.inFlight.set(i, now);
+  /** Progress of calls whose length varies: audio covered so far and time spent by all calls. */
+  covered(coveredSec: number, busyMs: number, calls: number, now = Date.now()) {
+    this.flow = { coveredSec, busyMs, calls, at: now };
   }
 
-  partDone(i: number, now = Date.now()) {
-    this.partsDone += 1;
-    this.partMsTotal += now - (this.inFlight.get(i) ?? now);
-    this.inFlight.delete(i);
-  }
-
-  private partMs(): number {
-    if (this.partsDone) return this.partMsTotal / this.partsDone;
-    const length = Math.min(SEGMENT_SECONDS, this.audioSec / this.parts + CHUNK_OVERLAP_SECONDS);
-    return Math.max(2_000, length * TYPICAL_PART_RATIO * 1000);
+  private flowMs(now: number): number {
+    const f = this.flow!;
+    const left = Math.max(0, this.audioSec - f.coveredSec);
+    if (left < 0.05 || f.coveredSec <= 0) return 0;
+    const work = (f.busyMs / f.coveredSec) * left;
+    const perCall = f.busyMs / f.calls;
+    const lanes = Math.max(1, Math.min(this.partParallel, Math.ceil(work / perCall)));
+    const alone = f.calls < this.seedParts ? Math.min(work, perCall) : 0;
+    const total = alone + (work - alone) / lanes;
+    return Math.max(perCall * 0.1, total - (now - f.at));
   }
 
   private transcribeMs(now: number): number {
-    const left = this.parts - this.partsDone;
-    if (left <= 0) return 0;
-    const cost = this.partMs();
-    const running = [...this.inFlight.values()].map((t) => Math.max(cost * 0.1, cost - (now - t)));
-    const queued = left - running.length;
-    const seedLeft = Math.max(0, Math.min(SEED_PARTS, this.parts) - this.partsDone);
-    if (seedLeft > 0) {
-      const current = running.length ? running[0]! : cost;
-      const later = seedLeft - 1 + Math.ceil((left - seedLeft) / this.partParallel);
-      return current + later * cost;
-    }
-    // Fill the lanes that free up first with the parts still queued.
-    const lanes = [...running];
-    while (lanes.length < this.partParallel) lanes.push(0);
-    for (let q = 0; q < queued; q++) {
-      lanes.sort((x, y) => x - y);
-      lanes[0] = lanes[0]! + cost;
-    }
-    return Math.max(...lanes);
+    if (this.flow) return this.flowMs(now);
+    const length = Math.min(PREFERRED_WINDOW_SEC, this.audioSec / this.parts + CHUNK_OVERLAP_SECONDS);
+    const cost = Math.max(2_000, length * TYPICAL_PART_RATIO * 1000);
+    const seed = Math.min(this.seedParts, this.parts);
+    return (seed + Math.ceil((this.parts - seed) / this.partParallel)) * cost;
   }
 
   /** Milliseconds left, or null before the first request has finished. */

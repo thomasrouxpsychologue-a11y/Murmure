@@ -29,9 +29,9 @@ function progressOf(message: string | null): { step: number; share: number | nul
   if (/^(Fichier sélectionné|Vérification|Découpage|Audio →|Précision non prête|Envoi audio)/.test(message)) {
     return { step: 0, share: message.startsWith("Envoi") ? share : null };
   }
-  if (message.startsWith("Conversion")) return { step: 1, share: null };
+  if (/^(Conversion|Repérage des voix)/.test(message)) return { step: 1, share: null };
   if (message.startsWith("Diarisation")) return { step: 2, share };
-  if (message.startsWith("Partie") || message.startsWith("Précision indisponible")) return { step: 2, share: null };
+  if (/^(Partie|Précision indisponible|OpenAI répond lentement)/.test(message)) return { step: 2, share: null };
   if (message.startsWith("Enregistrement")) return { step: 3, share: null };
   return null;
 }

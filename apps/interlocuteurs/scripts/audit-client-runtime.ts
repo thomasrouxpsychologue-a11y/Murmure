@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { bundledFfmpegPath } from "../src/lib/ffmpeg-normalize";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { fastestCount, Lanes, PartPacing, runWindows, type PartWindow, type WindowOutcome } from "../src/lib/adaptive-parts";
 import { ADPCM_HEADER_BYTES, decodeAdpcm, readAdpcmHeader } from "../src/lib/adpcm";
 import { AuthSessionError, signInPath } from "../src/lib/api-fetch";
 import { sniffAudioExt } from "../src/lib/audio-file";
@@ -299,7 +300,7 @@ async function main() {
     const phase = String(form.get("phase"));
     const i = Number(form.get("chunkIndex"));
     seen.push(`${phase}:${i}`);
-    if (phase === "run") return Response.json({ ok: true, prepared: true, partCount: 6 });
+    if (phase === "run") return Response.json({ ok: true, prepared: true, partCount: 6, durationSec: 240, partStartsSec: [0, 40, 80, 120, 160, 200] });
     if (phase !== "part") return Response.json({ ok: true });
     if (i < 2) return Response.json({ ok: true, offsetSec: i * 40, lengthSec: 40, raw: [] });
     if (i === 2) return Response.json({ error: "Échec.", retryable: false }, { status: 500 });
@@ -317,6 +318,118 @@ async function main() {
   globalThis.fetch = realFetch;
   console.log("ok a failed import stops its other requests and names the step");
 
+  // Calls are sized from the measured speed and a slow call is never repeated whole.
+  const simulate = async (rate: number, stream: boolean) => {
+    const durationMs = 600_000;
+    const spans: [number, number][] = [];
+    const failed = new Set<string>();
+    let deferred = 0;
+    await runWindows<WindowOutcome>({
+      durationMs, parallel: 4, seed: 0,
+      send: async (w: PartWindow) => {
+        const id = JSON.stringify(w);
+        assert.ok(!failed.has(id), "a slow call is not repeated");
+        const a = w.fromMs ? w.fromMs / 1000 - (w.exactFrom ? 0 : 1) : 0;
+        const b = w.toMs != null ? w.toMs / 1000 + 1 : 600;
+        const L = b - a;
+        assert.ok(L <= 27.5, `${L}`);
+        await new Promise((r) => setImmediate(r));
+        const ms = (1.5 + rate * L) * 1000;
+        if (ms <= 23_000) { spans.push([a, b]); return { lengthSec: L, diarizeMs: ms, budgetMs: 23_000 }; }
+        if (stream && 1.5 + rate * 20 < 20 && L > 21) {
+          spans.push([a, a + 20]);
+          return { lengthSec: 20, diarizeMs: (1.5 + rate * 20) * 1000, budgetMs: 23_000, resumeMs: Math.round((a + 18) * 1000) };
+        }
+        failed.add(id); deferred++;
+        return { lengthSec: L, deferred: true, diarizeMs: 23_000, budgetMs: 23_000 };
+      },
+      onResult: () => undefined,
+    });
+    spans.sort((x, y) => x[0] - y[0]);
+    assert.equal(spans[0]![0], 0);
+    assert.equal(spans.at(-1)![1], 600);
+    spans.slice(1).forEach((sp, i) => assert.ok(sp[0] <= spans[i]![1] - 1.9, "no gap between calls"));
+    return { n: spans.length, deferred };
+  };
+  const fastRun = await simulate(0.25, false);
+  assert.ok(fastRun.deferred === 0 && fastRun.n >= 24 && fastRun.n <= 28, JSON.stringify(fastRun));
+  const slowRun = await simulate(1.2, false);
+  assert.ok(slowRun.deferred <= 4 && slowRun.n > 35 && slowRun.n < 60, JSON.stringify(slowRun));
+  assert.equal((await simulate(0.85, true)).deferred, 0, "a partial result avoids a lost call");
+  const cost = (sec: number) => 2.5 + 0.4 * sec;
+  assert.equal(fastestCount(120, 26, [0, 0, 0, 0], cost) > 5, true, "five calls over four lanes become more, shorter calls");
+  assert.equal(fastestCount(90, 26, [0, 0, 0, 0], cost), 4, "calls that fill the lanes stay as they are");
+  assert.equal(fastestCount(20, 26, [0, 0, 0, 0], cost), 1, "a short recording stays whole");
+  const lanes = new Lanes(4);
+  lanes.ease(3_000, 0);
+  lanes.ease(3_000, 10);
+  assert.equal(lanes.limit, 2, "a burst of rate limits halves the lanes once");
+  assert.equal(lanes.wait(1_000), 2_010);
+  for (let i = 0; i < 8; i++) lanes.settled();
+  assert.equal(lanes.limit, 4);
+  const pacing = new PartPacing();
+  pacing.measured(25, 10, 23);
+  const quick = pacing.windowSec();
+  for (let i = 0; i < 6; i++) pacing.measured(12, 18, 23);
+  assert.ok(pacing.windowSec() < quick / 2);
+  const recovered = new PartPacing();
+  recovered.cutOff(20, 23, 23);
+  const cautious = recovered.windowSec();
+  recovered.measured(10, 5.5, 23);
+  assert.ok(recovered.windowSec() > 2 * cautious, "a real answer replaces the guess from a lost call");
+
+  const asked: string[] = [];
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const form = init!.body as FormData;
+    const phase = String(form.get("phase"));
+    if (phase === "run") return Response.json({ ok: true, prepared: true, partCount: 1, partStartsSec: [0], durationSec: 24 });
+    if (phase !== "part") return Response.json({ ok: true });
+    const from = Number(form.get("fromMs"));
+    const to = form.get("toMs") ? Number(form.get("toMs")) : 24_000;
+    asked.push(`${from}-${to}`);
+    if (asked.length === 1) return Response.json({ ok: true, deferred: true, lengthSec: 24, diarizeMs: 23_000, budgetMs: 23_000 });
+    return Response.json({ ok: true, offsetSec: from / 1000, lengthSec: (to - from) / 1000, diarizeMs: 10_000, budgetMs: 23_000, raw: [{ speaker: "S1", text: `mot${from}`, start: 3, end: 4 }] });
+  }) as typeof fetch;
+  const paced = await diarizeServerMp3Parts({ parts: [new File(["x"], "a")], title: "t", engine: "openai" });
+  assert.equal(asked.filter((q) => q === "0-24000").length, 1);
+  assert.equal(paced.result.segments.length > 0, true);
+  // References chosen up front let every part start together; a 429 is waited out.
+  let live = 0;
+  let peak = 0;
+  let limited = false;
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const form = init!.body as FormData;
+    const phase = String(form.get("phase"));
+    if (phase === "run") return Response.json({ ok: true, prepared: true, partCount: 3, partStartsSec: [0, 30, 60], durationSec: 90 });
+    if (phase === "refs") return Response.json({ ok: true, ready: true, refs: 2 });
+    if (phase !== "part") return Response.json({ ok: true });
+    const from = Number(form.get("fromMs"));
+    const to = form.get("toMs") ? Number(form.get("toMs")) : 90_000;
+    peak = Math.max(peak, ++live);
+    await new Promise((r) => setTimeout(r, 1_200));
+    live--;
+    if (!limited) {
+      limited = true;
+      return Response.json({ error: "OpenAI saturé (429).", retryable: true }, { status: 429 });
+    }
+    return Response.json({ ok: true, offsetSec: from / 1000, lengthSec: (to - from) / 1000, diarizeMs: 8_000, budgetMs: 23_000, raw: [{ speaker: "S1", text: `mot${from}`, start: 3, end: 4 }] });
+  }) as typeof fetch;
+  const together = await diarizeServerMp3Parts({ parts: [new File(["x"], "a")], title: "t", engine: "openai" });
+  assert.equal(peak, 4, "all lanes start at once");
+  assert.ok(limited && together.result.segments.length > 0);
+  let quotaCalls = 0;
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const phase = String((init!.body as FormData).get("phase"));
+    if (phase === "run") return Response.json({ ok: true, prepared: true, partCount: 1, partStartsSec: [0], durationSec: 40 });
+    if (phase !== "part") return Response.json({ ok: true });
+    quotaCalls++;
+    return Response.json({ error: "Crédits OpenAI épuisés.", retryable: false, code: "quota" }, { status: 500 });
+  }) as typeof fetch;
+  await assert.rejects(diarizeServerMp3Parts({ parts: [new File(["x"], "a")], title: "t", engine: "openai" }), /Crédits OpenAI épuisés\. \[transcription 1\/1 · HTTP 500 quota\]/);
+  assert.equal(quotaCalls, 1);
+  globalThis.fetch = realFetch;
+  console.log("ok calls sized from measured speed, slow calls split at once");
+
   const eta = new ImportEta(4, 180, 1, 2, 0);
   assert.equal(eta.remainingMs(0), null, "no estimate before the first request");
   eta.sliceDone();
@@ -326,19 +439,13 @@ async function main() {
   eta.prepareStepDone(90, 5_000);
   assert.ok(eta.remainingMs(5_000)! > 0);
   eta.startTranscribe(4, 180, 6_000);
-  const finish = (i: number, at: number) => eta.partDone(i, at);
-  eta.partStarted(0, 6_000);
-  finish(0, 16_000);
-  assert.equal(eta.remainingMs(16_000), 20_000);
-  eta.partStarted(1, 16_000);
-  finish(1, 26_000);
-  assert.equal(eta.remainingMs(26_000), 10_000);
-  eta.partStarted(2, 26_000);
-  eta.partStarted(3, 26_000);
-  finish(2, 34_000);
-  assert.ok(eta.remainingMs(34_000)! < 2_000, "a part already running is nearly done");
-  finish(3, 36_000);
-  assert.equal(eta.remainingMs(36_000), 0);
+  assert.equal(eta.remainingMs(6_000), 2 * 26 * 320);
+  const flow = new ImportEta(1, 200, 1, 2, 0);
+  flow.startTranscribe(5, 200, 0);
+  flow.covered(100, 50_000, 5, 30_000);
+  assert.equal(flow.remainingMs(30_000), 25_000);
+  flow.covered(200, 100_000, 10, 55_000);
+  assert.equal(flow.remainingMs(55_000), 0);
   assert.equal(formatRemaining(12_000), "environ 15 s restantes");
   assert.equal(formatRemaining(58_000), "environ 1 min restante");
   assert.equal(formatRemaining(150_000), "environ 3 min restantes");

@@ -31,6 +31,12 @@ let timingMode: "none" | "ok" | "fail" = "none";
 let timingCalls = 0;
 let spoken: string | null = null;
 let hang = false;
+let streamMode: "off" | "full" | "partial" | "stall" | "refused" = "off";
+let streamCalls = 0;
+let burstAt = 3_000;
+let quotaOn: "" | "all" | "gpt-transcribe" | "whisper-1" | "chat" = "";
+const QUOTA_BODY = JSON.stringify({ error: { message: "You have no credits remaining. Add credits to continue using the API at https://platform.openai.com/settings/organization/billing/.", type: "insufficient_quota", param: null, code: "credit_balance_exhausted" } });
+const LONG_WORDS = Array.from({ length: 36 }, (_, i) => ({ word: ["bonjour", "merci", "demain", "travail"][i % 4]!, start: i + 0.2, end: i + 0.6 }));
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (hang && /api\.openai\.com|precision\.invalid/.test(String(input))) return new Promise<Response>(() => undefined);
@@ -38,6 +44,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   openAiCalls += 1;
   if (String(input).endsWith("/chat/completions")) {
     translateCalls += 1;
+    if (quotaOn === "chat") return new Response(QUOTA_BODY, { status: 429 });
     if (translateFails) return new Response("{}", { status: 500 });
     const req = JSON.parse(String(init!.body)) as { messages: { content: string }[] };
     const { passages } = JSON.parse(req.messages[1]!.content) as { passages: string[] };
@@ -50,6 +57,33 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const body = Buffer.from(init!.body as Uint8Array).toString("latin1");
   assert.ok(body.includes("RIFF"), "OpenAI receives WAV");
   assert.ok(!body.includes('name="prompt"'));
+  const model = body.match(/name="model"\r\n\r\n([^\r]*)/)?.[1];
+  if (quotaOn && (quotaOn === "all" || quotaOn === model)) return new Response(QUOTA_BODY, { status: 429 });
+  if (streamMode !== "off") {
+    if (model === "whisper-1") return Response.json({ words: LONG_WORDS });
+    if (model === "gpt-transcribe") return Response.json({ text: LONG_WORDS.map((w) => w.word).join(" ") });
+    const segs = LONG_WORDS.map((w, i) => ({ type: "transcript.text.segment", speaker: i % 8 < 4 ? "A" : "B", text: w.word, start: w.start, end: w.end }));
+    if (!body.includes('name="stream"\r\n\r\ntrue\r\n')) return Response.json({ segments: segs });
+    streamCalls += 1;
+    if (streamMode === "refused") return new Response('{"error":{"param":"stream","message":"stream is not supported"}}', { status: 400 });
+    const enc = new TextEncoder();
+    const ev = (o: unknown) => enc.encode(`data: ${JSON.stringify(o)}\n\n`);
+    const mode = streamMode;
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        if (mode === "full") {
+          for (const g of segs) c.enqueue(ev(g));
+          c.enqueue(ev({ type: "transcript.text.done", text: "" }));
+          c.enqueue(enc.encode("data: [DONE]\n\n"));
+          c.close();
+          return;
+        }
+        if (mode === "partial") setTimeout(() => { for (const g of segs.slice(0, 12)) c.enqueue(ev(g)); }, burstAt);
+        init!.signal!.addEventListener("abort", () => c.error(new Error("aborted")));
+      },
+    });
+    return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+  }
   if (body.includes('name="model"\r\n\r\nwhisper-1\r\n')) {
     timingCalls += 1;
     assert.ok(body.includes('name="language"\r\n\r\nfr\r\n'), "word timing call asks for French");
@@ -84,7 +118,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (openAiMode === "500") return new Response("{}", { status: 500 });
   if (openAiMode === "429") return new Response('{"error":{"code":"rate_limit"}}', { status: 429 });
   if (openAiMode === "401") return new Response("{}", { status: 401 });
-  if (openAiMode === "slow") {
+  if (openAiMode === "slow" && !(quotaOn && isFrenchCall)) {
     return new Promise((_, reject) => init!.signal!.addEventListener("abort", () => reject(new Error("aborted"))));
   }
   if (isFrenchCall) {
@@ -119,7 +153,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-29f");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-29h");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -199,6 +233,15 @@ async function main() {
       pcm[i] = pauses.some((p) => Math.abs(t - p) < 0.4) ? 0 : Math.round(8000 * Math.sin((2 * Math.PI * 220 * i) / 16000));
     }
     const wav = wrapPcm16k(new Uint8Array(pcm.buffer));
+    const { pickVoiceRefs, searchRanges } = await import("../src/lib/voice-refs");
+    const two = new Int16Array(120 * 16000);
+    for (let i = 0; i < two.length; i++) two[i] = (i % 2 ? 1 : -1) * (Math.floor(i / (20 * 16000)) % 2 ? 6000 : 3000);
+    const twoBytes = new Uint8Array(two.buffer);
+    const stretches = searchRanges(two.length).map((r) => ({ at: r.from, pcm: twoBytes.subarray(r.from * 2, r.to * 2) }));
+    const voiceOf = (b: Uint8Array) => (Math.abs(new DataView(b.buffer, b.byteOffset).getInt16(0, true)) > 4500 ? 1 : 0);
+    const picked = await pickVoiceRefs(stretches, 4, 5_000, async (b) => (voiceOf(b) ? [1, 0] : [0, 1]));
+    assert.deepEqual(picked!.map((c) => voiceOf(c.pcm)), [0, 1], "one reference per voice");
+    assert.equal(await pickVoiceRefs(stretches, 4, 5_000, async () => null), null);
     const inner = subRange(new Uint8Array(pcm.buffer, 20 * 32000, 24 * 32000), 1, 2);
     assert.ok(Math.abs(20 + inner.start / 32000 + inner.overlapSec / 2 - 30) < 0.4, "sub-split in a pause");
     for (const direct of [true, false]) {
@@ -210,6 +253,8 @@ async function main() {
       const run = await call({ ...ob, phase: "run", chunkIndex: 0 });
       assert.equal(run.json.partCount, planParts(pcm.length).length);
       run.json.partStartsSec.slice(1).forEach((st: number, i: number) => assert.ok(Math.abs(st + 1 - pauses[i]!) < 0.4, `cut at ${st + 1}`));
+      const none = await call({ ...ob, phase: "refs" });
+      assert.equal(none.json.ready, false, "without voice analysis the client falls back to sequential parts");
       if (!direct) {
         delete process.env.VOICE_EMBEDDINGS;
         timingMode = "ok";
@@ -383,6 +428,78 @@ async function main() {
     assert.ok(armed.length >= 6 && armed.every((ms) => ms <= REQUEST_BUDGET_MS), `timers ${armed}`);
     await call({ ...tb, phase: "done" });
     console.log("ok requests stay within the 24 s budget");
+
+    // Calls sized during the import.
+    const ab = { ...base, uploadId: `adapt_${Date.now()}` };
+    for (let i = 0; i < prep.parts.length; i++) await call({ ...ab, phase: "stage", chunkIndex: i }, prep.parts[i]);
+    assert.equal((await call({ ...ab, phase: "run" })).status, 200);
+    const win = (fromMs: number, toMs?: number, exactFrom?: number) =>
+      call({ ...ab, phase: "part", chunkIndex: 0, fromMs, ...(toMs ? { toMs } : {}), ...(exactFrom ? { exactFrom } : {}) });
+    for (const who of ["all", "gpt-transcribe", "whisper-1", "chat"] as const) {
+      quotaOn = who;
+      openAiMode = who === "all" ? "ok" : "slow";
+      const t = Date.now();
+      const r = await win(0);
+      assert.equal(r.status, 500, who);
+      assert.equal(r.json.retryable, false);
+      assert.equal(r.json.code, "quota");
+      assert.match(r.json.error, /Crédits OpenAI épuisés/);
+      assert.ok(Date.now() - t < 6_000, "exhausted credits stop at once");
+    }
+    quotaOn = "";
+    openAiMode = "ok";
+    const left = await win(0, 20_000);
+    const right = await win(20_000);
+    assert.equal(left.status, 200, JSON.stringify(left.json));
+    assert.ok(left.json.diarizeMs > 0 && left.json.budgetMs <= REQUEST_BUDGET_MS);
+    assert.ok(Math.abs(left.json.lengthSec - right.json.offsetSec - 2) < 0.01, "neighbouring windows overlap by 2 s");
+    assert.equal((await win(0, 90_000)).status, 400);
+    streamMode = "full";
+    const full = await win(0);
+    assert.equal(streamCalls, 1);
+    assert.equal(full.json.resumeMs, undefined);
+    assert.equal(full.json.raw.map((s: { text: string }) => s.text).join(" ").split(" ").length, 36);
+    streamMode = "refused";
+    assert.equal((await win(1_000)).status, 200, "a refused stream falls back to a plain call");
+    const clip = new File([wrapPcm16k(new Uint8Array(pcm.buffer, 0, 40 * 32000)) as BlobPart], "l.wav", { type: "audio/wav" });
+    streamMode = "partial";
+    burstAt = 500;
+    const kept = await whisperTranscribeDiarized(clip, { adaptive: true, timeoutMs: 8_000 });
+    assert.ok(Math.abs(kept.keptSec! - 11.6) < 0.01, `${kept.keptSec}`);
+    assert.ok(kept.diarizeMs! > (7_000 * 11.6) / 40, `an unfinished call counts as slow: ${kept.diarizeMs}`);
+    assert.equal(kept.text.split(" ").length, 12, "only the words of the kept beginning");
+    globalThis.setTimeout = ((fn: () => void, ms = 0, ...rest: unknown[]) =>
+      realSetTimeout(fn, ms > 18_500 && ms <= 60_000 ? ms - 18_000 : ms, ...rest)) as unknown as typeof setTimeout;
+    try {
+      streamMode = "stall";
+      const later = await win(5_000);
+      assert.equal(later.status, 200);
+      assert.equal(later.json.deferred, true, "a slow call asks for shorter pieces");
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+    }
+    streamMode = "partial";
+    burstAt = 20_500;
+    delete process.env.VOICE_EMBEDDINGS;
+    globalThis.setTimeout = ((fn: () => void, ms = 0, ...rest: unknown[]) =>
+      realSetTimeout(fn, ms > 18_500 && ms <= 60_000 ? ms - 16_000 : ms, ...rest)) as unknown as typeof setTimeout;
+    try {
+      const part = await win(2_000);
+      assert.equal(part.status, 200, JSON.stringify(part.json));
+      assert.ok(Math.abs(part.json.lengthSec - 11.6) < 0.01, `${part.json.lengthSec}`);
+      assert.equal(part.json.resumeMs, Math.round((part.json.offsetSec + 9.6) * 1000));
+      const labels = new Set(part.json.raw.map((s: { speaker: string }) => s.speaker));
+      assert.ok(Object.keys(part.json.voices).length > 0 && Object.keys(part.json.voices).every((l) => labels.has(l)), "partial result keeps its voices");
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      process.env.VOICE_EMBEDDINGS = "off";
+    }
+    streamMode = "full";
+    const resumed = await win(9_600, undefined, 1);
+    assert.ok(Math.abs(resumed.json.offsetSec - 9.6) < 0.001);
+    streamMode = "off";
+    await call({ ...ab, phase: "done" });
+    console.log("ok adaptive windows, partial streams and exhausted credits");
 
     const junk = await call({ uploadId: `junk_${Date.now()}`, phase: "run", chunkTotal: 1, originalName: "x.mp3" }, new Blob([new Uint8Array(5000).fill(7)]));
     assert.equal(junk.status, 422);

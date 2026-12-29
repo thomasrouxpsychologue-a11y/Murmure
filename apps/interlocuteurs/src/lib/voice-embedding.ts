@@ -342,3 +342,15 @@ export function scanVoices(pcm: Uint8Array, budgetMs: number): VoiceScan {
     },
   };
 }
+
+/** Unit-length embedding of one stretch of PCM, or null when unavailable or late. */
+export async function embedClip(pcm: Uint8Array, budgetMs: number): Promise<number[] | null> {
+  if (process.env.VOICE_EMBEDDINGS === "off" || budgetMs <= 0) return null;
+  const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+  const x = new Float32Array(Math.floor(pcm.length / 2));
+  if (x.length < MIN_VOICE_SEC * PCM_RATE) return null;
+  for (let i = 0; i < x.length; i++) x[i] = view.getInt16(i * 2, true);
+  const vec = await embedWithin(x, budgetMs);
+  const norm = vec ? Math.hypot(...vec) : 0;
+  return vec && norm && Number.isFinite(norm) ? vec.map((v) => v / norm) : null;
+}

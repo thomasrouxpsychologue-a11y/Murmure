@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
-import { PCM_BYTES_PER_SEC, PCM_RATE } from "../../../lib/audio-limits";
+import { canSplitWindow } from "../../../lib/adaptive-parts";
+import { CHUNK_OVERLAP_SECONDS, PCM_BYTES_PER_SEC, PCM_RATE } from "../../../lib/audio-limits";
 import type { RawDiarizedSegment } from "../../../lib/diarization-types";
-import { DiarizeError } from "../../../lib/diarize-error";
+import { DiarizeError, isQuotaError } from "../../../lib/diarize-error";
 import {
   hasOpenAiKey,
   rateLimit,
@@ -20,6 +21,7 @@ import {
   STAGE_MAX_PART_BYTES,
   addSpeakerRef,
   cacheResult,
+  claimSpeakerRef,
   clearStagedAudio,
   findPreparedJob,
   pcmToFile,
@@ -27,13 +29,16 @@ import {
   readPartPcm,
   readPreparedWavMeta,
   readSpeakerRefs,
+  readStretches,
+  readWindowPcm,
   prepareStep,
   stageAudioChunk,
   subRange,
 } from "../../../lib/server-mp3-pipeline";
 import { beforeDeadline, startBudget, type RequestBudget } from "../../../lib/request-budget";
 import type { VoiceWindow } from "../../../lib/turn-refinement";
-import { scanVoices, voiceEmbeddings, type VoiceScan } from "../../../lib/voice-embedding";
+import { embedClip, scanVoices, voiceEmbeddings, type VoiceScan } from "../../../lib/voice-embedding";
+import { pickVoiceRefs, sameVoice, searchRanges } from "../../../lib/voice-refs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -49,6 +54,11 @@ const MIN_TRANSCRIBE_MS = 8_000;
 const PRECISION_TRANSLATE_MS = 4_000;
 /** Extra time to scan near speaker changes the background scan missed. */
 const SCAN_EXTRA_MS = 3_000;
+/** Longest search for voice references before transcription starts. */
+const REFS_BUDGET_MS = 5_000;
+const REF_VOICES = "ref-voices";
+/** Longest stretch of a reference embedded to compare it. */
+const REF_EMBED_SEC = 3.5;
 
 const NO_STORE = { "cache-control": "private, no-store" };
 
@@ -102,6 +112,44 @@ function pcmSlice(pcm: Uint8Array, startSec: number, endSec: number): Uint8Array
   return pcm.slice(a, Math.max(a, b));
 }
 
+type RefVoices = Record<string, number[]>;
+const round = (v: number[]) => v.map((x) => Math.round(x * 1000) / 1000);
+
+/**
+ * Name a voice OpenAI matched to no reference. When it sounds like a stored
+ * reference, including one a parallel part just added, it takes that name.
+ */
+async function shareSpeakerRef(sub: string, uploadId: string, sample: Uint8Array, maxRefs: number, ms: number, taken: Set<string>) {
+  const deadline = Date.now() + ms;
+  const embed = (pcm: Uint8Array) => embedClip(pcm.subarray(0, REF_EMBED_SEC * PCM_BYTES_PER_SEC), deadline - Date.now());
+  const vec = await embed(sample);
+  if (!vec) return addSpeakerRef(sub, uploadId, sample, maxRefs);
+  for (let tries = 0; tries < 4; tries++) {
+    const now = await readSpeakerRefs(sub, uploadId);
+    const voices = (await readCachedResult<RefVoices>(sub, uploadId, REF_VOICES)) ?? {};
+    let match: string | null = null;
+    let top = -1;
+    for (const r of now) {
+      if (taken.has(r.name)) continue;
+      const other = voices[r.name] ?? (await embed(r.pcm));
+      if (!other || !sameVoice(vec, other)) continue;
+      const s = vec.reduce((n, x, i) => n + x * other[i]!, 0);
+      if (s > top) {
+        top = s;
+        match = r.name;
+      }
+    }
+    if (match) return match;
+    if (now.length >= maxRefs) return null;
+    const name = await claimSpeakerRef(sub, uploadId, now.length + 1, sample);
+    if (name) {
+      await cacheResult(sub, uploadId, REF_VOICES, { ...voices, [name]: round(vec) });
+      return name;
+    }
+  }
+  return null;
+}
+
 /** Map this part's speakers onto the import's stable speaker references. */
 async function stabilizeSpeakers(
   sub: string,
@@ -112,6 +160,7 @@ async function stabilizeSpeakers(
   scope: string,
   maxRefs: number,
   budget: RequestBudget,
+  shared = false,
 ): Promise<RawDiarizedSegment[]> {
   const known = new Set(refs.map((r) => r.name));
   const mapping = new Map<string, string>();
@@ -131,7 +180,10 @@ async function stabilizeSpeakers(
         const sample = pcmSlice(pcm, best.start!, Math.min(best.end!, best.start! + 6));
         if (sample.length >= 2.5 * PCM_BYTES_PER_SEC) {
           // A late write only costs this part the shared label.
-          name = await beforeDeadline(addSpeakerRef(sub, uploadId, sample, maxRefs), budget.end - 250, () => null);
+          const stored = shared
+            ? shareSpeakerRef(sub, uploadId, sample, maxRefs, Math.min(2_000, budget.left()), new Set([...mapping.values(), ...segments.map((x) => x.speaker)]))
+            : addSpeakerRef(sub, uploadId, sample, maxRefs);
+          name = await beforeDeadline(stored, budget.end - 250, () => null);
           if (name) count += 1;
         }
       }
@@ -155,6 +207,9 @@ type PartPayload = {
   windows?: VoiceWindow[];
   method: string;
   precision: boolean;
+  diarizeMs?: number;
+  budgetMs?: number;
+  resumeMs?: number;
 };
 
 async function handlePart(form: FormData, viewerSub: string, uploadId: string, engine: string, budget: RequestBudget) {
@@ -171,15 +226,37 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
   const meta = await readPreparedWavMeta(viewerSub, uploadId);
   if (chunkIndex >= meta.partCount) return jsonError("Index de partie audio hors limites.", 400);
 
-  const key = `${engine}:${chunkIndex}:${subTotal}:${subIndex}`;
+  // Clients that size their own calls name a stretch of the whole recording.
+  const adaptive = str(form, "fromMs") !== "";
+  const fromMs = int(form, "fromMs", 0);
+  const toMs = str(form, "toMs") ? int(form, "toMs", 0) : undefined;
+  const exactFrom = str(form, "exactFrom") === "1";
+  if (adaptive && (!(fromMs >= 0) || (toMs !== undefined && !(toMs > fromMs)))) {
+    return jsonError("Fenêtre audio hors limites.", 400);
+  }
+
+  const key = adaptive
+    ? `${engine}:w:${fromMs}:${toMs ?? "end"}:${exactFrom ? 1 : 0}`
+    : `${engine}:${chunkIndex}:${subTotal}:${subIndex}`;
   const cached = await readCachedResult<PartPayload>(viewerSub, uploadId, key);
   if (cached) return json(cached);
 
-  const whole = await readPartPcm(viewerSub, uploadId, chunkIndex);
-  const range = subRange(whole, subIndex, subTotal);
-  const pcm = whole.subarray(range.start, range.end);
+  let pcm: Uint8Array;
+  let offsetSec: number;
+  let overlapSec: number;
+  if (adaptive) {
+    ({ pcm, offsetSec } = await readWindowPcm(viewerSub, uploadId, { fromMs, toMs, exactFrom }));
+    overlapSec = fromMs > 0 ? CHUNK_OVERLAP_SECONDS : 0;
+  } else {
+    const whole = await readPartPcm(viewerSub, uploadId, chunkIndex);
+    const range = subRange(whole, subIndex, subTotal);
+    pcm = whole.subarray(range.start, range.end);
+    offsetSec = (meta.partStartsSec[chunkIndex] ?? 0) + range.start / PCM_BYTES_PER_SEC;
+    overlapSec = range.overlapSec;
+  }
   const file = pcmToFile(pcm);
-  const scope = `${chunkIndex}_${subIndex}`;
+  const scope = adaptive ? `0_${fromMs}` : `${chunkIndex}_${subIndex}`;
+  const sentSec = pcm.length / PCM_BYTES_PER_SEC;
   const speakerCount = parseSpeakerCount(str(form, "speakerCount"));
   const vocabulary = parseVocabulary(str(form, "vocabulary"));
 
@@ -196,31 +273,69 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
       precision = true;
       if (hasOpenAiKey()) raw = await segmentsToFrench(sanitizeApiKey(process.env.OPENAI_API_KEY), raw, budget.workEnd);
     } catch (err) {
-      if (!hasOpenAiKey()) throw err;
+      if (!hasOpenAiKey() || isQuotaError(err)) throw err;
       console.warn("precision diarize failed, falling back to OpenAI", err instanceof Error ? err.message : err);
       throw new DiarizeError("Précision indisponible, bascule vers OpenAI.", 503, true, "fallback");
     }
   }
   let scan: VoiceScan | null = null;
   let windows: VoiceWindow[] = [];
+  let pace: Pick<PartPayload, "diarizeMs" | "budgetMs" | "resumeMs"> = {};
+  // Voices of what a slow call has delivered so far, ready in case it is cut short.
+  const early: { voices: Promise<Record<string, Voice>> | null; names: Map<string, string> } = { voices: null, names: new Map() };
   try {
     if (!precision) {
       const refs = await readSpeakerRefs(viewerSub, uploadId);
       if (budget.left() < MIN_TRANSCRIBE_MS) throw outOfTime();
       if (speakerCount !== 1) scan = scanVoices(pcm, budget.left());
-      const { segments } = await whisperTranscribeDiarized(file, { refs, vocabulary, timeoutMs: budget.left() });
-      raw = await stabilizeSpeakers(viewerSub, uploadId, segments, pcm, refs, scope, Math.min(4, speakerCount ?? 4), budget);
+      const budgetMs = budget.left();
+      const began = Date.now();
+      let heard: Awaited<ReturnType<typeof whisperTranscribeDiarized>>;
+      try {
+        const whole = pcm;
+        const onHeard = (segments: DiarizedSegment[]) => {
+          if (speakerCount === 1 || !segments.length) return;
+          early.voices = voiceEmbeddings(whole, segments, budget.left()).catch(() => ({}));
+        };
+        heard = await whisperTranscribeDiarized(file, { refs, vocabulary, timeoutMs: budgetMs, adaptive, onHeard });
+      } catch (err) {
+        if (!adaptive || !(err instanceof DiarizeError) || err.code !== "slow" || !canSplitWindow(sentSec)) throw err;
+        // The client sends this stretch again in shorter pieces.
+        console.warn(`diarize-audio slow call on ${sentSec.toFixed(1)} s`);
+        return json({ ok: true, phase: "part", deferred: true, chunkIndex, offsetSec, lengthSec: sentSec, diarizeMs: Date.now() - began, budgetMs });
+      }
+      const { segments, diarizeMs, keptSec } = heard;
+      if (adaptive) pace = { diarizeMs, budgetMs };
+      if (keptSec != null) {
+        pcm = pcm.subarray(0, Math.floor(keptSec * PCM_RATE) * 2);
+        pace.resumeMs = Math.round((offsetSec + keptSec - CHUNK_OVERLAP_SECONDS) * 1000);
+      }
+      raw = await stabilizeSpeakers(viewerSub, uploadId, segments, pcm, refs, scope, Math.min(4, speakerCount ?? 4), budget, adaptive);
+      segments.forEach((s, i) => early.names.set(s.speaker, raw[i]!.speaker));
     }
   } finally {
     if (scan) windows = await scan.finish();
   }
-  const multi = meta.partCount > 1 || subTotal > 1;
+  if (pace.resumeMs != null) {
+    const kept = pcm.length / PCM_BYTES_PER_SEC;
+    windows = windows.filter((w) => w.t + w.d <= kept + 0.01);
+  }
+  const multi = meta.partCount > 1 || subTotal > 1 || (adaptive && (fromMs > 0 || toMs !== undefined || pace.resumeMs != null));
   const several = new Set(raw.map((s) => s.speaker)).size > 1;
   const linkable = speakerCount !== 1 && (multi || Boolean(speakerCount) || (several && windows.length > 0));
-  const voices = linkable && raw.length ? await voiceEmbeddings(pcm, raw, budget.left()).catch(() => ({})) : {};
+  let voices: Record<string, Voice> = {};
+  if (linkable && raw.length && early.voices && pace.resumeMs != null) {
+    const got = await beforeDeadline<Record<string, Voice>>(early.voices, budget.workEnd, () => ({}));
+    for (const [label, v] of Object.entries(got)) {
+      const name = early.names.get(label);
+      if (name) voices[name] = v;
+    }
+  } else if (linkable && raw.length) {
+    voices = await voiceEmbeddings(pcm, raw, budget.left()).catch(() => ({}));
+  }
   if (scan && raw.some((s) => s.wordTimes) && (multi || several)) {
     const changes = raw.slice(1).flatMap((s, i) => (s.speaker !== raw[i]!.speaker ? [s.wordTimes?.[0] ?? s.start ?? 0] : []));
-    windows = await scan.finish(changes, Math.min(SCAN_EXTRA_MS, budget.left()));
+    if (pace.resumeMs == null) windows = await scan.finish(changes, Math.min(SCAN_EXTRA_MS, budget.left()));
   } else {
     windows = [];
   }
@@ -231,18 +346,51 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
     chunkIndex,
     subIndex,
     subTotal,
-    offsetSec: (meta.partStartsSec[chunkIndex] ?? 0) + range.start / PCM_BYTES_PER_SEC,
+    offsetSec,
     lengthSec: pcm.length / PCM_BYTES_PER_SEC,
-    overlapSec: range.overlapSec,
+    overlapSec,
     raw,
     voices,
     windows,
     method,
     precision,
+    ...pace,
   };
   // A slow cache write must not hold back a finished result.
   await beforeDeadline(cacheResult(viewerSub, uploadId, key, payload), budget.end - 100, () => undefined);
   return json(payload);
+}
+
+/**
+ * Store voice references chosen on the server, so that all parts may start
+ * together. `ready: false` tells the client to find them the sequential way.
+ */
+async function handleRefs(form: FormData, viewerSub: string, uploadId: string, budget: RequestBudget) {
+  const speakerCount = parseSpeakerCount(str(form, "speakerCount"));
+  const reply = (ready: boolean, refs: number) => json({ ok: true, phase: "refs", ready, refs });
+  if (speakerCount === 1) return reply(true, 0);
+  const max = Math.min(4, speakerCount ?? 4);
+  const known = await readSpeakerRefs(viewerSub, uploadId);
+  if (known.length) return reply(true, known.length);
+  const ms = Math.min(REFS_BUDGET_MS, budget.left());
+  const clips = await beforeDeadline(
+    readStretches(viewerSub, uploadId, searchRanges).then((s) => pickVoiceRefs(s, max, ms)),
+    Date.now() + ms + 1_000,
+    () => null,
+  ).catch((err) => {
+    if (err instanceof DiarizeError) throw err;
+    console.warn("voice references unavailable", err instanceof Error ? err.message : err);
+    return null;
+  });
+  if (!clips) return reply(false, 0);
+  const voices: RefVoices = {};
+  for (const [i, c] of clips.entries()) {
+    const name = await claimSpeakerRef(viewerSub, uploadId, i + 1, c.pcm);
+    if (name) voices[name] = round(c.vec);
+  }
+  const stored = Object.keys(voices).length;
+  if (stored) await cacheResult(viewerSub, uploadId, REF_VOICES, voices);
+  return reply(true, stored);
 }
 
 /**
@@ -292,7 +440,7 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
     const uploadId = str(form, "uploadId");
     const engine = str(form, "engine").toLowerCase() === "precision" ? "precision" : "openai";
 
-    if (!["stage", "run", "part", "done"].includes(phase)) {
+    if (!["stage", "run", "refs", "part", "done"].includes(phase)) {
       return jsonError("Version de l’app périmée. Rechargez la page puis réimportez le fichier.", 400);
     }
     if (!uploadId) return jsonError("uploadId manquant pour l’envoi audio fragmenté.", 400);
@@ -300,6 +448,17 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
     if (phase === "done") {
       await clearStagedAudio(viewerSub, uploadId);
       return json({ ok: true, phase: "done" });
+    }
+
+    if (phase === "refs") {
+      if (!rateLimit(`diarize-refs:${viewerSub}`, 20)) {
+        return jsonError("Trop d’imports audio d’un coup. Nouvel essai dans un instant.", 429, { retryable: true });
+      }
+      try {
+        return await handleRefs(form, viewerSub, uploadId, budget);
+      } catch (err) {
+        return failure(err, "phase=refs");
+      }
     }
 
     if (phase === "part") {
