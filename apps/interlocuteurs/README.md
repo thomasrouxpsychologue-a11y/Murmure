@@ -14,7 +14,7 @@
 ## Pipeline anti-502
 
 - Tous les formats, téléphone et ordinateur : le fichier est envoyé en tranches de 192 Kio (`phase=stage`) stockées en SQL. Aucun décodage Web Audio.
-- Les tranches partent en parallèle (4, ou 2 sur Safari), puis une par une au moindre incident.
+- Les tranches partent une par une sur Safari et 4 en parallèle ailleurs, puis une par une au moindre incident.
 - Un WAV PCM est réduit en 16 kHz mono tranche par tranche avant l’envoi ; dès qu’il dépasse une tranche il part en ADPCM 4 bits (8 Ko/s), ce qui divise les envois par quatre et permet 2 h d’enregistrement.
 - `phase=run` prépare l’audio par tranches de 5 min enchaînées tant que la requête reste courte : ffmpeg décode une fenêtre et la stocke en ADPCM. Un WAV déjà en 16 kHz mono est lu directement.
 
@@ -35,7 +35,7 @@
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-29h`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-30a`).
 
 | Secret | Rôle |
 |--------|------|

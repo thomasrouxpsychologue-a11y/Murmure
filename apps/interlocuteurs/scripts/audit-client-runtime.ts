@@ -427,6 +427,32 @@ async function main() {
   }) as typeof fetch;
   await assert.rejects(diarizeServerMp3Parts({ parts: [new File(["x"], "a")], title: "t", engine: "openai" }), /Crédits OpenAI épuisés\. \[transcription 1\/1 · HTTP 500 quota\]/);
   assert.equal(quotaCalls, 1);
+  let sending = 0;
+  let mostSent = 0;
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const phase = String((init!.body as FormData).get("phase"));
+    if (phase === "run") return Response.json({ error: "Arrêt.", retryable: false }, { status: 422 });
+    if (phase === "stage") {
+      mostSent = Math.max(mostSent, ++sending);
+      await new Promise((r) => setTimeout(r, 10));
+      sending--;
+    }
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+  const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  for (const [userAgent, lanes] of [
+    ["Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1", 1],
+    ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15", 1],
+    ["Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Chrome/140.0 Safari/537.36", 4],
+  ] as const) {
+    Object.defineProperty(globalThis, "navigator", { value: { userAgent }, configurable: true });
+    mostSent = 0;
+    const slices = Array.from({ length: 8 }, () => new File(["x"], "a"));
+    await assert.rejects(diarizeServerMp3Parts({ parts: slices, title: "t", engine: "openai" }), /Arrêt/);
+    assert.equal(mostSent, lanes, `upload lanes for ${userAgent}`);
+  }
+  if (nav) Object.defineProperty(globalThis, "navigator", nav);
+  else delete (globalThis as { navigator?: unknown }).navigator;
   globalThis.fetch = realFetch;
   console.log("ok calls sized from measured speed, slow calls split at once");
 

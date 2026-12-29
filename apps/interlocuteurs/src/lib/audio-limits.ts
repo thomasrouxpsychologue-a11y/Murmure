@@ -53,7 +53,8 @@ export const DIARIZE_PARALLEL = 4;
 export const DIARIZE_STAGGER_MS = 300;
 /** Parallel upload slices. */
 export const UPLOAD_PARALLEL = 4;
-export const UPLOAD_PARALLEL_WEBKIT = 2;
+/** Safari sends one slice at a time: a sign-in gate refusal on parallel uploads would end the import. */
+export const UPLOAD_PARALLEL_WEBKIT = 1;
 /**
  * Hard limit for the original picked file. PCM WAV is reduced to 16 kHz mono
  * slice by slice before upload, so the picked file may exceed the staged cap.
