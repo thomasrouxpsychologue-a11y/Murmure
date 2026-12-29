@@ -24,8 +24,8 @@ export const PCM_RATE = 16_000;
 export const PCM_BYTES_PER_SEC = PCM_RATE * 2;
 
 /**
- * Longest audio per OpenAI call. gpt-4o-transcribe-diarize takes about 14 s
- * for 45 s of speech, which leaves headroom under OPENAI_CALL_TIMEOUT_MS.
+ * Longest audio per OpenAI call. When gpt-4o-transcribe-diarize answers
+ * slowly, calls are shortened to fit OPENAI_CALL_TIMEOUT_MS (adaptive-parts.ts).
  */
 export const SEGMENT_SECONDS = 45;
 /** Overlap between consecutive parts (seconds). */

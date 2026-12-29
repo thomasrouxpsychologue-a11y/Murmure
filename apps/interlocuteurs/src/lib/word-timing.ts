@@ -228,7 +228,10 @@ export function withTimedText(segments: DiarizedSegment[], pairs: SentencePair[]
   const source = pairs.flatMap((p) => transcriptWords(p.source));
   const placed = timeWords(source, timed, durationSec);
   if (!placed) return null;
-  const words = carryTimes(placed, pairs);
+  return groupWords(carryTimes(placed, pairs), segments);
+}
+
+function groupWords(words: PlacedWord[], segments: DiarizedSegment[]): DiarizedSegment[] | null {
   const assigned = assignWords(words, segments);
   if (!assigned) return null;
   const out: DiarizedSegment[] = [];
@@ -244,4 +247,25 @@ export function withTimedText(segments: DiarizedSegment[], pairs: SentencePair[]
     i = j;
   }
   return out;
+}
+
+/**
+ * The part of a transcript spoken before `untilSec`, placed by measured time.
+ * Null when the timing is missing or unusable, since the cut would be a guess.
+ */
+export function timedTextUntil(
+  segments: DiarizedSegment[],
+  pairs: SentencePair[],
+  timed: TimedWord[],
+  durationSec: number,
+  untilSec: number,
+): DiarizedSegment[] | null {
+  if (!timed.length || segments.some((s) => s.start == null || s.end == null)) return null;
+  const placed = timeWords(pairs.flatMap((p) => transcriptWords(p.source)), timed, durationSec);
+  if (!placed) return null;
+  const all = carryTimes(placed, pairs);
+  const after = all.findIndex((w) => (w.start + w.end) / 2 >= untilSec);
+  const words = after < 0 ? all : all.slice(0, after);
+  if (!words.length) return null;
+  return groupWords(words, segments);
 }

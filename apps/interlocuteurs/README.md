@@ -18,6 +18,8 @@
 - `phase=run` prépare l’audio par tranches de 5 min enchaînées tant que la requête reste courte : ffmpeg décode une fenêtre et la stocke en ADPCM. Un WAV déjà en 16 kHz mono est lu directement.
 
 - `phase=part` décode une fenêtre d’au plus 45 s (chevauchement 2 s) en PCM 16 kHz et lance trois appels OpenAI en parallèle ; le résultat est mis en cache, donc un nouvel essai est sans risque.
+- La longueur de chaque appel suit la vitesse mesurée pendant l’import : jusqu’à 45 s quand OpenAI répond vite, moins quand il ralentit. Un appel trop lent est aussitôt redécoupé, sans être répété tel quel. La réponse est lue en flux : le début déjà reçu est conservé et l’appel suivant reprend à cet endroit.
+- Des crédits OpenAI épuisés arrêtent l’import immédiatement, avec un message qui le dit.
 - Un échec définitif arrête les requêtes en cours et affiche l’étape et son statut, par exemple `[transcription 3/6 · HTTP 500]`.
 - Le build échoue si le binaire ffmpeg embarqué manque.
 - `phase=done` libère l’import.
@@ -31,7 +33,7 @@
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-29f`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-29g`).
 
 | Secret | Rôle |
 |--------|------|
