@@ -13,17 +13,20 @@ import { DiarizationHistory } from "./DiarizationHistory";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
 
 /**
- * Root entry: choose phone vs desktop surface.
- * Phone = OpenAI only. Desktop = pyannote path visible, OpenAI until secrets.
+ * Root entry: choose phone, iPad or desktop surface.
+ * Phone and iPad = OpenAI only. Desktop = pyannote path visible, OpenAI until secrets.
  */
 export function LaunchChooser() {
   const [apiStatus, setApiStatus] = useState<ApiStatus | null>(null);
   const router = useRouter();
   const saved = useSavedResult();
-  const [surface, setSurface] = useState<"mobile" | "desktop">("desktop");
+  const [surface, setSurface] = useState<"mobile" | "ipad" | "desktop">("desktop");
 
   useEffect(() => {
-    if (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)) setSurface("mobile");
+    const ua = navigator.userAgent;
+    // iPadOS Safari presents itself as a Mac; touch support gives it away.
+    if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1)) setSurface("ipad");
+    else if (/Android|iPhone|iPod|Mobile/i.test(ua)) setSurface("mobile");
   }, []);
 
   useEffect(() => {
@@ -65,6 +68,14 @@ export function LaunchChooser() {
                 réglages GPU.
               </span>
             </Link>
+            <Link href="/ipad" className="chooser-card chooser-ipad">
+              <span className="chooser-kicker">iPad</span>
+              <span className="chooser-title">Confort tactile</span>
+              <span className="chooser-copy">
+                Diarisation OpenAI avec une mise en page plus large, en portrait
+                comme en paysage. Sans sidecar ni réglages GPU.
+              </span>
+            </Link>
             <Link href="/desktop" className="chooser-card chooser-desktop">
               <span className="chooser-kicker">Ordinateur</span>
               <span className="chooser-title">Précision + OpenAI</span>
@@ -98,7 +109,7 @@ export function LaunchChooser() {
             onMarkdownChange={saved.setMarkdown}
             onNewAudio={() => router.push(`/${surface}`)}
             compact={surface === "mobile"}
-            surface={surface}
+            surface={surface === "ipad" ? "mobile" : surface}
             saveState={saved.saveState}
             saveError={saved.saveError}
             onRetrySave={saved.retrySave}

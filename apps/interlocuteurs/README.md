@@ -8,6 +8,7 @@
 |-----|--------|--------|
 | `/` | — | Choix Téléphone / Ordinateur |
 | `/mobile` | **OpenAI seul** | Import Plaud → narration — aucun bruit sidecar |
+| `/ipad` | **OpenAI seul** | Mise en page large et tactile : deux colonnes en paysage, une en portrait |
 | `/desktop` | **pyannote (UI)** + OpenAI secours | Choix moteur + champs `DIARIZE_PRECISION_URL` / `DIARIZE_PRECISION_TOKEN` |
 
 ## Pipeline anti-502
@@ -25,7 +26,7 @@
 
 - Chaque import réussi est enregistré dans la table Postgres `diarization_history`, propre à l’utilisateur connecté : titre, date de début, moteur, locuteurs, segments horodatés, durée et narration Markdown.
 - Les renommages de locuteurs et les modifications du Markdown sont enregistrés automatiquement.
-- L’historique s’affiche sur `/`, `/mobile` et `/desktop`. On peut y rouvrir ou supprimer une diarisation.
+- L’historique s’affiche sur `/`, `/mobile`, `/ipad` et `/desktop`. On peut y rouvrir ou supprimer une diarisation.
 - `/api/history` transfère les entrées par morceaux sous la limite de la passerelle. Les tables `audio_stage_*` restent temporaires.
 
 ## Live

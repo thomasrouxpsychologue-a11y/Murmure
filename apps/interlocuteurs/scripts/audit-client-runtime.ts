@@ -41,14 +41,16 @@ async function main() {
     assert.doesNotMatch(readFileSync(f, "utf8"), /AudioContext|decodeAudioData/, `${f} uses Web Audio`);
   }
   const app = readFileSync(join(root, "src/components/DiarizeApp.tsx"), "utf8");
-  assert.match(app, /lockOpenAi: isMobile/);
-  assert.match(app, /isMobile \? openaiUp/);
+  assert.match(app, /const openAiOnly = isMobile \|\| isIpad;/);
+  assert.match(app, /lockOpenAi: openAiOnly/);
+  assert.match(app, /openAiOnly \? openaiUp/);
+  assert.match(app, /<DesktopLayout [^>]*ipad=\{isIpad\}/);
   const hook = readFileSync(join(root, "src/lib/use-diarize.ts"), "utf8");
   assert.match(hook, /effectiveEngine: Engine = lockOpenAi \? "openai"/);
   const openai = readFileSync(join(root, "src/lib/openai.ts"), "utf8");
   assert.doesNotMatch(openai, /^\s*prompt:/m);
   assert.ok(STAGE_SLICE_LIMIT * CLIENT_UPLOAD_BYTES >= STAGE_TOTAL_BYTES);
-  console.log("ok no Web Audio anywhere, /mobile OpenAI-only, no OpenAI prompt");
+  console.log("ok no Web Audio anywhere, /mobile and /ipad OpenAI-only, no OpenAI prompt");
 
   const { HISTORY_READ_BYTES, HISTORY_WRITE_BYTES, resultMeta } = await import("../src/lib/history-types");
   const { sliceBytes } = await import("../src/lib/history-client");

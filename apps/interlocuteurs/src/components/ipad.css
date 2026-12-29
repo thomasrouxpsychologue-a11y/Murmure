@@ -1,0 +1,227 @@
+/* /ipad adjustments on top of desktop.css. */
+
+.desk.ipad {
+  --desk-width: min(1240px, calc(100% - 3rem));
+}
+
+.desk.ipad a,
+.desk.ipad button,
+.desk.ipad label {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Touch targets of at least 44 px. */
+.desk.ipad .solid-btn,
+.desk.ipad .ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 48px;
+  min-width: 48px;
+  padding: 0.6rem 1.15rem;
+  font-size: 1rem;
+}
+
+.desk.ipad .solid-btn:active:not(:disabled),
+.desk.ipad .ghost-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.desk.ipad .ghost-btn:active:not(:disabled),
+.desk.ipad .desk-links a:active {
+  background: rgba(243, 239, 228, 0.12);
+}
+
+.desk.ipad .nav-home,
+.desk.ipad .desk-links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+}
+
+.desk.ipad .desk-nav {
+  padding: 0.5rem 0;
+}
+
+.desk.ipad .desk-links a {
+  font-size: 0.95rem;
+}
+
+.desk.ipad .desk-drop .file-picker-label {
+  min-height: 56px;
+  padding: 0.8rem 2rem;
+  font-size: 1.1rem;
+}
+
+.desk.ipad .has-result .desk-drop .file-picker-label {
+  min-height: 48px;
+  padding: 0.6rem 1.15rem;
+  font-size: 1rem;
+}
+
+.desk.ipad .import-option select,
+.desk.ipad .import-option input,
+.desk.ipad .speaker-label input {
+  min-height: 48px;
+  /* 16 px keeps Safari from zooming in on focus. */
+  font-size: 16px;
+}
+
+.desk.ipad .editor {
+  font-size: 16px;
+}
+
+.desk.ipad .cta-row {
+  gap: 0.75rem;
+}
+
+.desk.ipad .md-toggle-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.desk.ipad .md-toggle-row > * {
+  margin: 0;
+}
+
+.desk.ipad .history-open {
+  min-height: 48px;
+}
+
+.desk.ipad .history-delete,
+.desk.ipad .history-actions .ghost-btn {
+  min-height: 44px;
+  padding: 0.4rem 1rem;
+  font-size: 0.92rem;
+  border-radius: 0.65rem;
+}
+
+.desk.ipad .history-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.desk.ipad .desk-main {
+  /* One column by default, also on 13-inch iPads wider than 1024 px in portrait. */
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.5rem;
+  padding: 1.25rem 0 2.5rem;
+}
+
+.desk.ipad .desk-aside {
+  position: static;
+}
+
+.desk.ipad .history-list {
+  max-height: none;
+  overflow-y: visible;
+}
+
+.desk.ipad .desk-intro h1 {
+  font-size: 2.1rem;
+}
+
+/* With a result open, keep the import area short so the transcript starts high. */
+.desk.ipad .has-result .desk-intro {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.desk.ipad .has-result .desk-column {
+  gap: 1rem;
+}
+
+.desk.ipad .has-result .desk-import-card {
+  gap: 0.8rem;
+  padding: 1rem 1.25rem;
+}
+
+.desk.ipad .has-result .desk-drop {
+  padding: 0.5rem 0.6rem 0.5rem 0.9rem;
+}
+
+.desk.ipad .has-result .engine-legend {
+  margin-bottom: 0.4rem;
+}
+
+.desk.ipad .result {
+  gap: 0.9rem;
+  padding: 1.25rem;
+}
+
+.desk.ipad .result-head {
+  gap: 0.9rem;
+}
+
+.desk.ipad .speaker-editor {
+  padding: 0.8rem 1rem;
+}
+
+.desk.ipad .narration {
+  /* The page scrolls as a whole; no nested scrolling under the finger. */
+  max-height: none;
+  overflow: visible;
+}
+
+.desk.ipad .narration-turn {
+  grid-template-columns: 7.5rem minmax(0, 1fr);
+  gap: 1rem;
+  padding: 0.8rem 0;
+}
+
+.desk.ipad .narration-text {
+  font-size: 1.08rem;
+}
+
+@media (orientation: portrait) and (min-width: 600px) {
+  .desk.ipad .history-open {
+    flex: 1 1 16rem;
+  }
+}
+
+@media (orientation: landscape) and (min-width: 900px) {
+  .desk.ipad .desk-main {
+    grid-template-columns: minmax(0, 1fr) clamp(17rem, 27vw, 21rem);
+  }
+
+  .desk.ipad .desk-aside {
+    position: sticky;
+    top: 1.25rem;
+  }
+
+  .desk.ipad .history-list {
+    max-height: calc(100dvh - 9rem);
+    overflow-y: auto;
+  }
+
+  .desk.ipad .import-option {
+    flex-basis: 10rem;
+  }
+
+  .desk.ipad .import-option-wide {
+    flex-basis: 14rem;
+  }
+}
+
+/* Split View and other narrow windows. */
+@media (max-width: 720px) {
+  .desk.ipad {
+    --desk-width: calc(100% - 1.5rem);
+  }
+
+  .desk.ipad .desk-intro h1 {
+    font-size: 1.7rem;
+  }
+
+  .desk.ipad .narration-turn {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.35rem;
+  }
+}

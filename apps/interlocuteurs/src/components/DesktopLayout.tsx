@@ -9,11 +9,14 @@ import type { useDiarize } from "../lib/use-diarize";
 import { DiarizationHistory } from "./DiarizationHistory";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
 import "./desktop.css";
+import "./ipad.css";
 
 type Props = {
   d: ReturnType<typeof useDiarize>;
   canImport: boolean;
   options: ReactNode;
+  /** /ipad: same layout adapted to touch, OpenAI only. */
+  ipad?: boolean;
 };
 
 const STEPS = ["Envoi", "Préparation", "Diarisation", "Enregistrement"];
@@ -66,7 +69,7 @@ function ImportProgress({ message, remainingMs }: { message: string | null; rema
   );
 }
 
-export function DesktopLayout({ d, canImport, options }: Props) {
+export function DesktopLayout({ d, canImport, options, ipad = false }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = useState(false);
   const precisionUp = Boolean(d.apiStatus?.precisionReady);
@@ -76,7 +79,7 @@ export function DesktopLayout({ d, canImport, options }: Props) {
   const failed = Boolean(d.statusMsg && /\s\[[^\]]+ · [^\]]+\]$/.test(d.statusMsg));
 
   return (
-    <div className="shell shell-desktop desk">
+    <div className={ipad ? "shell desk ipad" : "shell shell-desktop desk"}>
       <div className="atmosphere" aria-hidden />
       <header className="desk-header">
         <nav className="desk-nav" aria-label="Surface">
@@ -84,10 +87,11 @@ export function DesktopLayout({ d, canImport, options }: Props) {
             <Link href="/" className="nav-home">
               Interlocuteurs
             </Link>
-            <span className="desk-surface">Ordinateur</span>
+            <span className="desk-surface">{ipad ? "iPad" : "Ordinateur"}</span>
           </div>
           <div className="desk-links">
             <Link href="/mobile">Version téléphone</Link>
+            {ipad ? <Link href="/desktop">Version ordinateur</Link> : null}
             <a href={MURMURE_LIVE_URL} target="_blank" rel="noopener noreferrer">
               Murmure · résumé
             </a>
@@ -101,7 +105,9 @@ export function DesktopLayout({ d, canImport, options }: Props) {
             <div className="desk-intro">
               <h1>Plaud → narration diarisée</h1>
               <p>
-                {precisionUp
+                {ipad
+                  ? "Importez un export Plaud depuis Fichiers et obtenez le texte, locuteur par locuteur. Le résumé se fait dans Murmure."
+                  : precisionUp
                   ? "Importez un export Plaud et obtenez le texte, locuteur par locuteur. Pipeline pyannote + Whisper, ou OpenAI en secours. Le résumé se fait dans Murmure."
                   : "Importez un export Plaud et obtenez le texte, locuteur par locuteur. OpenAI est actif ; le chemin précision (pyannote) se configure plus tard. Le résumé se fait dans Murmure."}
               </p>
@@ -136,7 +142,9 @@ export function DesktopLayout({ d, canImport, options }: Props) {
                 <div className="desk-drop-copy">
                   <p className="drop-title">Import Plaud (audio)</p>
                   <p className="drop-hint">
-                    Glissez-déposez un export Plaud Note Pro : WAV, MP3, M4A, ALAC, FLAC… Les fichiers .wave ou sans extension sont reconnus automatiquement.
+                    {ipad
+                      ? "Choisissez un export Plaud Note Pro : WAV, MP3, M4A, ALAC, FLAC… Les fichiers sans extension sont reconnus automatiquement."
+                      : "Glissez-déposez un export Plaud Note Pro : WAV, MP3, M4A, ALAC, FLAC… Les fichiers .wave ou sans extension sont reconnus automatiquement."}
                   </p>
                 </div>
                 <label className={`solid-btn file-picker-label${pickerOff ? " is-disabled" : ""}`} aria-disabled={pickerOff}>
@@ -145,7 +153,7 @@ export function DesktopLayout({ d, canImport, options }: Props) {
                     : d.apiStatus == null
                       ? "Vérification…"
                       : !canImport
-                        ? "Import indisponible"
+                        ? ipad ? "OpenAI indisponible" : "Import indisponible"
                         : "Choisir un fichier audio"}
                   <input
                     ref={inputRef}
@@ -175,7 +183,7 @@ export function DesktopLayout({ d, canImport, options }: Props) {
               {d.authSessionLost ? (
                 <div className="auth-reconnect" role="alert">
                   <p className="auth-reconnect-copy">
-                    L’app privée a renvoyé une page de connexion au lieu de JSON. Appuyez ci-dessous pour passer par la connexion Cursor, puis vous reviendrez sur /desktop — l’import reprendra tout seul si un fichier était en attente.
+                    L’app privée a renvoyé une page de connexion au lieu de JSON. Appuyez ci-dessous pour passer par la connexion Cursor, puis vous reviendrez sur {ipad ? "/ipad" : "/desktop"} — l’import reprendra tout seul si un fichier était en attente.
                   </p>
                   <button type="button" className="solid-btn auth-reconnect-btn" disabled={d.busy} onClick={() => d.reconnectSession()}>
                     Rouvrir la session Cursor
@@ -184,7 +192,7 @@ export function DesktopLayout({ d, canImport, options }: Props) {
               ) : null}
               {d.apiStatus && !canImport && !d.authSessionLost ? (
                 <p className="status-line status-warn" role="status">
-                  {d.apiStatus.setupHint || d.apiStatus.precisionSetupHint || "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor."}
+                  {d.apiStatus.setupHint || (!ipad && d.apiStatus.precisionSetupHint) || "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor."}
                 </p>
               ) : null}
               {canImport && d.apiStatus?.stageDbReady === false && d.apiStatus.setupHint && d.statusMsg !== d.apiStatus.setupHint ? (
@@ -195,55 +203,57 @@ export function DesktopLayout({ d, canImport, options }: Props) {
 
               {options}
 
-              <div className="desk-engine">
-                <fieldset className="engine-fieldset" disabled={d.busy}>
-                  <legend className="engine-legend">Moteur</legend>
-                  <label
-                    className={`engine-option${precisionUp ? "" : " is-later"}`}
-                    title={precisionUp ? "pyannote + Whisper — précision maximale" : "Chemin présent — configurez URL + token plus tard"}
-                  >
-                    <input type="radio" name="engine" checked={d.engine === "precision"} onChange={() => d.setEngine("precision")} />
-                    Précision (pyannote)
-                    {!precisionUp ? <span className="engine-later">plus tard</span> : null}
-                  </label>
-                  <label
-                    className={`engine-option${openaiUp ? "" : " is-muted"}`}
-                    title={precisionUp ? "Secours cloud" : "Moteur actif tant que le sidecar n’est pas lié"}
-                  >
-                    <input type="radio" name="engine" checked={d.engine === "openai"} onChange={() => d.setEngine("openai")} disabled={!openaiUp} />
-                    {precisionUp ? "Secours OpenAI" : "OpenAI (actif)"}
-                  </label>
-                </fieldset>
+              {ipad ? null : (
+                <div className="desk-engine">
+                  <fieldset className="engine-fieldset" disabled={d.busy}>
+                    <legend className="engine-legend">Moteur</legend>
+                    <label
+                      className={`engine-option${precisionUp ? "" : " is-later"}`}
+                      title={precisionUp ? "pyannote + Whisper — précision maximale" : "Chemin présent — configurez URL + token plus tard"}
+                    >
+                      <input type="radio" name="engine" checked={d.engine === "precision"} onChange={() => d.setEngine("precision")} />
+                      Précision (pyannote)
+                      {!precisionUp ? <span className="engine-later">plus tard</span> : null}
+                    </label>
+                    <label
+                      className={`engine-option${openaiUp ? "" : " is-muted"}`}
+                      title={precisionUp ? "Secours cloud" : "Moteur actif tant que le sidecar n’est pas lié"}
+                    >
+                      <input type="radio" name="engine" checked={d.engine === "openai"} onChange={() => d.setEngine("openai")} disabled={!openaiUp} />
+                      {precisionUp ? "Secours OpenAI" : "OpenAI (actif)"}
+                    </label>
+                  </fieldset>
 
-                <details className="desk-config" open={precisionStuck || undefined}>
-                  <summary>Configuration du sidecar pyannote</summary>
-                  <div className="precision-config" aria-label="Sidecar précision">
-                    <p className="precision-config-title">Sidecar pyannote — secrets Cursor (plus tard)</p>
-                    <label className="precision-field">
-                      <span>DIARIZE_PRECISION_URL</span>
-                      <input type="text" readOnly tabIndex={-1} placeholder="https://… (URL publique du sidecar GPU)" defaultValue="" aria-describedby="precision-url-hint" />
-                      <span id="precision-url-hint" className="precision-field-hint">
-                        {d.apiStatus?.precisionUrlSet ? "Secret lié côté serveur" : "Placeholder — à lier dans Cursor Secrets"}
-                      </span>
-                    </label>
-                    <label className="precision-field">
-                      <span>DIARIZE_PRECISION_TOKEN</span>
-                      <input type="password" readOnly tabIndex={-1} placeholder="même secret que le sidecar" defaultValue="" aria-describedby="precision-token-hint" />
-                      <span id="precision-token-hint" className="precision-field-hint">
-                        {d.apiStatus?.precisionTokenSet ? "Secret lié côté serveur" : "Placeholder — à lier dans Cursor Secrets"}
-                      </span>
-                    </label>
-                    <p className="precision-config-note">
-                      <code>HF_TOKEN</code> reste uniquement sur la machine sidecar (<code>services/interlocuteurs-precision-sidecar</code>). OpenAI fonctionne tant que ces secrets n’existent pas.
-                    </p>
-                    {d.apiStatus && !precisionUp ? (
-                      <p className="setup-fallback" role="status">
-                        {d.apiStatus.precisionSetupHint || d.apiStatus.setupHint || "OpenAI reste le secours jusqu’à configuration."}
+                  <details className="desk-config" open={precisionStuck || undefined}>
+                    <summary>Configuration du sidecar pyannote</summary>
+                    <div className="precision-config" aria-label="Sidecar précision">
+                      <p className="precision-config-title">Sidecar pyannote — secrets Cursor (plus tard)</p>
+                      <label className="precision-field">
+                        <span>DIARIZE_PRECISION_URL</span>
+                        <input type="text" readOnly tabIndex={-1} placeholder="https://… (URL publique du sidecar GPU)" defaultValue="" aria-describedby="precision-url-hint" />
+                        <span id="precision-url-hint" className="precision-field-hint">
+                          {d.apiStatus?.precisionUrlSet ? "Secret lié côté serveur" : "Placeholder — à lier dans Cursor Secrets"}
+                        </span>
+                      </label>
+                      <label className="precision-field">
+                        <span>DIARIZE_PRECISION_TOKEN</span>
+                        <input type="password" readOnly tabIndex={-1} placeholder="même secret que le sidecar" defaultValue="" aria-describedby="precision-token-hint" />
+                        <span id="precision-token-hint" className="precision-field-hint">
+                          {d.apiStatus?.precisionTokenSet ? "Secret lié côté serveur" : "Placeholder — à lier dans Cursor Secrets"}
+                        </span>
+                      </label>
+                      <p className="precision-config-note">
+                        <code>HF_TOKEN</code> reste uniquement sur la machine sidecar (<code>services/interlocuteurs-precision-sidecar</code>). OpenAI fonctionne tant que ces secrets n’existent pas.
                       </p>
-                    ) : null}
-                  </div>
-                </details>
-              </div>
+                      {d.apiStatus && !precisionUp ? (
+                        <p className="setup-fallback" role="status">
+                          {d.apiStatus.precisionSetupHint || d.apiStatus.setupHint || "OpenAI reste le secours jusqu’à configuration."}
+                        </p>
+                      ) : null}
+                    </div>
+                  </details>
+                </div>
+              )}
             </div>
           </section>
 
@@ -264,7 +274,9 @@ export function DesktopLayout({ d, canImport, options }: Props) {
               onMarkdownChange={d.setMarkdown}
               onNewAudio={() => inputRef.current?.click()}
               compact={false}
-              surface="desktop"
+              transcriptFirst={ipad}
+              // iPad hands off to Murmure the Safari-safe way, like the phone.
+              surface={ipad ? "mobile" : "desktop"}
             />
           ) : null}
         </div>
@@ -273,7 +285,7 @@ export function DesktopLayout({ d, canImport, options }: Props) {
           <DiarizationHistory
             activeId={d.saved.entry?.id ?? null}
             disabled={d.busy}
-            hideEngine={false}
+            hideEngine={ipad}
             onOpen={d.reopen}
             onDeleted={(id) => {
               if (d.saved.entry?.id !== id) return;
@@ -286,7 +298,9 @@ export function DesktopLayout({ d, canImport, options }: Props) {
         <p className="build-chip" role="status">
           {d.apiStatus == null
             ? "Vérification du mode…"
-            : [
+            : ipad
+              ? [openaiUp ? "OpenAI · iPad" : "OpenAI off", `build ${d.apiStatus.buildId ?? "—"}`].join(" · ")
+              : [
                 precisionUp ? "précision pyannote prête" : d.apiStatus.precisionConfigured ? "précision configurée · non joignable" : "précision · à configurer",
                 openaiUp ? (precisionUp ? "secours OpenAI prêt" : "OpenAI actif") : null,
                 `build ${d.apiStatus.buildId ?? "—"}`,

@@ -43,8 +43,10 @@ export type ApiStatus = {
 export type Engine = "precision" | "openai";
 
 export type UseDiarizeOptions = {
-  /** When true (phone), engine stays OpenAI — no sidecar path. */
+  /** When true (phone, iPad), engine stays OpenAI — no sidecar path. */
   lockOpenAi?: boolean;
+  /** Page to come back to after signing in again. */
+  returnPath?: string;
 };
 
 const SESSION_LOST_STATUS: ApiStatus = {
@@ -86,6 +88,7 @@ export function useDiarize(
   opts: UseDiarizeOptions = {},
 ) {
   const lockOpenAi = Boolean(opts.lockOpenAi);
+  const returnPath = opts.returnPath ?? (lockOpenAi ? "/mobile" : "/desktop");
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [remainingMs, setRemainingMs] = useState<number | null>(null);
@@ -421,8 +424,8 @@ export function useDiarize(
 
   const reconnectSession = useCallback(() => {
     setStatusMsg("Ouverture de la connexion Cursor…");
-    reopenPrivateAppSession(lockOpenAi ? "/mobile" : "/desktop");
-  }, [lockOpenAi]);
+    reopenPrivateAppSession(returnPath);
+  }, [returnPath]);
 
   return {
     busy,
