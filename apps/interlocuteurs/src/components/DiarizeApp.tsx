@@ -11,7 +11,7 @@ import { DesktopLayout } from "./DesktopLayout";
 import { DiarizationHistory } from "./DiarizationHistory";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
 
-export type DiarizeSurface = "mobile" | "desktop";
+export type DiarizeSurface = "mobile" | "ipad" | "desktop";
 
 type Props = {
   surface: DiarizeSurface;
@@ -20,8 +20,10 @@ type Props = {
 export function DiarizeApp({ surface }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
   const isMobile = surface === "mobile";
-  // Phone: OpenAI only. Desktop: OpenAI until sidecar secrets exist.
-  const d = useDiarize("openai", { lockOpenAi: isMobile });
+  const isIpad = surface === "ipad";
+  // Phone and iPad: OpenAI only. Desktop: OpenAI until sidecar secrets exist.
+  const openAiOnly = isMobile || isIpad;
+  const d = useDiarize("openai", { lockOpenAi: openAiOnly, returnPath: `/${surface}` });
 
   /**
    * iOS Safari invalidates `input.files[0]` as soon as `value` is cleared.
@@ -37,10 +39,10 @@ export function DiarizeApp({ surface }: Props) {
 
   const precisionUp = Boolean(d.apiStatus?.precisionReady);
   const openaiUp = Boolean(d.apiStatus?.openaiReady);
-  // Phone is OpenAI-locked: never unlock import via a precision status bit.
+  // Phone and iPad are OpenAI-locked: never unlock import via a precision status bit.
   // Also block while the private Cursor session is lost (HTML gate).
   const canImport =
-    !d.authSessionLost && (isMobile ? openaiUp : openaiUp || precisionUp);
+    !d.authSessionLost && (openAiOnly ? openaiUp : openaiUp || precisionUp);
 
   const options = (
     <fieldset className="import-options" disabled={d.busy}>
@@ -81,7 +83,7 @@ export function DiarizeApp({ surface }: Props) {
     </fieldset>
   );
 
-  if (!isMobile) return <DesktopLayout d={d} canImport={canImport} options={options} />;
+  if (!isMobile) return <DesktopLayout d={d} canImport={canImport} options={options} ipad={isIpad} />;
 
   return (
     <div className={`shell shell-${surface}`}>

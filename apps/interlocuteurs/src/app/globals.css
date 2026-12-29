@@ -783,7 +783,7 @@ textarea {
 
 /* Launch chooser */
 .main-chooser {
-  width: min(720px, calc(100% - 2rem));
+  width: min(960px, calc(100% - 2rem));
   padding-top: 3rem;
 }
 
@@ -801,6 +801,7 @@ textarea {
 
 .chooser-card {
   display: grid;
+  align-content: start;
   gap: 0.35rem;
   padding: 1.25rem 1.2rem;
   border-radius: 1.1rem;
@@ -844,6 +845,12 @@ textarea {
 .chooser-mobile {
   background:
     radial-gradient(120% 80% at 100% 0%, rgba(196, 107, 58, 0.18), transparent 55%),
+    linear-gradient(180deg, rgba(243, 239, 228, 0.07), rgba(243, 239, 228, 0.02));
+}
+
+.chooser-ipad {
+  background:
+    radial-gradient(120% 80% at 50% 0%, rgba(212, 162, 90, 0.17), transparent 55%),
     linear-gradient(180deg, rgba(243, 239, 228, 0.07), rgba(243, 239, 228, 0.02));
 }
 
@@ -891,9 +898,9 @@ textarea {
   background: rgba(196, 107, 58, 0.1);
 }
 
-@media (min-width: 640px) {
+@media (min-width: 720px) {
   .chooser-cards {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 

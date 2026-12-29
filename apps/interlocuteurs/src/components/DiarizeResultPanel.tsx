@@ -31,6 +31,8 @@ type Props = {
   onNewAudio: () => void;
   /** Compact export row for narrow screens. */
   compact?: boolean;
+  /** Put the transcript above the speaker names. */
+  transcriptFirst?: boolean;
   surface?: "mobile" | "desktop";
   saveState?: SaveState;
   saveError?: string | null;
@@ -49,6 +51,7 @@ export function DiarizeResultPanel({
   onMarkdownChange,
   onNewAudio,
   compact,
+  transcriptFirst,
   surface,
   saveState,
   saveError,
@@ -163,7 +166,7 @@ export function DiarizeResultPanel({
         </p>
       ) : null}
 
-      <SpeakerEditor speakers={result.speakers} onRename={onRename} />
+      {transcriptFirst ? null : <SpeakerEditor speakers={result.speakers} onRename={onRename} />}
 
       <div className="narration" aria-label="Texte diarisé">
         {turns.length === 0 ? (
@@ -185,6 +188,8 @@ export function DiarizeResultPanel({
           })
         )}
       </div>
+
+      {transcriptFirst ? <SpeakerEditor speakers={result.speakers} onRename={onRename} /> : null}
 
       <div className="md-toggle-row result-secondary">
         <button
