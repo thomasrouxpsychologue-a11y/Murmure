@@ -16,8 +16,9 @@ import type { DiarizationResult, RawDiarizedSegment } from "./diarization-types"
 import { turnsToMarkdown } from "./diarize-md";
 import { GatewayError, readJsonResponse } from "./http-json";
 import type { ImportOptions } from "./import-options";
-import { linkSpeakers, type Voice } from "./link-speakers";
+import type { Voice } from "./link-speakers";
 import { stitchPieces, type Piece } from "./stitch";
+import { assemblePieces, type VoiceWindow } from "./turn-refinement";
 import { backoff, isDocumentHidden, isRetryableStatus, isTransientNetworkError } from "./transient-network";
 
 export type DiarizeEngine = "precision" | "openai";
@@ -43,6 +44,7 @@ type ApiResponse = {
   lengthSec?: number;
   raw?: RawDiarizedSegment[];
   voices?: Record<string, Voice>;
+  windows?: VoiceWindow[];
   method?: string;
   precision?: boolean;
 };
@@ -254,7 +256,7 @@ export async function diarizeServerMp3Parts(opts: {
               progress?.("Précision indisponible — diarisation OpenAI (secours)…");
               data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn });
             }
-            local.push({ offset: data.offsetSec ?? 0, length: data.lengthSec ?? 0, raw: data.raw ?? [], voices: data.voices });
+            local.push({ offset: data.offsetSec ?? 0, length: data.lengthSec ?? 0, raw: data.raw ?? [], voices: data.voices, windows: data.windows });
             method = data.method || method;
             precision = precision || Boolean(data.precision);
           }
@@ -282,7 +284,7 @@ export async function diarizeServerMp3Parts(opts: {
     for (const i of order.slice(0, seed)) await runPart(i);
     await mapPool(order.slice(seed), isAppleWebKit() ? 2 : DIARIZE_PARALLEL, runPart);
 
-    const raw = stitchPieces(linkSpeakers(pieces, speakerCount));
+    const raw = assemblePieces(pieces, speakerCount);
     if (!raw.length) {
       throw new Error(
         "Aucune parole détectée (fichier trop court, silence, ou séance trop bruitée). Réessayez avec un autre enregistrement.",

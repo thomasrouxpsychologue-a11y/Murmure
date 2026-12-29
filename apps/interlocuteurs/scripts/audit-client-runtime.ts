@@ -18,6 +18,8 @@ import { buildDiarizationResult, resultToTurns } from "../src/lib/diarization-bu
 import { stitchPieces } from "../src/lib/diarize-chunks";
 import { parseSpeakerCount, parseVocabulary } from "../src/lib/import-options";
 import { linkSpeakers } from "../src/lib/link-speakers";
+import { assemblePieces, packVoice, refineTurns, unpackVoice } from "../src/lib/turn-refinement";
+import { withTimedText } from "../src/lib/word-timing";
 import { looksForeign, looksFrench, transcriptSentences, withFrenchText } from "../src/lib/french-transcript";
 import { GatewayError, readJsonResponse } from "../src/lib/http-json";
 import type { Piece } from "../src/lib/stitch";
@@ -190,6 +192,59 @@ async function main() {
   assert.equal(new Set(linkSpeakers(bare, 2).flatMap((p) => p.raw.map((r) => r.speaker))).size, 2);
   assert.equal(buildDiarizationResult({ title: "t", method: "m", raw: [{ speaker: "S10", text: "x", start: 0, end: 1 }] }).speakers[0]!.label, "Locuteur 1");
   console.log("ok voices linked across parts, speaker count honoured");
+
+  // Word times place French words even when the engine answered in English.
+  const said = ["Je dors mal depuis lundi.", "Et vous ?"];
+  const timedSaid = withTimedText(
+    [
+      { speaker: "A", text: "I have been sleeping badly since Monday and you know", start: 0, end: 2.2 },
+      { speaker: "B", text: "You?", start: 2.4, end: 3.4 },
+    ],
+    said.map((s) => ({ source: s, french: s })),
+    [["Je", 0.1], ["dors", 0.4], ["mal", 0.8], ["depuis", 1.1], ["lundi", 1.5], ["Et", 2.5], ["vous", 2.8]].map(([word, t]) => ({ word: String(word), start: Number(t), end: Number(t) + 0.25 })),
+    4,
+  )!;
+  assert.deepEqual(timedSaid.map((s) => [s.speaker, s.text]), [["A", said[0]], ["B", said[1]]]);
+  assert.equal(withTimedText(timedSaid, [{ source: said[0]!, french: said[0]! }], [{ word: "autre", start: 0, end: 1 }], 4), null);
+
+  const va = voice(1, 0, 0, 0).vec;
+  const vb = voice(0, 1, 0, 0).vec;
+  assert.ok(unpackVoice(packVoice(va))[0]! > 0.99);
+  const line = (speaker: string, text: string, t: number, seg: number) =>
+    text.split(" ").map((w, i) => ({ speaker, text: w, start: t + i * 0.4, end: t + i * 0.4 + 0.3, seg }));
+  const win = (t: number, v: number[]) => ({ t, d: 2, v: packVoice(v) });
+  const flat = (l: { text: string }[]) => l.map((s) => s.text).join(" ");
+  const talk = [
+    ...line("S1", "Bonjour merci d'être venu ce matin.", 0, 0),
+    ...line("S2", "Merci de me recevoir aujourd'hui.", 3, 1),
+    ...line("S1", "Oui.", 5.5, 2),
+    ...line("S2", "Je voulais vous parler du travail.", 6, 3),
+    // The engine gave this sentence to the wrong speaker.
+    ...line("S2", "Racontez moi ce qui se passe là-bas.", 9, 3),
+    ...line("S1", "Prenez votre temps pour répondre.", 12, 4),
+  ];
+  const wins = [0, 1, 9, 10, 11, 12, 13].map((t) => win(t, va)).concat([3, 4, 5, 6, 7].map((t) => win(t, vb)));
+  const refined = refineTurns(talk, wins, { S1: [va], S2: [vb] });
+  assert.equal(flat(refined), flat(talk), "refinement keeps every word in order");
+  const who = (w: string) => refined.find((s) => s.text.split(" ").includes(w))!.speaker;
+  assert.equal(who("Racontez"), "S1", "voice print corrects a mislabelled sentence");
+  assert.equal(who("voulais"), "S2");
+  assert.equal(who("Oui."), "S1", "short interjection kept");
+
+  const cut = [...line("S1", "Je pense que nous pouvons y aller", 0, 0), ...line("S2", "demain. Non je préfère rester ici.", 3, 1)];
+  const reviewed = refineTurns(cut, [], {});
+  assert.deepEqual(reviewed.map((s) => [s.speaker, s.text]), [
+    ["S1", "Je pense que nous pouvons y aller"],
+    ["S1", "demain."],
+    ["S2", "Non je préfère rester ici."],
+  ]);
+  const assembled = assemblePieces([
+    { offset: 0, length: 10, raw: [{ speaker: "S1", text: "un deux trois quatre", start: 7, end: 10, wordTimes: [7, 7.3, 8.2, 8.5, 8.8, 9.1, 9.4, 9.7] }] },
+    { offset: 8, length: 10, raw: [{ speaker: "S1", text: "deux trois quatre cinq ?", start: 0, end: 4, wordTimes: [0.2, 0.5, 0.8, 1.1, 1.4, 1.7, 3, 3.3] }] },
+  ]);
+  assert.equal(flat(assembled), "un deux trois quatre cinq ?");
+  assert.equal(flat(assemblePieces(pieces)), flat(stitchPieces(linkSpeakers(pieces))), "untimed parts keep the plain join");
+  console.log("ok word timing, voice check and boundary review");
 
   const turns = resultToTurns(buildDiarizationResult({ title: "t", method: "m", raw: [
     { speaker: "S1", text: "un", start: 0, end: 2 },

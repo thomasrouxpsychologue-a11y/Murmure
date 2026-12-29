@@ -27,6 +27,8 @@ let translateCalls = 0;
 let keywordsSeen: string[] = [];
 let rejectKeywords = false;
 let refsSeen = 0;
+let timingMode: "none" | "ok" | "fail" = "none";
+let timingCalls = 0;
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (!String(input).includes("api.openai.com")) return realFetch(input, init);
@@ -42,6 +44,17 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const body = Buffer.from(init!.body as Uint8Array).toString("latin1");
   assert.ok(body.includes("RIFF"), "OpenAI receives WAV");
   assert.ok(!body.includes('name="prompt"'));
+  if (body.includes('name="model"\r\n\r\nwhisper-1\r\n')) {
+    timingCalls += 1;
+    assert.ok(body.includes('name="language"\r\n\r\nfr\r\n'), "word timing call asks for French");
+    assert.ok(body.includes('name="timestamp_granularities[]"\r\n\r\nword\r\n'));
+    assert.ok(!body.includes("known_speaker") && !body.includes("keywords[]"));
+    if (timingMode === "fail") return new Response("{}", { status: 500 });
+    if (timingMode === "none") return Response.json({ text: "" });
+    const said = spokenEnglish ? "Thanks for the meeting" : "Merci pour la réunion";
+    const at = (text: string, t: number) => text.split(" ").map((word, i) => ({ word, start: t + i * 0.5, end: t + i * 0.5 + 0.4 }));
+    return Response.json({ text: "texte ignoré", words: [...at("Bonjour à tous", 1), ...at(said, 6)] });
+  }
   const isFrenchCall = body.includes('name="model"\r\n\r\ngpt-transcribe\r\n');
   if (isFrenchCall) {
     frenchCalls += 1;
@@ -100,7 +113,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-29a");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-29b");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -191,12 +204,21 @@ async function main() {
       const run = await call({ ...ob, phase: "run", chunkIndex: 0 });
       assert.equal(run.json.partCount, planParts(pcm.length).length);
       run.json.partStartsSec.slice(1).forEach((st: number, i: number) => assert.ok(Math.abs(st + 1 - pauses[i]!) < 0.4, `cut at ${st + 1}`));
-      if (!direct) delete process.env.VOICE_EMBEDDINGS;
+      if (!direct) {
+        delete process.env.VOICE_EMBEDDINGS;
+        timingMode = "ok";
+      }
       const first = await call({ ...ob, phase: "part", chunkIndex: 0 });
       process.env.VOICE_EMBEDDINGS = "off";
+      timingMode = "none";
       assert.equal(first.status, 200, JSON.stringify(first.json));
       assert.deepEqual(keywordsSeen, ["Thévenet", "EMDR"]);
-      if (!direct) assert.equal(first.json.voices.S1.vec.length, 256, "voice embedding computed");
+      if (!direct) {
+        assert.equal(first.json.voices.S1.vec.length, 256, "voice embedding computed");
+        assert.deepEqual(first.json.raw.map((s: { text: string }) => s.text), ["Bonjour à tous.", "Merci pour la réunion."]);
+        assert.deepEqual(first.json.raw[1].wordTimes.slice(0, 2), [6, 6.4], "measured word times returned");
+        assert.ok(first.json.windows.length > 0 && first.json.windows[0].v.length > 300, "voice windows returned");
+      }
       assert.ok(first.json.lengthSec <= 45);
       rejectKeywords = true;
       const second = await call({ ...ob, phase: "part", chunkIndex: 1 });
@@ -292,6 +314,17 @@ async function main() {
     assert.deepEqual(fr.json.raw.map((s: { text: string }) => s.text), ["Bonjour à tous.", "Merci pour la réunion."]);
     assert.deepEqual(fr.json.raw.map((s: { start: number; end: number }) => [s.start, s.end]), [[0.5, 4], [5, 9]]);
     assert.ok(translateCalls > 0);
+    timingMode = "ok";
+    const timed = await whisperTranscribeDiarized(new File([bytes], "m.mp3"));
+    assert.deepEqual(timed.segments.map((s) => [s.speaker, s.text, s.wordTimes?.[0]]), [
+      ["A", "Bonjour à tous.", 1],
+      ["B", "Merci pour la réunion.", 6],
+    ]);
+    timingMode = "fail";
+    const untimed = await whisperTranscribeDiarized(new File([bytes], "m.mp3"));
+    assert.deepEqual(untimed.segments.map((s) => [s.text, s.wordTimes]), [["Bonjour à tous.", undefined], ["Merci pour la réunion.", undefined]]);
+    assert.ok(timingCalls > 0);
+    timingMode = "none";
     diarizeEnglish = false;
     spokenEnglish = false;
     await call({ ...base, phase: "done" });

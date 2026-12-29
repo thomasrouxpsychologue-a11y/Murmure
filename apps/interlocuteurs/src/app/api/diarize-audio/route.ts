@@ -31,7 +31,8 @@ import {
   stageAudioChunk,
   subRange,
 } from "../../../lib/server-mp3-pipeline";
-import { voiceEmbeddings } from "../../../lib/voice-embedding";
+import type { VoiceWindow } from "../../../lib/turn-refinement";
+import { scanVoices, voiceEmbeddings, type VoiceScan } from "../../../lib/voice-embedding";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -41,6 +42,10 @@ export const maxDuration = 60;
 const MAX_AUDIO_PARTS = 2048;
 const MAX_STAGE_PART_BYTES = 512 * 1024;
 const MAX_SUB_SPLIT = 4;
+/** Voice work for one part ends by this time after the request started. */
+const VOICE_DEADLINE_MS = 28_000;
+/** Extra time to scan near speaker changes the background scan missed. */
+const SCAN_EXTRA_MS = 3_000;
 
 const NO_STORE = { "cache-control": "private, no-store" };
 
@@ -135,6 +140,7 @@ type PartPayload = {
   overlapSec: number;
   raw: RawDiarizedSegment[];
   voices?: Record<string, Voice>;
+  windows?: VoiceWindow[];
   method: string;
   precision: boolean;
 };
@@ -182,13 +188,28 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
       throw new DiarizeError("Précision indisponible, bascule vers OpenAI.", 503, true, "fallback");
     }
   }
-  if (!precision) {
-    const refs = await readSpeakerRefs(viewerSub, uploadId);
-    const { segments } = await whisperTranscribeDiarized(file, { refs, vocabulary });
-    raw = await stabilizeSpeakers(viewerSub, uploadId, segments, pcm, refs, scope, Math.min(4, speakerCount ?? 4));
+  let scan: VoiceScan | null = null;
+  let windows: VoiceWindow[] = [];
+  try {
+    if (!precision) {
+      const refs = await readSpeakerRefs(viewerSub, uploadId);
+      if (speakerCount !== 1) scan = scanVoices(pcm, started + VOICE_DEADLINE_MS - Date.now());
+      const { segments } = await whisperTranscribeDiarized(file, { refs, vocabulary });
+      raw = await stabilizeSpeakers(viewerSub, uploadId, segments, pcm, refs, scope, Math.min(4, speakerCount ?? 4));
+    }
+  } finally {
+    if (scan) windows = await scan.finish();
   }
-  const linkable = speakerCount !== 1 && (meta.partCount > 1 || subTotal > 1 || Boolean(speakerCount));
-  const voices = linkable && raw.length ? await voiceEmbeddings(pcm, raw, Math.max(2_000, started + 28_000 - Date.now())).catch(() => ({})) : {};
+  const multi = meta.partCount > 1 || subTotal > 1;
+  const several = new Set(raw.map((s) => s.speaker)).size > 1;
+  const linkable = speakerCount !== 1 && (multi || Boolean(speakerCount) || (several && windows.length > 0));
+  const voices = linkable && raw.length ? await voiceEmbeddings(pcm, raw, Math.max(2_000, started + VOICE_DEADLINE_MS - Date.now())).catch(() => ({})) : {};
+  if (scan && raw.some((s) => s.wordTimes) && (multi || several)) {
+    const changes = raw.slice(1).flatMap((s, i) => (s.speaker !== raw[i]!.speaker ? [s.wordTimes?.[0] ?? s.start ?? 0] : []));
+    windows = await scan.finish(changes, Math.min(SCAN_EXTRA_MS, started + VOICE_DEADLINE_MS - Date.now()));
+  } else {
+    windows = [];
+  }
 
   const payload: PartPayload = {
     ok: true,
@@ -201,6 +222,7 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
     overlapSec: range.overlapSec,
     raw,
     voices,
+    windows,
     method,
     precision,
   };

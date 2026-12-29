@@ -6,16 +6,20 @@
  */
 
 import { existsSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { PCM_RATE } from "./audio-limits";
 import type { Voice } from "./link-speakers";
+import { packVoice, type VoiceWindow } from "./turn-refinement";
 
 /** Longest audio embedded per voice; cost grows linearly with it. */
 const MAX_VOICE_SEC = 4;
 const MIN_VOICE_SEC = 0.8;
 const MAX_VOICES = 6;
 const BUDGET_MS = 8_000;
+const WINDOW_SEC = 2;
+const WINDOW_HOP_SEC = 1;
 
 const FRAME = 400;
 const HOP = 160;
@@ -120,7 +124,7 @@ const { parentPort, workerData } = require("node:worker_threads");
 const fs = require("node:fs");
 const ready = (async () => {
   const ort = require(workerData.ort);
-  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.numThreads = workerData.threads;
   ort.env.logLevel = "error";
   ort.env.wasm.wasmBinary = fs.readFileSync(workerData.wasm);
   const session = await ort.InferenceSession.create(new Uint8Array(fs.readFileSync(workerData.model)), { logSeverityLevel: 3 });
@@ -176,7 +180,7 @@ function engine(): Engine | null {
     return null;
   }
   try {
-    const worker = new Worker(WORKER_SOURCE, { eval: true, workerData: files, execArgv: [] });
+    const worker = new Worker(WORKER_SOURCE, { eval: true, workerData: { ...files, threads: Math.min(2, availableParallelism()) }, execArgv: [] });
     const e: Engine = { worker, next: 0, pending: new Map() };
     worker.on("message", (m: { id: number; out?: number[]; error?: string }) => {
       if (m.error) return disable(m.error);
@@ -264,4 +268,79 @@ export async function voiceEmbeddings(pcm: Uint8Array, segments: Span[], budgetM
     out[s.speaker] = { vec: vec.map((v) => Math.round((v / norm) * 1000) / 1000) };
   }
   return out;
+}
+
+async function embedWithin(x: Float32Array, ms: number): Promise<number[] | null> {
+  if (ms <= 0) return null;
+  let timer: NodeJS.Timeout | undefined;
+  const vec = await Promise.race([
+    embed(x),
+    new Promise<null>((r) => {
+      timer = setTimeout(() => r(null), ms);
+    }),
+  ]);
+  clearTimeout(timer);
+  return vec;
+}
+
+export type VoiceScan = {
+  /** Stop scanning and return the windows computed so far. */
+  finish: (boundaries?: number[], extraMs?: number) => Promise<VoiceWindow[]>;
+};
+
+/**
+ * Embed short windows across a part while its transcription runs. Windows are
+ * taken two seconds apart first, then filled in, so a scan cut short still
+ * covers the whole part. `finish` may spend a little more time near the given
+ * speaker changes.
+ */
+export function scanVoices(pcm: Uint8Array, budgetMs: number): VoiceScan {
+  const done: VoiceWindow[] = [];
+  const total = Math.floor(pcm.length / 2);
+  const length = total / PCM_RATE;
+  if (process.env.VOICE_EMBEDDINGS === "off" || length < MIN_VOICE_SEC) return { finish: async () => [] };
+  const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+
+  const grid: number[] = [];
+  for (let t = 0; t === 0 || t + WINDOW_HOP_SEC < length; t += WINDOW_HOP_SEC) grid.push(Math.max(0, Math.min(t, length - WINDOW_SEC)));
+  const starts = [...new Set(grid)];
+  let queue = [0, 2, 1, 3].flatMap((phase) => starts.filter((_, i) => i % 4 === phase));
+  let deadline = Date.now() + budgetMs;
+
+  const run = async () => {
+    while (queue.length && Date.now() < deadline) {
+      const start = queue.shift()!;
+      const end = Math.min(length, start + WINDOW_SEC);
+      const a = Math.floor(start * PCM_RATE);
+      const x = new Float32Array(Math.min(total, Math.floor(end * PCM_RATE)) - a);
+      let energy = 0;
+      for (let i = 0; i < x.length; i++) {
+        x[i] = view.getInt16((a + i) * 2, true);
+        energy += x[i]! * x[i]!;
+      }
+      if (Math.sqrt(energy / x.length) < 30) continue;
+      const vec = await embedWithin(x, deadline - Date.now());
+      if (!vec) {
+        queue.unshift(start);
+        return;
+      }
+      const v = packVoice(vec);
+      if (v) done.push({ t: Math.round(start * 100) / 100, d: Math.round((end - start) * 100) / 100, v });
+    }
+  };
+  let running = run().catch(() => undefined);
+
+  return {
+    finish: async (boundaries = [], extraMs = 0) => {
+      deadline = 0;
+      await running;
+      if (extraMs > 0 && boundaries.length && queue.length) {
+        queue = queue.filter((s) => boundaries.some((b) => Math.abs(b - (s + WINDOW_SEC / 2)) <= 3));
+        deadline = Date.now() + extraMs;
+        running = run().catch(() => undefined);
+        await running;
+      }
+      return done.sort((p, q) => p.t - q.t);
+    },
+  };
 }

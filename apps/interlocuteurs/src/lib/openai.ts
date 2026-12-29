@@ -3,6 +3,7 @@ import { DiarizeError } from "./diarize-error";
 import { needsOpenAiNormalize, normalizeToPcmWav16k } from "./ffmpeg-normalize";
 import { looksFrench, withFrenchText, type SentencePair } from "./french-transcript";
 import { passagesToFrench, transcriptToFrench } from "./translate-french";
+import { withTimedText, type TimedWord } from "./word-timing";
 import { isSilentPcm, wavPcm, wrapPcm16k } from "./wav-split";
 
 const DIARIZE_FIELDS = {
@@ -21,6 +22,16 @@ const FRENCH_TEXT_FIELDS = {
   "languages[]": "fr",
 } as const;
 const FRENCH_TEXT_DELAY_MS = 1_500;
+/** Supplies only the time of each word; its text is never shown. */
+const WORD_TIME_FIELDS = {
+  model: "whisper-1",
+  response_format: "verbose_json",
+  "timestamp_granularities[]": "word",
+  language: "fr",
+} as const;
+const WORD_TIME_DELAY_MS = 500;
+/** How long a finished part waits for word times before placing words without them. */
+const WORD_TIME_GRACE_MS = 4_000;
 
 export function sanitizeApiKey(value: string | undefined | null): string {
   if (!value) return "";
@@ -70,6 +81,8 @@ export type DiarizedSegment = {
   end?: number;
   /** 0–1 when the API exposes a score. */
   confidence?: number;
+  /** Measured [start, end] of each word of `text`, flattened. */
+  wordTimes?: number[];
 };
 
 type DiarizeApiJson = {
@@ -213,6 +226,30 @@ async function frenchText(
   }
 }
 
+/** Timed words of one part. Optional: any failure yields none. */
+async function wordTimes(key: string, wav: Uint8Array, deadline: number, cancel: AbortSignal): Promise<TimedWord[]> {
+  try {
+    await new Promise((r) => setTimeout(r, WORD_TIME_DELAY_MS));
+    if (cancel.aborted) return [];
+    const res = await postDiarize(key, wav, [], Math.max(1, deadline - Date.now()), WORD_TIME_FIELDS, cancel);
+    if (res.status < 200 || res.status >= 300) return [];
+    const words = (JSON.parse(res.body) as { words?: TimedWord[] }).words;
+    return Array.isArray(words) ? words.filter((w) => w && typeof w.word === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function within<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    p,
+    new Promise<T>((r) => {
+      timer = setTimeout(() => r(fallback), Math.max(0, ms));
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 /** Same segments, speakers and timing, with every text in French. */
 export async function segmentsToFrench<T extends { text: string }>(
   key: string,
@@ -226,7 +263,8 @@ export async function segmentsToFrench<T extends { text: string }>(
 
 /**
  * Voice-based speaker diarization via gpt-4o-transcribe-diarize, with the
- * words taken from a parallel gpt-transcribe call and translated into French.
+ * words taken from a parallel gpt-transcribe call, translated into French and
+ * placed by word times from whisper-1.
  * Always sends PCM WAV mono 16 kHz. Silence yields no segments.
  */
 export async function whisperTranscribeDiarized(
@@ -267,6 +305,7 @@ export async function whisperTranscribeDiarized(
     return text ? transcriptToFrench(key, text, deadline, cancel.signal) : [];
   });
   french.catch(() => undefined);
+  const timing = delay.then(() => (cancel.signal.aborted ? [] : wordTimes(key, wav, deadline, cancel.signal)));
   try {
     let res = await diarize;
     if (res.status === 400 && opts.refs?.length && /known_speaker|reference/i.test(res.body)) {
@@ -286,7 +325,8 @@ export async function whisperTranscribeDiarized(
       return { text: segments.map((s) => s.text).join(" "), segments };
     }
     const source = pairs.map((p) => p.source).join(" ");
-    const segments = withFrenchText(diarized.segments, source, pairs);
+    const timed = await within<TimedWord[]>(timing, Math.min(WORD_TIME_GRACE_MS, deadline - Date.now()), []);
+    const segments = withTimedText(diarized.segments, pairs, timed, durationSec) ?? withFrenchText(diarized.segments, source, pairs);
     return { text: segments.map((s) => s.text).join(" "), segments };
   } finally {
     cancel.abort();
