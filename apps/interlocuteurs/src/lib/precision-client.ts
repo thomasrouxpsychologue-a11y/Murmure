@@ -4,6 +4,7 @@
  * Sidecar code lives in services/interlocuteurs-precision-sidecar (not published).
  */
 
+import { OPENAI_CALL_TIMEOUT_MS } from "./audio-limits";
 import type { RawDiarizedSegment } from "./diarization-types";
 
 export function precisionBackendUrl(): string {
@@ -48,6 +49,7 @@ export type PrecisionDiarizeResponse = {
  */
 export async function precisionDiarizeAudio(
   file: File,
+  timeoutMs = OPENAI_CALL_TIMEOUT_MS,
 ): Promise<PrecisionDiarizeResponse> {
   const base = precisionBackendUrl();
   const token = precisionBackendToken();
@@ -62,17 +64,20 @@ export async function precisionDiarizeAudio(
   form.append("audio", file, file.name || "audio.wav");
 
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 24_000);
-  let res: Response;
+  const timer = setTimeout(() => ac.abort(), Math.max(1, timeoutMs));
+  let status: number;
+  let body: string;
   try {
-    res = await fetch(`${base}/diarize`, {
+    const res = await fetch(`${base}/diarize`, {
       method: "POST",
       headers: precisionAuthHeaders(),
       body: form,
       signal: ac.signal,
     });
+    status = res.status;
+    body = await res.text();
   } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") {
+    if (ac.signal.aborted) {
       throw new Error("Pipeline précision timeout.");
     }
     throw new Error(
@@ -82,14 +87,13 @@ export async function precisionDiarizeAudio(
     clearTimeout(timer);
   }
 
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "");
+  if (status < 200 || status >= 300) {
     throw new Error(
-      `Pipeline précision ${res.status}: ${detail.slice(0, 280)}`,
+      `Pipeline précision ${status}: ${body.slice(0, 280)}`,
     );
   }
 
-  const data = (await res.json()) as {
+  const data = JSON.parse(body) as {
     segments?: RawDiarizedSegment[];
     method?: string;
     detail?: string;

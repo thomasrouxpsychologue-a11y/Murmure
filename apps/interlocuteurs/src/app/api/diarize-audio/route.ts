@@ -6,10 +6,14 @@ import { DiarizeError } from "../../../lib/diarize-error";
 import {
   hasOpenAiKey,
   rateLimit,
+  sanitizeApiKey,
+  segmentsToFrench,
   whisperTranscribeDiarized,
   type DiarizedSegment,
   type SpeakerReference,
 } from "../../../lib/openai";
+import { parseSpeakerCount, parseVocabulary } from "../../../lib/import-options";
+import type { Voice } from "../../../lib/link-speakers";
 import { hasPrecisionBackend, precisionDiarizeAudio } from "../../../lib/precision-client";
 import {
   STAGE_MAX_PARTS,
@@ -27,6 +31,9 @@ import {
   stageAudioChunk,
   subRange,
 } from "../../../lib/server-mp3-pipeline";
+import { beforeDeadline, startBudget, type RequestBudget } from "../../../lib/request-budget";
+import type { VoiceWindow } from "../../../lib/turn-refinement";
+import { scanVoices, voiceEmbeddings, type VoiceScan } from "../../../lib/voice-embedding";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -36,6 +43,12 @@ export const maxDuration = 60;
 const MAX_AUDIO_PARTS = 2048;
 const MAX_STAGE_PART_BYTES = 512 * 1024;
 const MAX_SUB_SPLIT = 4;
+/** Below this, too little of the budget is left to start transcribing. */
+const MIN_TRANSCRIBE_MS = 8_000;
+/** Time kept for translating the precision engine's output. */
+const PRECISION_TRANSLATE_MS = 4_000;
+/** Extra time to scan near speaker changes the background scan missed. */
+const SCAN_EXTRA_MS = 3_000;
 
 const NO_STORE = { "cache-control": "private, no-store" };
 
@@ -64,6 +77,10 @@ function failure(err: unknown, where: string) {
   });
 }
 
+function outOfTime(): DiarizeError {
+  return new DiarizeError("Serveur trop lent pour cette requête. Nouvel essai dans un instant.", 503, true);
+}
+
 function str(form: FormData, key: string): string {
   const v = form.get(key);
   return typeof v === "string" ? v.trim() : "";
@@ -90,6 +107,8 @@ async function stabilizeSpeakers(
   pcm: Uint8Array,
   refs: SpeakerReference[],
   scope: string,
+  maxRefs: number,
+  budget: RequestBudget,
 ): Promise<RawDiarizedSegment[]> {
   const known = new Set(refs.map((r) => r.name));
   const mapping = new Map<string, string>();
@@ -101,14 +120,15 @@ async function stabilizeSpeakers(
       continue;
     }
     let name: string | null = null;
-    if (count < 4) {
+    if (count < maxRefs) {
       const best = segments
         .filter((x) => x.speaker === s.speaker && x.start != null && x.end != null)
         .sort((a, b) => b.end! - b.start! - (a.end! - a.start!))[0];
       if (best && best.end! - best.start! >= 2.5) {
         const sample = pcmSlice(pcm, best.start!, Math.min(best.end!, best.start! + 6));
         if (sample.length >= 2.5 * PCM_BYTES_PER_SEC) {
-          name = await addSpeakerRef(sub, uploadId, sample);
+          // A late write only costs this part the shared label.
+          name = await beforeDeadline(addSpeakerRef(sub, uploadId, sample, maxRefs), budget.end - 250, () => null);
           if (name) count += 1;
         }
       }
@@ -128,11 +148,13 @@ type PartPayload = {
   lengthSec: number;
   overlapSec: number;
   raw: RawDiarizedSegment[];
+  voices?: Record<string, Voice>;
+  windows?: VoiceWindow[];
   method: string;
   precision: boolean;
 };
 
-async function handlePart(form: FormData, viewerSub: string, uploadId: string, engine: string) {
+async function handlePart(form: FormData, viewerSub: string, uploadId: string, engine: string, budget: RequestBudget) {
   const chunkIndex = int(form, "chunkIndex", NaN);
   const subTotal = int(form, "subTotal", 1);
   const subIndex = int(form, "subIndex", 0);
@@ -151,30 +173,53 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
   if (cached) return json(cached);
 
   const whole = await readPartPcm(viewerSub, uploadId, chunkIndex);
-  const range = subRange(whole.length, subIndex, subTotal);
+  const range = subRange(whole, subIndex, subTotal);
   const pcm = whole.subarray(range.start, range.end);
   const file = pcmToFile(pcm);
   const scope = `${chunkIndex}_${subIndex}`;
+  const speakerCount = parseSpeakerCount(str(form, "speakerCount"));
+  const vocabulary = parseVocabulary(str(form, "vocabulary"));
 
   let raw: RawDiarizedSegment[] = [];
   let method = "gpt-4o-transcribe-diarize";
   let precision = false;
+  if (budget.left() < MIN_TRANSCRIBE_MS) throw outOfTime();
   if (usePrecision) {
     try {
-      const out = await precisionDiarizeAudio(file);
+      const reserve = hasOpenAiKey() ? PRECISION_TRANSLATE_MS : 0;
+      const out = await precisionDiarizeAudio(file, budget.left() - reserve);
       method = out.method || "pyannote-whisperx";
       raw = out.segments.map((s) => ({ ...s, speaker: `${scope}:${s.speaker}` }));
       precision = true;
+      if (hasOpenAiKey()) raw = await segmentsToFrench(sanitizeApiKey(process.env.OPENAI_API_KEY), raw, budget.workEnd);
     } catch (err) {
       if (!hasOpenAiKey()) throw err;
       console.warn("precision diarize failed, falling back to OpenAI", err instanceof Error ? err.message : err);
       throw new DiarizeError("Précision indisponible, bascule vers OpenAI.", 503, true, "fallback");
     }
   }
-  if (!precision) {
-    const refs = await readSpeakerRefs(viewerSub, uploadId);
-    const { segments } = await whisperTranscribeDiarized(file, { refs });
-    raw = await stabilizeSpeakers(viewerSub, uploadId, segments, pcm, refs, scope);
+  let scan: VoiceScan | null = null;
+  let windows: VoiceWindow[] = [];
+  try {
+    if (!precision) {
+      const refs = await readSpeakerRefs(viewerSub, uploadId);
+      if (budget.left() < MIN_TRANSCRIBE_MS) throw outOfTime();
+      if (speakerCount !== 1) scan = scanVoices(pcm, budget.left());
+      const { segments } = await whisperTranscribeDiarized(file, { refs, vocabulary, timeoutMs: budget.left() });
+      raw = await stabilizeSpeakers(viewerSub, uploadId, segments, pcm, refs, scope, Math.min(4, speakerCount ?? 4), budget);
+    }
+  } finally {
+    if (scan) windows = await scan.finish();
+  }
+  const multi = meta.partCount > 1 || subTotal > 1;
+  const several = new Set(raw.map((s) => s.speaker)).size > 1;
+  const linkable = speakerCount !== 1 && (multi || Boolean(speakerCount) || (several && windows.length > 0));
+  const voices = linkable && raw.length ? await voiceEmbeddings(pcm, raw, budget.left()).catch(() => ({})) : {};
+  if (scan && raw.some((s) => s.wordTimes) && (multi || several)) {
+    const changes = raw.slice(1).flatMap((s, i) => (s.speaker !== raw[i]!.speaker ? [s.wordTimes?.[0] ?? s.start ?? 0] : []));
+    windows = await scan.finish(changes, Math.min(SCAN_EXTRA_MS, budget.left()));
+  } else {
+    windows = [];
   }
 
   const payload: PartPayload = {
@@ -187,10 +232,13 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
     lengthSec: pcm.length / PCM_BYTES_PER_SEC,
     overlapSec: range.overlapSec,
     raw,
+    voices,
+    windows,
     method,
     precision,
   };
-  await cacheResult(viewerSub, uploadId, key, payload);
+  // A slow cache write must not hold back a finished result.
+  await beforeDeadline(cacheResult(viewerSub, uploadId, key, payload), budget.end - 100, () => undefined);
   return json(payload);
 }
 
@@ -200,6 +248,12 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
  * phase=part runs one OpenAI call, phase=done frees the import.
  */
 export async function POST(request: Request) {
+  const budget = startBudget();
+  // Every phase is idempotent, so work abandoned here is safe to retry.
+  return beforeDeadline<Response>(handle(request, budget), budget.end, () => failure(outOfTime(), "budget"));
+}
+
+async function handle(request: Request, budget: RequestBudget): Promise<Response> {
   try {
     const identity = await requireIdentity(request);
     if (identity instanceof Response) {
@@ -250,7 +304,7 @@ export async function POST(request: Request) {
         return jsonError("Trop de parties audio d’un coup. Nouvel essai dans un instant.", 429, { retryable: true });
       }
       try {
-        return await handlePart(form, viewerSub, uploadId, engine);
+        return await handlePart(form, viewerSub, uploadId, engine, budget);
       } catch (err) {
         return failure(err, "phase=part");
       }

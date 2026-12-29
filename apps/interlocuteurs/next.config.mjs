@@ -9,7 +9,7 @@ const nextConfig = {
   // Ship the static ffmpeg binary with API routes (published host has no apt ffmpeg).
   serverExternalPackages: ["@electric-sql/pglite"],
   outputFileTracingIncludes: {
-    "/api/diarize-audio": ["./node_modules/@ffmpeg-installer/*/ffmpeg", "./node_modules/@ffmpeg-installer/*/package.json", "./migrations/**/*"],
+    "/api/diarize-audio": ["./models/*.onnx", "./node_modules/onnxruntime-web/dist/ort.node.min.js", "./node_modules/onnxruntime-common/package.json", "./node_modules/onnxruntime-common/dist/cjs/**/*", "./node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs", "./node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm", "./node_modules/@ffmpeg-installer/*/ffmpeg", "./node_modules/@ffmpeg-installer/*/package.json", "./migrations/**/*"],
     "/api/status": ["./node_modules/@ffmpeg-installer/*/ffmpeg", "./node_modules/@ffmpeg-installer/*/package.json", "./migrations/**/*"],
   },
   webpack: (config) => {

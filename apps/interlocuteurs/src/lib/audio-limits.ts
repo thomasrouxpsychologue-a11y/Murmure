@@ -52,5 +52,7 @@ export const DIARIZE_PARALLEL = 3;
  */
 export const UPLOAD_MAX_BYTES = 1024 * 1024 * 1024;
 
+/** Longest time the server spends on one import request, every step included. */
+export const REQUEST_BUDGET_MS = 24_000;
 /** Server budget for one OpenAI call. */
-export const OPENAI_CALL_TIMEOUT_MS = 24_000;
+export const OPENAI_CALL_TIMEOUT_MS = REQUEST_BUDGET_MS;

@@ -46,6 +46,7 @@ import {
   type PcmSink,
 } from "./ffmpeg-normalize";
 import type { SpeakerReference } from "./openai";
+import { quietestCut } from "./silence";
 import { canReduceWav, parseWavInfo, Pcm16kReducer, wrapPcm16k } from "./wav-split";
 
 /** Hard caps for staged audio, per viewer. */
@@ -390,6 +391,8 @@ type Layout = {
   step: number;
   ext: string;
   normalized: boolean;
+  /** Cut points (samples) placed in pauses; absent on layouts planned evenly. */
+  cuts?: number[];
 };
 
 /** About 30 s of ADPCM per SQL row. */
@@ -416,6 +419,49 @@ export function planParts(samples: number): { start: number; end: number }[] {
   }));
 }
 
+/** Furthest a cut may move away from its even position. */
+const CUT_SEARCH = 8 * PCM_RATE;
+const MIN_STEP = 15 * PCM_RATE;
+const HALF_OVERLAP = OVERLAP_SAMPLES / 2;
+
+function partsOf(l: Layout): { start: number; end: number }[] {
+  if (!l.cuts?.length) return planParts(l.samples);
+  const edges = [0, ...l.cuts, l.samples];
+  return edges.slice(0, -1).map((a, i) => ({
+    start: i === 0 ? 0 : a - HALF_OVERLAP,
+    end: i === edges.length - 2 ? l.samples : edges[i + 1]! + HALF_OVERLAP,
+  }));
+}
+
+/** Move each cut of the even plan into a nearby pause, keeping the same number of parts. */
+async function planCuts(sub: string, id: string, l: Layout): Promise<Layout> {
+  const even = planParts(l.samples);
+  if (even.length < 2) return l;
+  const count = even.length;
+  const maxStep = PART_SAMPLES - OVERLAP_SAMPLES;
+  const windows = even.slice(1).map((p) => {
+    const c = p.start + HALF_OVERLAP;
+    return { c, from: Math.max(0, c - CUT_SEARCH - PCM_RATE), to: Math.min(l.samples, c + CUT_SEARCH + PCM_RATE) };
+  });
+  const audio = await readRanges(sub, id, l, windows);
+  const cuts: number[] = [];
+  let start = 0;
+  windows.forEach(({ c, from }, k) => {
+    const left = count - 1 - k;
+    const lead = k === 0 ? HALF_OVERLAP : 0;
+    // The remaining parts must still cover the rest of the recording.
+    const min = Math.max(start + MIN_STEP, l.samples - HALF_OVERLAP - left * maxStep);
+    const max = Math.min(start + maxStep + lead, l.samples - MIN_STEP * left);
+    const preferred = Math.min(max, Math.max(min, c));
+    const lo = Math.max(min, c - CUT_SEARCH);
+    const hi = Math.min(max, c + CUT_SEARCH);
+    const cut = hi - lo > PCM_RATE / 2 ? from + quietestCut(audio[k]!, lo - from, hi - from, preferred - from) : preferred;
+    cuts.push(cut);
+    start = cut;
+  });
+  return { ...l, cuts };
+}
+
 function parseLayout(meta: StageMeta): Layout | null {
   try {
     const l = JSON.parse(meta.metaJson || "{}") as Layout;
@@ -426,7 +472,7 @@ function parseLayout(meta: StageMeta): Layout | null {
 }
 
 function jobOf(uploadId: string, l: Layout): PreparedWavJob {
-  const parts = planParts(l.samples);
+  const parts = partsOf(l);
   return {
     uploadId,
     partCount: parts.length,
@@ -642,6 +688,7 @@ export async function prepareStep(opts: {
       if (!direct.samples) throw new DiarizeError("Aucune partie audio après conversion.", 422);
       direct.offsets = src.offsets;
       direct.size = src.size;
+      direct = await planCuts(sub, id, direct);
       const job = jobOf(id, direct);
       return (await saveLayout(sub, id, meta, "wav", direct)) ? job : currentProgress(sub, id);
     }
@@ -657,6 +704,7 @@ export async function prepareStep(opts: {
     if (!(await saveLayout(sub, id, meta, "preparing", next))) return currentProgress(sub, id);
     return { prepared: false, prepareStep: next.step, preparedSec: next.samples / PCM_RATE };
   }
+  next = await planCuts(sub, id, next);
   const job = jobOf(id, next);
   if (!(await saveLayout(sub, id, meta, "wav", next))) return currentProgress(sub, id);
   await dropLocalSource(`${sub}/${id}`);
@@ -671,8 +719,13 @@ export async function readPartPcm(sub: string, uploadId: string, index: number):
   const meta = await loadUpload(safeSub, id);
   const l = meta?.kind === "wav" ? parseLayout(meta) : null;
   if (!l) throw expired("Préparation audio expirée. Réimportez le fichier.");
-  const part = planParts(l.samples)[index];
+  const part = partsOf(l)[index];
   if (!part) throw new DiarizeError("Index de partie audio hors limites.", 400);
+  return readRange(safeSub, id, l, part.start, part.end);
+}
+
+async function readRange(safeSub: string, id: string, l: Layout, start: number, end: number): Promise<Uint8Array> {
+  const part = { start, end };
   const src: Source = { sub: safeSub, id, offsets: l.offsets ?? [], size: l.size ?? 0 };
 
   if (l.codec === "pcm") {
@@ -695,18 +748,78 @@ export async function readPartPcm(sub: string, uploadId: string, index: number):
   return pcm.subarray(skip, skip + (part.end - part.start) * 2);
 }
 
+/** Several sample ranges in a few queries. */
+async function readRanges(sub: string, id: string, l: Layout, ranges: { from: number; to: number }[]): Promise<Uint8Array[]> {
+  const offsets = l.offsets ?? [];
+  const sliceAt = (byte: number) => {
+    let i = 0;
+    while (i + 1 < offsets.length && offsets[i + 1]! <= byte) i++;
+    return i;
+  };
+  const spans = ranges.map(({ from, to }) => {
+    if (l.codec === "pcm") {
+      const a = l.dataStart + from * 2;
+      const b = l.dataStart + to * 2;
+      return { first: sliceAt(a), last: sliceAt(b - 1), a, b, skip: 0 };
+    }
+    const b0 = Math.floor(from / ADPCM_BLOCK_SAMPLES);
+    const b1 = Math.ceil(to / ADPCM_BLOCK_SAMPLES);
+    const skip = (from - b0 * ADPCM_BLOCK_SAMPLES) * 2;
+    if (l.storage === "source") {
+      const a = l.dataStart + b0 * ADPCM_BLOCK;
+      const b = l.dataStart + b1 * ADPCM_BLOCK;
+      return { first: sliceAt(a), last: sliceAt(Math.min(b, l.size ?? b) - 1), a, b, skip };
+    }
+    const r0 = Math.floor(b0 / ROW_BLOCKS);
+    const r1 = Math.floor((b1 - 1) / ROW_BLOCKS);
+    return { first: PREPARED_BASE + r0, last: PREPARED_BASE + r1, a: (b0 - r0 * ROW_BLOCKS) * ADPCM_BLOCK, b: (b1 - r0 * ROW_BLOCKS) * ADPCM_BLOCK, skip };
+  });
+  const out: Uint8Array[] = [];
+  for (let k = 0; k < spans.length; k += 16) {
+    const batch = spans.slice(k, k + 16);
+    const wanted = new Set<number>();
+    for (const sp of batch) for (let i = sp.first; i <= sp.last; i++) wanted.add(i);
+    const list = [...wanted];
+    const rows = await sql<{ chunk_index: number; bytes: unknown }>(
+      `select chunk_index, bytes from audio_stage_parts
+       where sub = $1 and upload_id = $2 and chunk_index in (${list.map((_, i) => `$${i + 3}`).join(", ")})`,
+      [sub, id, ...list],
+    );
+    const got = new Map(rows.map((r) => [Number(r.chunk_index), buf(asBytes(r.bytes))]));
+    batch.forEach((sp, j) => {
+      const chunks: Buffer[] = [];
+      for (let i = sp.first; i <= sp.last; i++) {
+        const c = got.get(i);
+        if (!c) throw expired();
+        chunks.push(c);
+      }
+      const base = l.storage === "source" ? offsets[sp.first]! : 0;
+      const bytes = Buffer.concat(chunks).subarray(sp.a - base, sp.b - base);
+      const r = ranges[k + j]!;
+      out.push(l.codec === "pcm" ? bytes : decodeAdpcm(bytes).subarray(sp.skip, sp.skip + (r.to - r.from) * 2));
+    });
+  }
+  return out;
+}
+
 export function pcmToFile(pcm: Uint8Array, name = "audio.wav"): File {
   return new File([wrapPcm16k(pcm) as BlobPart], name, { type: "audio/wav" });
 }
 
 /** Sub-range of a part when the client asks for smaller pieces. */
-export function subRange(pcmLength: number, subIndex: number, subTotal: number) {
+export function subRange(pcm: Uint8Array, subIndex: number, subTotal: number) {
+  const pcmLength = pcm.length;
   if (subTotal <= 1) return { start: 0, end: pcmLength, overlapSec: 0 };
   const overlap = Math.min(CHUNK_OVERLAP_SECONDS, SEGMENT_SECONDS / subTotal / 4);
   const overlapBytes = Math.floor(overlap * PCM_RATE) * 2;
   const step = Math.floor(pcmLength / subTotal / 2) * 2;
-  const start = subIndex * step;
-  const end = subIndex === subTotal - 1 ? pcmLength : Math.min(pcmLength, start + step + overlapBytes);
+  const search = Math.floor(step / 8);
+  const cutAt = (k: number) => {
+    const mid = (k * step) / 2 + overlapBytes / 4;
+    return quietestCut(pcm, mid - search, mid + search, mid) * 2 - Math.floor(overlapBytes / 4) * 2;
+  };
+  const start = subIndex === 0 ? 0 : cutAt(subIndex);
+  const end = subIndex === subTotal - 1 ? pcmLength : Math.min(pcmLength, cutAt(subIndex + 1) + overlapBytes);
   return { start, end, overlapSec: overlapBytes / PCM_BYTES_PER_SEC };
 }
 
@@ -739,8 +852,9 @@ export async function addSpeakerRef(
   sub: string,
   uploadId: string,
   pcm: Uint8Array,
+  max = MAX_SPEAKER_REFS,
 ): Promise<string | null> {
-  for (let i = 1; i <= MAX_SPEAKER_REFS; i++) {
+  for (let i = 1; i <= Math.min(max, MAX_SPEAKER_REFS); i++) {
     const name = `S${i}`;
     const rows = await sql<{ name: string }>(
       `insert into audio_stage_speakers (sub, upload_id, name, pcm) values ($1, $2, $3, $4)

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { parseSpeakerCount, parseVocabulary } from "./import-options";
 import {
   apiFetch,
   AUTH_SESSION_MESSAGE,
@@ -89,6 +90,8 @@ export function useDiarize(
     lockOpenAi ? "openai" : defaultEngine,
   );
   const [engineTouched, setEngineTouched] = useState(false);
+  const [speakerCount, setSpeakerCount] = useState("");
+  const [vocabulary, setVocabulary] = useState("");
   const [showMd, setShowMd] = useState(false);
   const [markdown, setMarkdown] = useState("");
   const [authSessionLost, setAuthSessionLost] = useState(false);
@@ -297,6 +300,7 @@ export function useDiarize(
           title: entryTitle,
           engine: effectiveEngine,
           onProgress: setStatusMsg,
+          options: { speakerCount: parseSpeakerCount(speakerCount), vocabulary: parseVocabulary(vocabulary) },
         });
 
         pendingRetryRef.current = null;
@@ -345,7 +349,7 @@ export function useDiarize(
         setBusy(false);
       }
     },
-    [engine, lockOpenAi, refreshStatus],
+    [engine, lockOpenAi, refreshStatus, speakerCount, vocabulary],
   );
 
   runDiarizeRef.current = runDiarize;
@@ -426,6 +430,10 @@ export function useDiarize(
     apiStatus,
     engine,
     setEngine: chooseEngine,
+    speakerCount,
+    setSpeakerCount,
+    vocabulary,
+    setVocabulary,
     showMd,
     setShowMd,
     markdown,

@@ -15,7 +15,10 @@ import { buildDiarizationResult, resultToTurns } from "./diarization-build";
 import type { DiarizationResult, RawDiarizedSegment } from "./diarization-types";
 import { turnsToMarkdown } from "./diarize-md";
 import { GatewayError, readJsonResponse } from "./http-json";
+import type { ImportOptions } from "./import-options";
+import type { Voice } from "./link-speakers";
 import { stitchPieces, type Piece } from "./stitch";
+import { assemblePieces, type VoiceWindow } from "./turn-refinement";
 import { backoff, isDocumentHidden, isRetryableStatus, isTransientNetworkError } from "./transient-network";
 
 export type DiarizeEngine = "precision" | "openai";
@@ -40,6 +43,8 @@ type ApiResponse = {
   offsetSec?: number;
   lengthSec?: number;
   raw?: RawDiarizedSegment[];
+  voices?: Record<string, Voice>;
+  windows?: VoiceWindow[];
   method?: string;
   precision?: boolean;
 };
@@ -155,6 +160,7 @@ export async function diarizeServerMp3Parts(opts: {
   onProgress?: (msg: string) => void;
   originalName?: string;
   originalMime?: string;
+  options?: ImportOptions;
 }): Promise<{ result: DiarizationResult; markdown: string; method: string; precision: boolean }> {
   const createdAt = new Date().toISOString();
   const uploadId = newUploadId();
@@ -168,6 +174,9 @@ export async function diarizeServerMp3Parts(opts: {
     originalName: opts.originalName || "audio.bin",
     originalMime: opts.originalMime || "",
   });
+  const speakerCount = opts.options?.speakerCount;
+  const vocabulary = opts.options?.vocabulary?.join(", ") ?? "";
+  const hints = { ...(speakerCount ? { speakerCount } : {}), ...(vocabulary ? { vocabulary } : {}) };
   const stage = (i: number) =>
     post({ ...base(), phase: "stage", chunkIndex: i, chunkTotal: total }, opts.parts[i]!, STAGE_TIMEOUT_MS, progress);
 
@@ -227,13 +236,14 @@ export async function diarizeServerMp3Parts(opts: {
     let precision = false;
     let done = 0;
     let split = 1;
+    let slowParts = 0;
 
     const runPart = async (i: number) => {
       for (let subTotal = split; ; subTotal *= 2) {
         const local: Piece[] = [];
         try {
           for (let subIndex = 0; subIndex < subTotal; subIndex++) {
-            const fields = () => ({ ...base(), phase: "part", chunkIndex: i, chunkTotal: partCount, subIndex, subTotal });
+            const fields = () => ({ ...base(), phase: "part", chunkIndex: i, chunkTotal: partCount, subIndex, subTotal, ...hints });
             const canSplit = subTotal < 4;
             const stopOn = (err: unknown, attempt: number) =>
               (err instanceof ApiError && err.code === "fallback") || (canSplit && isSlow(err) && attempt >= 2);
@@ -246,7 +256,7 @@ export async function diarizeServerMp3Parts(opts: {
               progress?.("Précision indisponible — diarisation OpenAI (secours)…");
               data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn });
             }
-            local.push({ offset: data.offsetSec ?? 0, length: data.lengthSec ?? 0, raw: data.raw ?? [] });
+            local.push({ offset: data.offsetSec ?? 0, length: data.lengthSec ?? 0, raw: data.raw ?? [], voices: data.voices, windows: data.windows });
             method = data.method || method;
             precision = precision || Boolean(data.precision);
           }
@@ -254,7 +264,9 @@ export async function diarizeServerMp3Parts(opts: {
           break;
         } catch (err) {
           if (subTotal < 4 && isSlow(err)) {
-            split = Math.max(split, subTotal * 2);
+            // One slow part is cut alone; later parts follow only if it keeps happening.
+            if (subTotal === split) slowParts += 1;
+            if (slowParts >= 2) split = Math.max(split, subTotal * 2);
             progress?.(`Partie ${i + 1}/${partCount} trop lente — découpe plus fine…`);
             continue;
           }
@@ -272,7 +284,7 @@ export async function diarizeServerMp3Parts(opts: {
     for (const i of order.slice(0, seed)) await runPart(i);
     await mapPool(order.slice(seed), isAppleWebKit() ? 2 : DIARIZE_PARALLEL, runPart);
 
-    const raw = stitchPieces(pieces);
+    const raw = assemblePieces(pieces, speakerCount);
     if (!raw.length) {
       throw new Error(
         "Aucune parole détectée (fichier trop court, silence, ou séance trop bruitée). Réessayez avec un autre enregistrement.",
@@ -296,6 +308,7 @@ export async function diarizePartsParallel(opts: {
   title: string;
   engine: DiarizeEngine;
   onProgress?: (msg: string) => void;
+  options?: ImportOptions;
 }) {
   let parts = opts.gateway.parts;
   for (const size of [CHUNK_RETRY_BYTES, MIN_UPLOAD_BYTES, 0]) {
@@ -305,6 +318,7 @@ export async function diarizePartsParallel(opts: {
         title: opts.title,
         engine: opts.engine,
         onProgress: opts.onProgress,
+        options: opts.options,
         originalName: opts.gateway.uploadName,
         originalMime: opts.gateway.uploadMime,
       });
