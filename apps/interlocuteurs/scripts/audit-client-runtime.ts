@@ -361,6 +361,11 @@ async function main() {
   const quick = pacing.windowSec();
   for (let i = 0; i < 6; i++) pacing.measured(15, 15, 23);
   assert.ok(pacing.windowSec() < quick / 2);
+  const recovered = new PartPacing();
+  recovered.cutOff(20, 23, 23);
+  const cautious = recovered.windowSec();
+  recovered.measured(10, 5.5, 23);
+  assert.ok(recovered.windowSec() > 2 * cautious, "a real answer replaces the guess from a lost call");
 
   const asked: string[] = [];
   globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {

@@ -8,7 +8,7 @@ import { CHUNK_OVERLAP_SECONDS, REQUEST_BUDGET_MS, SEGMENT_SECONDS } from "./aud
 /** Time of one call that does not depend on the audio length. */
 const FIXED_SEC = 1.5;
 /** Share of the available time a planned call is expected to use. */
-const TARGET_SHARE = 0.78;
+const TARGET_SHARE = 0.8;
 /** A call may run this much over the target to save one split. */
 const SLACK = 1.05;
 /** Shortest audio planned from the measured speed. */
@@ -24,31 +24,52 @@ const AFTER_CUT_OFF = 0.5;
 const DEFAULT_BUDGET_SEC = (REQUEST_BUDGET_MS - 500) / 1000;
 const HALF = CHUNK_OVERLAP_SECONDS / 2;
 
+const rateOf = (audioSec: number, tookSec: number) => Math.max(0.05, (tookSec - FIXED_SEC) / audioSec);
+
 export class PartPacing {
   private rates: number[] = [];
+  /** Lower bounds from calls that were cut off; real answers soon replace them. */
+  private guesses: number[] = [];
   private budget = DEFAULT_BUDGET_SEC;
+
+  private note(budgetSec?: number) {
+    if (budgetSec && budgetSec > 5) this.budget = budgetSec;
+  }
 
   /** `audioSec` of audio was diarized in `tookSec`. */
   measured(audioSec: number, tookSec: number, budgetSec?: number) {
-    if (budgetSec && budgetSec > 5) this.budget = budgetSec;
+    this.note(budgetSec);
     if (!(audioSec >= 3) || !(tookSec > 0)) return;
-    this.rates.push(Math.max(0.05, (tookSec - FIXED_SEC) / audioSec));
+    this.rates.push(rateOf(audioSec, tookSec));
     if (this.rates.length > MEMORY) this.rates.shift();
+    this.guesses.shift();
   }
 
   /** A call on `audioSec` gave nothing within `tookSec`. */
   cutOff(audioSec: number, tookSec: number, budgetSec?: number) {
-    this.measured(audioSec, tookSec * CUT_OFF_FACTOR, budgetSec);
+    this.note(budgetSec);
+    if (!(audioSec >= 3) || !(tookSec > 0)) return;
+    this.guesses.push(rateOf(audioSec, tookSec * CUT_OFF_FACTOR));
+    if (this.guesses.length > 2) this.guesses.shift();
+  }
+
+  /** Seconds of work per second of audio, or undefined before any call. */
+  rate(): number | undefined {
+    if (!this.rates.length && !this.guesses.length) return undefined;
+    // The median ignores one unusually slow call; the mean keeps some caution.
+    const sorted = [...this.rates, ...this.guesses].sort((x, y) => x - y);
+    const mid = (sorted.length - 1) / 2;
+    const median = (sorted[Math.floor(mid)]! + sorted[Math.ceil(mid)]!) / 2;
+    const mean = sorted.reduce((n, r) => n + r, 0) / sorted.length;
+    const rate = (2 * median + mean) / 3;
+    return this.guesses.length ? Math.max(rate, this.guesses.at(-1)!) : rate;
   }
 
   /** Longest audio to send in the next call. */
   windowSec(): number {
-    if (!this.rates.length) return SEGMENT_SECONDS;
-    // Lean towards the slower recent calls: a cut-off call costs more than one extra split.
-    const sorted = [...this.rates].sort((a, b) => a - b);
-    const mean = sorted.reduce((n, r) => n + r, 0) / sorted.length;
-    const high = sorted[Math.ceil(0.75 * (sorted.length - 1))]!;
-    const sec = (this.budget * TARGET_SHARE - FIXED_SEC) / ((mean + high) / 2);
+    const rate = this.rate();
+    if (!rate) return SEGMENT_SECONDS;
+    const sec = (this.budget * TARGET_SHARE - FIXED_SEC) / rate;
     return Math.min(SEGMENT_SECONDS, Math.max(MIN_WINDOW_SEC, sec));
   }
 }
