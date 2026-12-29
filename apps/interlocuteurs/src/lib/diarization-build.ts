@@ -12,6 +12,12 @@ export const SHORT_TURN_SEC = 1.2;
 
 /** Merge gap for Markdown turns only — timeline keeps atomic segments. */
 export const TURN_MERGE_GAP_SEC = 2;
+/** Longer allowance when the sentence carries on across the pause. */
+export const MID_SENTENCE_GAP_SEC = 5;
+
+function midSentence(before: string, after: string): boolean {
+  return !/[.?!…]["»”)]?$/.test(before) && /^\p{Ll}/u.test(after);
+}
 
 function speakerKey(raw: string): string {
   return (raw || "A").trim().toUpperCase() || "A";
@@ -198,7 +204,7 @@ export function resultToTurns(
     if (
       last &&
       last.speakerId === seg.speakerId &&
-      seg.start - last.end <= TURN_MERGE_GAP_SEC &&
+      seg.start - last.end <= (midSentence(last.text, seg.text) ? MID_SENTENCE_GAP_SEC : TURN_MERGE_GAP_SEC) &&
       // Another speaker still talking through the pause keeps the turns apart.
       !result.segments.some((o) => o.speakerId !== seg.speakerId && o.start < seg.start && o.end > last.end)
     ) {

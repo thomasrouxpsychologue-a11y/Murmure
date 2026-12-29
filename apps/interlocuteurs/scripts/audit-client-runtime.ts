@@ -195,10 +195,13 @@ async function main() {
     { speaker: "S1", text: "un", start: 0, end: 2 },
     { speaker: "S1", text: "deux", start: 3.5, end: 5 },
     { speaker: "S2", text: "trois", start: 5.1, end: 6 },
-    { speaker: "S1", text: "quatre", start: 6.1, end: 7 },
-    { speaker: "S1", text: "cinq", start: 12, end: 13 },
+    { speaker: "S1", text: "quatre", start: 6.1, end: 6.8 },
+    { speaker: "S1", text: "cinq.", start: 12, end: 13 },
+    { speaker: "S1", text: "six", start: 16, end: 17 },
+    { speaker: "S1", text: "sept", start: 20, end: 21 },
+    { speaker: "S2", text: "huit", start: 21.2, end: 22 },
   ] }));
-  assert.deepEqual(turns.map((t) => t.text), ["un deux", "trois", "quatre", "cinq"]);
+  assert.deepEqual(turns.map((t) => t.text), ["un deux", "trois", "quatre", "cinq.", "six sept", "huit"]);
   console.log("ok same-speaker turns merged over short pauses");
 
   assert.equal(parseSpeakerCount("2"), 2);
