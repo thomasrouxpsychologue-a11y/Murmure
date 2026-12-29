@@ -116,10 +116,10 @@ type RefVoices = Record<string, number[]>;
 const round = (v: number[]) => v.map((x) => Math.round(x * 1000) / 1000);
 
 /**
- * Name a voice this part's references did not cover. Parts that ran alongside
- * may have stored the same voice meanwhile, so it is compared with theirs.
+ * Name a voice OpenAI matched to no reference. When it sounds like a stored
+ * reference, including one a parallel part just added, it takes that name.
  */
-async function shareSpeakerRef(sub: string, uploadId: string, sample: Uint8Array, seen: number, maxRefs: number, ms: number, taken: Set<string>) {
+async function shareSpeakerRef(sub: string, uploadId: string, sample: Uint8Array, maxRefs: number, ms: number, taken: Set<string>) {
   const deadline = Date.now() + ms;
   const embed = (pcm: Uint8Array) => embedClip(pcm.subarray(0, REF_EMBED_SEC * PCM_BYTES_PER_SEC), deadline - Date.now());
   const vec = await embed(sample);
@@ -127,10 +127,19 @@ async function shareSpeakerRef(sub: string, uploadId: string, sample: Uint8Array
   for (let tries = 0; tries < 4; tries++) {
     const now = await readSpeakerRefs(sub, uploadId);
     const voices = (await readCachedResult<RefVoices>(sub, uploadId, REF_VOICES)) ?? {};
-    for (const r of now.slice(seen)) {
+    let match: string | null = null;
+    let top = -1;
+    for (const r of now) {
+      if (taken.has(r.name)) continue;
       const other = voices[r.name] ?? (await embed(r.pcm));
-      if (other && !taken.has(r.name) && sameVoice(vec, other)) return r.name;
+      if (!other || !sameVoice(vec, other)) continue;
+      const s = vec.reduce((n, x, i) => n + x * other[i]!, 0);
+      if (s > top) {
+        top = s;
+        match = r.name;
+      }
     }
+    if (match) return match;
     if (now.length >= maxRefs) return null;
     const name = await claimSpeakerRef(sub, uploadId, now.length + 1, sample);
     if (name) {
@@ -172,7 +181,7 @@ async function stabilizeSpeakers(
         if (sample.length >= 2.5 * PCM_BYTES_PER_SEC) {
           // A late write only costs this part the shared label.
           const stored = shared
-            ? shareSpeakerRef(sub, uploadId, sample, refs.length, maxRefs, Math.min(2_000, budget.left()), new Set(mapping.values()))
+            ? shareSpeakerRef(sub, uploadId, sample, maxRefs, Math.min(2_000, budget.left()), new Set([...mapping.values(), ...segments.map((x) => x.speaker)]))
             : addSpeakerRef(sub, uploadId, sample, maxRefs);
           name = await beforeDeadline(stored, budget.end - 250, () => null);
           if (name) count += 1;
