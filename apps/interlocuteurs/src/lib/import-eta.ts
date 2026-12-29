@@ -124,6 +124,11 @@ export class ImportEta {
     this.inFlight.delete(i);
   }
 
+  /** Parts an earlier run finished: done, but silent about speed. */
+  partsReused(n: number) {
+    this.parts = Math.max(0, this.parts - n);
+  }
+
   private partMs(): number {
     if (this.partsDone) return this.partMsTotal / this.partsDone;
     const length = Math.min(SEGMENT_SECONDS, this.audioSec / this.parts + CHUNK_OVERLAP_SECONDS);

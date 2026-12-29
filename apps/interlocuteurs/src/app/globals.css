@@ -655,6 +655,19 @@ textarea {
   color: rgba(243, 239, 228, 0.55);
 }
 
+.resume-note {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.paused-import {
+  margin-top: 0.85rem;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.65rem;
+}
+
 .auth-reconnect {
   margin-top: 0.85rem;
   display: flex;

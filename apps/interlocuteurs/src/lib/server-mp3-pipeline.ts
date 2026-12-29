@@ -45,6 +45,7 @@ import {
   tooLong,
   type PcmSink,
 } from "./ffmpeg-normalize";
+import { parseImportSession, type FinishedPart, type ImportSession, type ImportState } from "./import-session";
 import type { SpeakerReference } from "./openai";
 import { quietestCut } from "./silence";
 import { canReduceWav, parseWavInfo, Pcm16kReducer, wrapPcm16k } from "./wav-split";
@@ -55,6 +56,10 @@ export const STAGE_MAX_PARTS = STAGE_SLICE_LIMIT;
 export const STAGE_MAX_PART_BYTES = GATEWAY_MAX_BYTES; // 512 KiB
 /** Idle time after which an import is dropped; every request refreshes it. */
 export const STAGE_TTL_MS = 20 * 60 * 1000;
+/** A resumable import waits this long for the viewer to come back. */
+export const RESUMABLE_TTL_MS = 12 * 60 * 60 * 1000;
+/** Longer than one request may last, so a dead request never blocks a part. */
+const LEASE_MS = 30_000;
 export const STAGE_MAX_UPLOADS_PER_VIEWER = 2;
 
 /** Prepared ADPCM rows share the parts table above the upload slice range. */
@@ -68,6 +73,7 @@ type StageMeta = {
   mime?: string;
   kind?: string;
   metaJson?: string;
+  sessionJson?: string;
 };
 
 function safeSubDir(sub: string): string {
@@ -109,10 +115,11 @@ async function loadUpload(sub: string, uploadId: string): Promise<StageMeta | nu
     mime: string | null;
     kind: string | null;
     meta_json: string | null;
+    session_json: string | null;
   }>(
     `update audio_stage_uploads set created_at = now()
      where sub = $1 and upload_id = $2
-     returning sub, chunk_total, filename, mime, kind, meta_json`,
+     returning sub, chunk_total, filename, mime, kind, meta_json, session_json`,
     [sub, uploadId],
   );
   const row = rows[0];
@@ -124,6 +131,7 @@ async function loadUpload(sub: string, uploadId: string): Promise<StageMeta | nu
     mime: row.mime || undefined,
     kind: row.kind || undefined,
     metaJson: row.meta_json || undefined,
+    sessionJson: row.session_json || undefined,
   };
 }
 
@@ -131,7 +139,8 @@ async function deleteUpload(sub: string, uploadId: string): Promise<void> {
   await sql(
     `with p as (delete from audio_stage_parts where sub = $1 and upload_id = $2),
           r as (delete from audio_stage_results where sub = $1 and upload_id = $2),
-          s as (delete from audio_stage_speakers where sub = $1 and upload_id = $2)
+          s as (delete from audio_stage_speakers where sub = $1 and upload_id = $2),
+          l as (delete from audio_stage_leases where sub = $1 and upload_id = $2)
      delete from audio_stage_uploads where sub = $1 and upload_id = $2`,
     [sub, uploadId],
   );
@@ -140,9 +149,12 @@ async function deleteUpload(sub: string, uploadId: string): Promise<void> {
 /** Cleanup of idle imports. */
 export async function sweepStaleStages(): Promise<void> {
   const cutoff = new Date(Date.now() - STAGE_TTL_MS).toISOString();
+  const resumableCutoff = new Date(Date.now() - RESUMABLE_TTL_MS).toISOString();
   const stale = await sql<{ sub: string; upload_id: string }>(
-    `select sub, upload_id from audio_stage_uploads where created_at < $1::timestamptz limit 50`,
-    [cutoff],
+    `select sub, upload_id from audio_stage_uploads
+     where created_at < $2::timestamptz or (session_json is null and created_at < $1::timestamptz)
+     limit 50`,
+    [cutoff, resumableCutoff],
   );
   for (const r of stale) await deleteUpload(r.sub, r.upload_id);
 }
@@ -176,6 +188,7 @@ export async function stageAudioChunk(opts: {
   bytes: Uint8Array;
   filename?: string;
   mime?: string;
+  session?: ImportSession | null;
 }): Promise<{ staged: number; total: number; bytesSoFar: number }> {
   const sub = safeSubDir(opts.sub);
   const uploadId = assertUploadId(opts.uploadId);
@@ -204,10 +217,10 @@ export async function stageAudioChunk(opts: {
     await sweepStaleStages();
     await evictOldestUploads(sub);
     await sql(
-      `insert into audio_stage_uploads (sub, upload_id, chunk_total, filename, mime, kind)
-       values ($1, $2, $3, $4, $5, 'upload')
+      `insert into audio_stage_uploads (sub, upload_id, chunk_total, filename, mime, kind, session_json)
+       values ($1, $2, $3, $4, $5, 'upload', $6)
        on conflict (sub, upload_id) do nothing`,
-      [sub, uploadId, chunkTotal, text(opts.filename, 200), text(opts.mime, 100)],
+      [sub, uploadId, chunkTotal, text(opts.filename, 200), text(opts.mime, 100), opts.session ? JSON.stringify(opts.session) : null],
     );
     meta = await loadUpload(sub, uploadId);
     if (!meta) throw new DiarizeError("Staging audio indisponible.", 503, true);
@@ -244,7 +257,7 @@ export async function stageAudioChunk(opts: {
   return { staged: Number(stats[0]?.n ?? 0) + 1, total: chunkTotal, bytesSoFar };
 }
 
-function expired(message = "Upload audio incomplet ou expiré. Réimportez le fichier (garder l’écran allumé).") {
+function expired(message = "Upload audio incomplet ou expiré. Réimportez le fichier.") {
   return new DiarizeError(message, 410, false, "expired");
 }
 
@@ -502,6 +515,52 @@ export async function findPreparedJob(sub: string, uploadId: string): Promise<Pr
   if (meta?.kind !== "wav") return null;
   const l = parseLayout(meta);
   return l ? jobOf(uploadId, l) : null;
+}
+
+/** Where a resumable import of this viewer stands, or null when there is none. */
+export async function readImportState(
+  sub: string,
+  uploadId: string,
+): Promise<(Omit<ImportState, "saved"> & { progress: PreparedWavJob | PrepareProgress | null }) | null> {
+  await sweepStaleStages();
+  const meta = await assertStageOwner(sub, uploadId);
+  const session = parseImportSession(meta?.sessionJson);
+  if (!meta || !session) return null;
+  const safeSub = safeSubDir(sub);
+  const progress = progressOf(uploadId, meta);
+  const staged = progress
+    ? []
+    : (
+        await sql<{ chunk_index: number }>(
+          `select chunk_index from audio_stage_parts where sub = $1 and upload_id = $2 and chunk_index < $3 order by chunk_index`,
+          [safeSub, uploadId, PREPARED_BASE],
+        )
+      ).map((r) => Number(r.chunk_index));
+  const keys = await sql<{ result_key: string }>(
+    `select result_key from audio_stage_results where sub = $1 and upload_id = $2`,
+    [safeSub, uploadId],
+  );
+  const leased = await sql<{ result_key: string }>(
+    `select result_key from audio_stage_leases where sub = $1 and upload_id = $2 and expires_at > now()`,
+    [safeSub, uploadId],
+  );
+  const parse = (rows: { result_key: string }[]) =>
+    rows.flatMap((r): FinishedPart[] => {
+      const m = r.result_key.match(/^(openai|precision):(\d+):(\d+):(\d+)$/);
+      return m ? [{ engine: m[1] as FinishedPart["engine"], index: Number(m[2]), subTotal: Number(m[3]), subIndex: Number(m[4]) }] : [];
+    });
+  return {
+    uploadId,
+    session,
+    uploadName: meta.name ?? "audio.bin",
+    uploadMime: meta.mime ?? "",
+    chunkTotal: meta.total,
+    staged,
+    uploaded: Boolean(progress) || staged.length >= meta.total,
+    finished: parse(keys),
+    active: parse(leased),
+    progress,
+  };
 }
 
 export async function readPreparedWavMeta(sub: string, uploadId: string): Promise<PreparedWavJob> {
@@ -875,4 +934,26 @@ export async function addSpeakerRef(
     if (rows[0]) return name;
   }
   return null;
+}
+
+/** Claim the transcription of one part. False while another request holds it. */
+export async function claimPart(sub: string, uploadId: string, key: string, owner: string): Promise<boolean> {
+  const rows = await sql(
+    `insert into audio_stage_leases (sub, upload_id, result_key, owner, expires_at)
+     values ($1, $2, $3, $4, now() + ($5::int * interval '1 millisecond'))
+     on conflict (sub, upload_id, result_key) do update set owner = excluded.owner, expires_at = excluded.expires_at
+     where audio_stage_leases.expires_at < now()
+     returning owner`,
+    [safeSubDir(sub), assertUploadId(uploadId), key, owner, LEASE_MS],
+  );
+  return rows.length > 0;
+}
+
+export async function releasePart(sub: string, uploadId: string, key: string, owner: string): Promise<void> {
+  await sql(`delete from audio_stage_leases where sub = $1 and upload_id = $2 and result_key = $3 and owner = $4`, [
+    safeSubDir(sub),
+    assertUploadId(uploadId),
+    key,
+    owner,
+  ]).catch(() => undefined);
 }

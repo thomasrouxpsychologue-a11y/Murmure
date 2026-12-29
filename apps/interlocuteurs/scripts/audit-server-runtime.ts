@@ -31,11 +31,13 @@ let timingMode: "none" | "ok" | "fail" = "none";
 let timingCalls = 0;
 let spoken: string | null = null;
 let hang = false;
+let delayMs = 0;
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (hang && /api\.openai\.com|precision\.invalid/.test(String(input))) return new Promise<Response>(() => undefined);
   if (!String(input).includes("api.openai.com")) return realFetch(input, init);
   openAiCalls += 1;
+  if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
   if (String(input).endsWith("/chat/completions")) {
     translateCalls += 1;
     if (translateFails) return new Response("{}", { status: 500 });
@@ -119,7 +121,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-29d");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-29e");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -348,6 +350,33 @@ async function main() {
     assert.equal(titles.json.raw.map((s: { text: string }) => s.text).join(" "), `${titled} Call of Duty ou The Last of Us ? Où est le budget ?`);
     console.log("ok foreign titles pass and foreign sentences are translated");
 
+    // Resumable imports: progress per viewer, one transcription per part.
+    const { readImportState, sweepStaleStages } = await import("../src/lib/server-mp3-pipeline");
+    const rb = { ...base, uploadId: `resume_${Date.now()}`, session: JSON.stringify({ title: "Reprise", createdAt: new Date().toISOString(), engine: "openai", options: { speakerCount: 2 }, fingerprint: "f" }) };
+    await call({ ...rb, phase: "stage", chunkIndex: 0 }, prep.parts[0]);
+    let at = (await call({ uploadId: rb.uploadId, phase: "resume" })).json;
+    assert.deepEqual([at.state.staged, at.state.uploaded, at.state.session.title], [[0], false, "Reprise"]);
+    assert.equal(await readImportState("bob", rb.uploadId), null, "another viewer cannot see the import");
+    await sql(`update audio_stage_uploads set created_at = now() - interval '3 hours' where upload_id = $1`, [rb.uploadId]);
+    await sweepStaleStages();
+    for (let i = 1; i < prep.parts.length; i++) await call({ ...rb, phase: "stage", chunkIndex: i }, prep.parts[i]);
+    assert.equal((await call({ ...rb, phase: "run" })).status, 200);
+    const solo = openAiCalls;
+    await call({ ...rb, phase: "part", chunkIndex: 0, subIndex: 0, subTotal: 2 });
+    const perPart = openAiCalls - solo;
+    delayMs = 400;
+    const twins = await Promise.all([call({ ...rb, phase: "part", chunkIndex: 0 }), call({ ...rb, phase: "part", chunkIndex: 0 })]);
+    delayMs = 0;
+    assert.deepEqual(twins[0].json, twins[1].json);
+    assert.equal(openAiCalls - solo, 2 * perPart, "concurrent requests for one part transcribe it once");
+    at = (await call({ uploadId: rb.uploadId, phase: "resume" })).json;
+    assert.ok(at.prepared && at.state.uploaded && !at.state.saved);
+    assert.equal(at.state.finished.length, 2);
+    assert.equal(at.state.active.length, 0);
+    await sql(`update audio_stage_uploads set created_at = now() - interval '13 hours' where upload_id = $1`, [rb.uploadId]);
+    assert.equal((await call({ uploadId: rb.uploadId, phase: "resume" })).json.found, false);
+    console.log("ok resumable import state, viewer scope and single transcription per part");
+
     // Every request answers within the 24 s budget, even when a backend never does.
     const { REQUEST_BUDGET_MS } = await import("../src/lib/audio-limits");
     const { startBudget } = await import("../src/lib/request-budget");
@@ -473,6 +502,11 @@ async function main() {
     await assert.rejects(store.readHistoryChunk("bob", entry.id, 0), /historique/);
     await store.deleteHistory("bob", entry.id);
     assert.equal((await get(`id=${entry.id}`)).status, 200);
+
+    await stageAudioChunk({ sub: "user:dev", uploadId: entry.id, chunkIndex: 0, chunkTotal: 1, bytes: new Uint8Array([1]), session: { title: "t", createdAt: result.createdAt, engine: "openai", options: {}, fingerprint: "" } });
+    assert.equal((await call({ uploadId: entry.id, phase: "resume" })).json.state.saved, true);
+    await call({ uploadId: entry.id, phase: "done" });
+    assert.equal((await call({ uploadId: entry.id, phase: "resume" })).json.saved, true);
 
     // Temporary import cleanup leaves history alone.
     const up = `hist_${Date.now()}`;
