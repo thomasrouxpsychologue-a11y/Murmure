@@ -42,6 +42,8 @@ const KEPT_RESERVE_MS = 600;
 const HOPELESS = 1.3;
 /** Prepare to keep a partial result once the call is expected this close to the deadline. */
 const AT_RISK = 0.85;
+/** A call cut short is assumed to have needed this much more than it was given. */
+const UNFINISHED = 1.15;
 /** OpenAI delivers segments about 25 s of audio at a time. */
 const BURST_SEC = 25;
 
@@ -175,8 +177,8 @@ const unreachable = (err: unknown) =>
 type DiarizeReply = {
   status: number;
   body: string;
-  /** Set when only the beginning arrived: seconds covered and when they arrived. */
-  kept?: { untilSec: number; at: number };
+  /** Set when only the beginning arrived: seconds covered and the time they are charged. */
+  kept?: { untilSec: number; tookMs: number };
 };
 
 /** Diarization call read as a stream, so a call that runs out of time keeps what it delivered. */
@@ -231,7 +233,10 @@ async function streamDiarize(
     if (out.complete) return { status: 200, body: JSON.stringify({ text: out.text, segments: out.segments }) };
     const untilSec = coveredBy(out.segments);
     if (usable(untilSec)) {
-      return { status: 200, body: JSON.stringify({ segments: out.segments }), kept: { untilSec, at: out.lastAt } };
+      // The whole call needed more than the time it had, however early its beginning arrived.
+      const floor = ((Date.now() - started) * UNFINISHED * untilSec) / durationSec;
+      const tookMs = Math.round(Math.max(out.lastAt - started, floor));
+      return { status: 200, body: JSON.stringify({ segments: out.segments }), kept: { untilSec, tookMs } };
     }
     if (ac.signal.aborted || gaveUp) throw tooSlow();
     throw new DiarizeError("Réponse OpenAI interrompue.", 503, true);
@@ -422,7 +427,7 @@ export async function whisperTranscribeDiarized(
     }
 
     checkOpenAiStatus(res);
-    const diarizeMs = Math.max(1, (res.kept?.at ?? Date.now()) - sentAt);
+    const diarizeMs = Math.max(1, res.kept?.tookMs ?? Date.now() - sentAt);
     const diarized = parseDiarizeResponse(readOpenAiJson(res.body), durationSec);
     if (!diarized.segments.length) {
       if (res.kept) throw tooSlow();

@@ -452,8 +452,10 @@ async function main() {
     assert.equal((await win(1_000)).status, 200, "a refused stream falls back to a plain call");
     const clip = new File([wrapPcm16k(new Uint8Array(pcm.buffer, 0, 40 * 32000)) as BlobPart], "l.wav", { type: "audio/wav" });
     streamMode = "partial";
+    burstAt = 500;
     const kept = await whisperTranscribeDiarized(clip, { adaptive: true, timeoutMs: 8_000 });
     assert.ok(Math.abs(kept.keptSec! - 11.6) < 0.01, `${kept.keptSec}`);
+    assert.ok(kept.diarizeMs! > (7_000 * 11.6) / 40, `an unfinished call counts as slow: ${kept.diarizeMs}`);
     assert.equal(kept.text.split(" ").length, 12, "only the words of the kept beginning");
     globalThis.setTimeout = ((fn: () => void, ms = 0, ...rest: unknown[]) =>
       realSetTimeout(fn, ms > 18_500 && ms <= 60_000 ? ms - 18_000 : ms, ...rest)) as unknown as typeof setTimeout;
