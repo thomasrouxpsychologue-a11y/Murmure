@@ -310,6 +310,11 @@ export function DiarizeApp({ surface }: Props) {
                 <span />
               </div>
             ) : null}
+            {d.busy && d.resumeNote ? (
+              <p className="status-line resume-note" role="status">
+                {d.resumeNote}
+              </p>
+            ) : null}
             {d.statusMsg ? (
               <p
                 className={`status-line${d.authSessionLost ? " status-warn" : ""}`}
@@ -320,6 +325,23 @@ export function DiarizeApp({ surface }: Props) {
                   <span className="remaining-time">· {formatRemaining(d.remainingMs)}</span>
                 ) : null}
               </p>
+            ) : null}
+            {d.paused && !d.busy ? (
+              <div className="paused-import" role="group" aria-label="Import en pause">
+                <p className="auth-reconnect-copy">
+                  « {d.paused.title} » est en attente. Choisir un autre fichier l’abandonne.
+                </p>
+                <div className="cta-row">
+                  {d.paused.needsFile ? null : (
+                    <button type="button" className="solid-btn" disabled={!canImport} onClick={() => void d.resumeImport()}>
+                      Reprendre l’import
+                    </button>
+                  )}
+                  <button type="button" className="ghost-btn" onClick={d.abandonImport}>
+                    Abandonner
+                  </button>
+                </div>
+              </div>
             ) : null}
             {d.authSessionLost ? (
               <div className="auth-reconnect" role="alert">
@@ -426,7 +448,8 @@ export function DiarizeApp({ surface }: Props) {
         </p>
         {isMobile ? (
           <p className="install-tip">
-            iPhone : ouvrez toujours Interlocuteurs <strong>depuis Cursor</strong>{" "}
+            Écran verrouillé : iOS met l’import en pause, puis il reprend tout
+            seul au déverrouillage. iPhone : ouvrez toujours Interlocuteurs <strong>depuis Cursor</strong>{" "}
             (pas un vieux favori). L’icône écran d’accueil peut perdre la session
             privée — en cas d’erreur HTML, « Rouvrir la session Cursor ».
           </p>

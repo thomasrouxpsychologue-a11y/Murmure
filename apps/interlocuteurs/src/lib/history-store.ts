@@ -283,6 +283,10 @@ export async function writeHistoryChunk(opts: {
   }
 }
 
+export async function hasHistory(sub: string, id: string): Promise<boolean> {
+  return (await sql(`select 1 from diarization_history where sub = $1 and id = $2`, [checkSub(sub), checkId(id)])).length > 0;
+}
+
 export async function deleteHistory(sub: string, id: string): Promise<void> {
   await sql(`delete from diarization_history where sub = $1 and id = $2`, [checkSub(sub), checkId(id)]);
 }

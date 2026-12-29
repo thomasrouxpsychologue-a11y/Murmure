@@ -1,4 +1,5 @@
-import { NextResponse } from "next/server";
+import { randomUUID } from "node:crypto";
+import { after, NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
 import { PCM_BYTES_PER_SEC, PCM_RATE } from "../../../lib/audio-limits";
 import type { RawDiarizedSegment } from "../../../lib/diarization-types";
@@ -12,7 +13,9 @@ import {
   type DiarizedSegment,
   type SpeakerReference,
 } from "../../../lib/openai";
+import { hasHistory } from "../../../lib/history-store";
 import { parseSpeakerCount, parseVocabulary } from "../../../lib/import-options";
+import { parseImportSession } from "../../../lib/import-session";
 import type { Voice } from "../../../lib/link-speakers";
 import { hasPrecisionBackend, precisionDiarizeAudio } from "../../../lib/precision-client";
 import {
@@ -20,6 +23,9 @@ import {
   STAGE_MAX_PART_BYTES,
   addSpeakerRef,
   cacheResult,
+  claimPart,
+  readImportState,
+  releasePart,
   clearStagedAudio,
   findPreparedJob,
   pcmToFile,
@@ -32,6 +38,7 @@ import {
   subRange,
 } from "../../../lib/server-mp3-pipeline";
 import { beforeDeadline, startBudget, type RequestBudget } from "../../../lib/request-budget";
+import { sleep } from "../../../lib/transient-network";
 import type { VoiceWindow } from "../../../lib/turn-refinement";
 import { scanVoices, voiceEmbeddings, type VoiceScan } from "../../../lib/voice-embedding";
 
@@ -175,6 +182,54 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
   const cached = await readCachedResult<PartPayload>(viewerSub, uploadId, key);
   if (cached) return json(cached);
 
+  // A page that comes back may ask again for a part still being transcribed.
+  const owner = randomUUID();
+  const busy = () => new DiarizeError("Cette partie est encore en cours de transcription.", 503, true, "busy");
+  let waited = false;
+  while (!(await claimPart(viewerSub, uploadId, key, owner))) {
+    waited = true;
+    if (budget.left() < 1_500) throw busy();
+    await sleep(700);
+    const ready = await readCachedResult<PartPayload>(viewerSub, uploadId, key);
+    if (ready) return json(ready);
+  }
+  let stored: Promise<void> = Promise.resolve();
+  try {
+    const ready = await readCachedResult<PartPayload>(viewerSub, uploadId, key);
+    if (ready) return json(ready);
+    // The earlier attempt failed; start over with a full budget.
+    if (waited && budget.left() < MIN_TRANSCRIBE_MS + 8_000) throw busy();
+    return await transcribePart(form, viewerSub, uploadId, engine, budget, meta, key, (w) => (stored = w));
+  } finally {
+    const released = stored.catch(() => undefined).then(() => releasePart(viewerSub, uploadId, key, owner));
+    keepAlive(released);
+    await beforeDeadline(released, budget.end - 50, () => undefined);
+  }
+}
+
+/** Let the host keep running work whose caller went away. */
+function keepAlive(work: Promise<unknown>) {
+  try {
+    after(work.catch(() => undefined));
+  } catch {
+    /* outside a Next request */
+  }
+}
+
+async function transcribePart(
+  form: FormData,
+  viewerSub: string,
+  uploadId: string,
+  engine: string,
+  budget: RequestBudget,
+  meta: Awaited<ReturnType<typeof readPreparedWavMeta>>,
+  key: string,
+  onStore: (write: Promise<void>) => void,
+) {
+  const chunkIndex = int(form, "chunkIndex", NaN);
+  const subTotal = int(form, "subTotal", 1);
+  const subIndex = int(form, "subIndex", 0);
+  const usePrecision = engine === "precision" && hasPrecisionBackend();
   const whole = await readPartPcm(viewerSub, uploadId, chunkIndex);
   const range = subRange(whole, subIndex, subTotal);
   const pcm = whole.subarray(range.start, range.end);
@@ -241,19 +296,23 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
     precision,
   };
   // A slow cache write must not hold back a finished result.
-  await beforeDeadline(cacheResult(viewerSub, uploadId, key, payload), budget.end - 100, () => undefined);
+  const stored = cacheResult(viewerSub, uploadId, key, payload);
+  onStore(stored);
+  await beforeDeadline(stored, budget.end - 100, () => undefined);
   return json(payload);
 }
 
 /**
  * Voice diarization in short, idempotent requests:
  * phase=stage stores one slice, phase=run advances preparation by one bounded step,
- * phase=part runs one OpenAI call, phase=done frees the import.
+ * phase=part runs one OpenAI call, phase=resume reports progress, phase=done frees the import.
  */
 export async function POST(request: Request) {
   const budget = startBudget();
   // Every phase is idempotent, so work abandoned here is safe to retry.
-  return beforeDeadline<Response>(handle(request, budget), budget.end, () => failure(outOfTime(), "budget"));
+  const work = handle(request, budget);
+  keepAlive(work);
+  return beforeDeadline<Response>(work, budget.end, () => failure(outOfTime(), "budget"));
 }
 
 async function handle(request: Request, budget: RequestBudget): Promise<Response> {
@@ -292,7 +351,7 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
     const uploadId = str(form, "uploadId");
     const engine = str(form, "engine").toLowerCase() === "precision" ? "precision" : "openai";
 
-    if (!["stage", "run", "part", "done"].includes(phase)) {
+    if (!["stage", "run", "part", "resume", "done"].includes(phase)) {
       return jsonError("Version de l’app périmée. Rechargez la page puis réimportez le fichier.", 400);
     }
     if (!uploadId) return jsonError("uploadId manquant pour l’envoi audio fragmenté.", 400);
@@ -300,6 +359,26 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
     if (phase === "done") {
       await clearStagedAudio(viewerSub, uploadId);
       return json({ ok: true, phase: "done" });
+    }
+
+    if (phase === "resume") {
+      if (!rateLimit(`diarize-resume:${viewerSub}`, 120)) {
+        return jsonError("Trop de reprises d’un coup. Nouvel essai dans un instant.", 429, { retryable: true });
+      }
+      const state = await readImportState(viewerSub, uploadId);
+      if (!state) {
+        const saved = await hasHistory(viewerSub, uploadId);
+        return json({ ok: true, phase: "resume", found: false, saved });
+      }
+      const { progress, ...rest } = state;
+      const saved = await hasHistory(viewerSub, uploadId);
+      return json({
+        ok: true,
+        phase: "resume",
+        found: true,
+        state: { ...rest, saved },
+        ...(progress ? { prepared: !("prepared" in progress), ...progress } : {}),
+      });
     }
 
     if (phase === "part") {
@@ -356,6 +435,7 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
           bytes: new Uint8Array(await blob.arrayBuffer()),
           filename: originalName || undefined,
           mime: originalMime || undefined,
+          session: parseImportSession(form.get("session")),
         });
       }
       if (phase === "stage") {

@@ -16,11 +16,14 @@ import type { DiarizationResult, RawDiarizedSegment } from "./diarization-types"
 import { turnsToMarkdown } from "./diarize-md";
 import { GatewayError, readJsonResponse } from "./http-json";
 import type { ImportOptions } from "./import-options";
+import { countFinished, fingerprintOf, finishedSplit, type ImportSession, type ImportState } from "./import-session";
+import { dropSlices, forgetImport, keepSlices, rememberImport, type PendingImport } from "./import-store";
+import { watchPage, type PageWatch } from "./page-lifecycle";
 import type { Voice } from "./link-speakers";
 import { guessAudioSeconds, ImportEta, SEED_PARTS } from "./import-eta";
 import { stitchPieces, type Piece } from "./stitch";
 import { assemblePieces, type VoiceWindow } from "./turn-refinement";
-import { backoff, isDocumentHidden, isRetryableStatus, isTransientNetworkError } from "./transient-network";
+import { backoff, isDocumentHidden, isRetryableStatus, isTransientNetworkError, sleep, waitUntilVisible } from "./transient-network";
 
 export type DiarizeEngine = "precision" | "openai";
 export type GatewayParts = ClientChunkResult;
@@ -49,6 +52,9 @@ type ApiResponse = {
   windows?: VoiceWindow[];
   method?: string;
   precision?: boolean;
+  found?: boolean;
+  saved?: boolean;
+  state?: ImportState;
 };
 
 class ApiError extends Error {
@@ -133,13 +139,14 @@ const STEP_NAMES: Record<string, string> = {
   stage: "envoi",
   run: "préparation",
   part: "transcription",
+  resume: "reprise",
 };
 
 /** Name the failing step and status, so a screenshot of the error identifies it. */
 export function describeFailure(err: unknown, fields: Record<string, string | number>, attempts: number): string {
   const phase = String(fields.phase);
   const step = STEP_NAMES[phase] ?? phase;
-  const where = phase === "run" ? step : `${step} ${Number(fields.chunkIndex ?? 0) + 1}/${fields.chunkTotal}`;
+  const where = phase === "run" || phase === "resume" ? step : `${step} ${Number(fields.chunkIndex ?? 0) + 1}/${fields.chunkTotal}`;
   const status = statusOf(err);
   const what = status
     ? `HTTP ${status}${err instanceof ApiError && err.code ? ` ${err.code}` : ""}`
@@ -155,13 +162,25 @@ export function describeFailure(err: unknown, fields: Record<string, string | nu
 
 function tagFailure(err: unknown, fields: Record<string, string | number>, attempts: number): unknown {
   const message = describeFailure(err, fields, attempts);
-  if (!(err instanceof Error)) return new Error(message);
-  try {
-    err.message = message;
-  } catch {
-    return new Error(message);
+  const keep = retryable(err) || isAuthSessionError(err);
+  let out: Error = new Error(message);
+  if (err instanceof Error) {
+    try {
+      err.message = message;
+      if (err.message === message) out = err;
+    } catch {
+      /* read-only message */
+    }
   }
-  return err.message === message ? err : new Error(message);
+  if (keep) resumable.add(out);
+  return out;
+}
+
+const resumable = new WeakSet<Error>();
+
+/** True when the import stopped for a passing reason and its progress was kept. */
+export function canResume(err: unknown): boolean {
+  return err instanceof Error && resumable.has(err);
 }
 
 function untilAborted(wait: Promise<void>, signal?: AbortSignal): Promise<void> {
@@ -177,6 +196,20 @@ function untilAborted(wait: Promise<void>, signal?: AbortSignal): Promise<void> 
   });
 }
 
+/** One request that also ends when the page comes back from a long absence. */
+async function postWatched(fields: Record<string, string | number>, audio: File | null, timeoutMs: number, signal?: AbortSignal, page?: PageWatch) {
+  if (!page) return postOnce(fields, audio, timeoutMs, signal);
+  const ac = new AbortController();
+  const abort = () => ac.abort();
+  const sources = [page.stale(), ...(signal ? [signal] : [])];
+  for (const s of sources) s.addEventListener("abort", abort, { once: true });
+  try {
+    return await postOnce(fields, audio, timeoutMs, ac.signal);
+  } finally {
+    for (const s of sources) s.removeEventListener("abort", abort);
+  }
+}
+
 async function post(
   fields: Record<string, string | number>,
   audio: File | null,
@@ -186,15 +219,27 @@ async function post(
     maxAttempts?: number;
     stopOn?: (err: unknown, attempt: number) => boolean;
     signal?: AbortSignal;
+    page?: PageWatch;
   } = {},
 ): Promise<ApiResponse> {
   const maxAttempts = opts.maxAttempts ?? 6;
+  let free = 0;
   for (let attempt = 1; ; attempt++) {
     if (opts.signal?.aborted) throw new DOMException("Import arrêté.", "AbortError");
+    const epoch = opts.page?.epoch() ?? 0;
     try {
-      return await postOnce(fields, audio, timeoutMs, opts.signal);
+      return await postWatched(fields, audio, timeoutMs, opts.signal, opts.page);
     } catch (err) {
       if (opts.signal?.aborted) throw err;
+      // A request cut by a locked screen or a hidden page costs no attempt.
+      if (opts.page && !statusOf(err) && retryable(err) && free < 20 && opts.page.interrupted(epoch)) {
+        free += 1;
+        attempt -= 1;
+        if (isDocumentHidden()) onProgress?.("Écran verrouillé — reprise au déverrouillage…");
+        await untilAborted(waitUntilVisible().then(() => sleep(500)), opts.signal);
+        if (opts.signal?.aborted) throw err;
+        continue;
+      }
       // Rate limits reset per minute, so wait those out longer.
       const limit = statusOf(err) === 429 ? Math.max(maxAttempts, 10) : maxAttempts;
       if (!retryable(err) || attempt >= limit || opts.stopOn?.(err, attempt)) {
@@ -203,7 +248,9 @@ async function post(
       onProgress?.(
         isDocumentHidden()
           ? "Écran verrouillé — reprise au déverrouillage…"
-          : `Connexion instable — nouvel essai ${attempt + 1}/${limit}…`,
+          : err instanceof ApiError && err.code === "busy"
+            ? "Partie en cours de transcription sur le serveur…"
+            : `Connexion instable — nouvel essai ${attempt + 1}/${limit}…`,
       );
       await untilAborted(backoff(attempt, statusOf(err) === 429 ? 3_000 : 700), opts.signal);
       if (opts.signal?.aborted) throw err;
@@ -233,95 +280,199 @@ async function mapPool<T>(items: T[], concurrency: number, fn: (item: T) => Prom
   if (failure) throw (failure as { err: unknown }).err;
 }
 
-export async function diarizeServerMp3Parts(opts: {
+/** An unfinished import as the server knows it. */
+export type ResumePoint = {
+  job: PendingImport;
+  /** Null when no slice reached the server. */
+  state: ImportState | null;
+  progress: ApiResponse | null;
+};
+
+export async function findImport(job: PendingImport): Promise<{ point: ResumePoint | null; saved: boolean }> {
+  const data = await post({ uploadId: job.uploadId, phase: "resume" }, null, RUN_TIMEOUT_MS, undefined, { maxAttempts: 3 });
+  if (!data.found || !data.state) return { point: null, saved: Boolean(data.saved) };
+  const { state } = data;
+  return {
+    saved: state.saved,
+    point: {
+      job: { uploadId: state.uploadId, session: state.session, uploadName: state.uploadName, uploadMime: state.uploadMime, chunkTotal: state.chunkTotal },
+      state,
+      progress: data.prepared !== undefined ? data : null,
+    },
+  };
+}
+
+/** Free what the server keeps for an import. */
+export function releaseImport(uploadId: string): void {
+  forgetImport(uploadId);
+  void postOnce({ uploadId, phase: "done" }, null, 10_000).catch(() => undefined);
+}
+
+export function describeResume(point: ResumePoint): string {
+  const { state, progress } = point;
+  if (progress?.prepared) {
+    const n = countFinished(state?.finished ?? []);
+    return `${n}/${progress.partCount ?? 0} partie${n > 1 ? "s" : ""} déjà transcrite${n > 1 ? "s" : ""}`;
+  }
+  if (progress) return `conversion reprise à ${Math.round((progress.preparedSec ?? 0) / 60)} min`;
+  if (state?.uploaded) return "envoi déjà terminé";
+  return `${state?.staged.length ?? 0}/${point.job.chunkTotal} morceaux déjà envoyés`;
+}
+
+type Callbacks = {
+  onProgress?: (msg: string) => void;
+  onRemaining?: (ms: number | null) => void;
+  /** Called when the import carries on after an interruption. */
+  onResume?: (detail: string) => void;
+  /** Leave the import on the server after success, until its result is saved. */
+  keepUntilSaved?: boolean;
+};
+
+export async function diarizeServerMp3Parts(opts: Callbacks & {
   parts: File[];
   title: string;
   engine: DiarizeEngine;
-  onProgress?: (msg: string) => void;
-  onRemaining?: (ms: number | null) => void;
   originalName?: string;
   originalMime?: string;
   options?: ImportOptions;
-}): Promise<{ result: DiarizationResult; markdown: string; method: string; precision: boolean }> {
-  const createdAt = new Date().toISOString();
-  const uploadId = newUploadId();
-  const total = opts.parts.length;
+  resume?: ResumePoint;
+}): Promise<{ result: DiarizationResult; markdown: string; method: string; precision: boolean; uploadId: string; uploadParts: number }> {
+  const resume = opts.resume;
+  const known = resume?.state ?? null;
+  const total = known ? known.chunkTotal : opts.parts.length;
   if (!total) throw new Error("Aucun morceau audio à envoyer.");
+  if (!known?.uploaded && opts.parts.length !== total) throw new Error("Morceaux audio manquants. Choisissez le même fichier.");
+  const session: ImportSession = resume?.job.session ?? {
+    title: opts.title,
+    createdAt: new Date().toISOString(),
+    engine: opts.engine,
+    options: opts.options ?? {},
+    fingerprint: opts.keepUntilSaved ? await fingerprintOf(opts.parts) : "",
+  };
+  const { createdAt, title } = session;
+  const uploadId = resume?.job.uploadId ?? newUploadId();
+  const job: PendingImport = resume?.job ?? {
+    uploadId,
+    session,
+    uploadName: opts.originalName || "audio.bin",
+    uploadMime: opts.originalMime || "",
+    chunkTotal: total,
+  };
+  let kept: Promise<void> = Promise.resolve();
+  if (opts.keepUntilSaved) {
+    rememberImport(job);
+    if (!known?.uploaded) kept = keepSlices(uploadId, opts.parts);
+  }
   const stop = new AbortController();
   const signal = stop.signal;
   const progress = (msg: string) => {
     if (!signal.aborted) opts.onProgress?.(msg);
   };
   let engine = opts.engine;
+  const earlier = [...(known?.finished ?? []), ...(known?.active ?? [])];
+  if (earlier.some((f) => f.engine === "openai")) engine = "openai";
   const base = () => ({
     uploadId,
     engine,
-    originalName: opts.originalName || "audio.bin",
-    originalMime: opts.originalMime || "",
+    originalName: job.uploadName,
+    originalMime: job.uploadMime,
   });
-  const speakerCount = opts.options?.speakerCount;
-  const vocabulary = opts.options?.vocabulary?.join(", ") ?? "";
+  const speakerCount = session.options.speakerCount;
+  const vocabulary = session.options.vocabulary?.join(", ") ?? "";
   const hints = { ...(speakerCount ? { speakerCount } : {}), ...(vocabulary ? { vocabulary } : {}) };
+
+  let where = "";
+  let last = "";
+  let resumed = false;
+  const say = (msg: string, now: string) => {
+    last = msg;
+    where = now;
+    if (resumed && !signal.aborted) opts.onResume?.(where);
+    progress(msg);
+  };
+  const page = watchPage(() => {
+    if (signal.aborted) return;
+    resumed = true;
+    opts.onResume?.(where);
+    if (last) progress(last);
+  });
+  const retry = { signal, page };
+  const withSession = () => ({ ...base(), session: JSON.stringify(session) });
   const stage = (i: number) =>
-    post({ ...base(), phase: "stage", chunkIndex: i, chunkTotal: total }, opts.parts[i]!, STAGE_TIMEOUT_MS, progress, { signal });
+    post({ ...withSession(), phase: "stage", chunkIndex: i, chunkTotal: total }, opts.parts[i]!, STAGE_TIMEOUT_MS, progress, retry);
 
   const uploadParallel = isAppleWebKit() ? 1 : 3;
   const partParallel = isAppleWebKit() ? 2 : DIARIZE_PARALLEL;
-  const head = new Uint8Array(await opts.parts[0]!.arrayBuffer());
+  const staged = new Set(known?.staged ?? []);
+  const head = opts.parts[0] ? new Uint8Array(await opts.parts[0].arrayBuffer()) : new Uint8Array(0);
   const size = opts.parts.reduce((n, p) => n + p.size, 0);
-  const eta = new ImportEta(total, guessAudioSeconds(head, size), uploadParallel, partParallel);
+  const eta = new ImportEta(Math.max(1, total - staged.size), guessAudioSeconds(head, size), uploadParallel, partParallel);
   const report = () => {
     if (!signal.aborted) opts.onRemaining?.(eta.remainingMs() || null);
   };
+  if (resume) {
+    resumed = true;
+    where = describeResume(resume);
+    opts.onResume?.(where);
+  }
 
+  let keep = false;
   try {
     // Upload every slice, then prepare separately so each request stays short.
-    let sent = 0;
-    const uploadOne = async (i: number) => {
-      await stage(i);
-      sent += 1;
-      eta.sliceDone();
-      progress(`Envoi audio ${sent}/${total}…`);
-      report();
-    };
-    progress(`Envoi audio 0/${total}…`);
-    const indices = opts.parts.map((_, i) => i);
-    if (total > 1) {
-      await uploadOne(0);
-      await mapPool(indices.slice(1), uploadParallel, uploadOne, stop);
+    if (!known?.uploaded) {
+      let sent = staged.size;
+      const sentNow = () => say(`Envoi audio ${sent}/${total}…`, `${sent}/${total} morceaux déjà envoyés`);
+      const uploadOne = async (i: number) => {
+        await stage(i);
+        sent += 1;
+        eta.sliceDone();
+        sentNow();
+        report();
+      };
+      sentNow();
+      const indices = opts.parts.map((_, i) => i).filter((i) => !staged.has(i));
+      if (total > 1 && indices.length) {
+        // The first slice creates the import on the server.
+        if (!known) await uploadOne(indices.shift()!);
+        await mapPool(indices, uploadParallel, uploadOne, stop);
+      }
     }
 
     eta.startPrepare();
-    progress("Conversion audio sur le serveur…");
-    let prepared: ApiResponse | null = null;
+    say("Conversion audio sur le serveur…", "envoi déjà terminé");
+    let prepared: ApiResponse | null = resume?.progress ?? null;
+    const inline = total === 1 && !known?.uploaded;
     for (let repair = 0; repair < 4 && !prepared; repair++) {
       try {
         prepared = await post(
-          { ...base(), phase: "run", chunkIndex: 0, chunkTotal: total },
-          total === 1 ? opts.parts[0]! : null,
+          { ...(inline ? withSession() : base()), phase: "run", chunkIndex: 0, chunkTotal: total },
+          inline ? opts.parts[0]! : null,
           RUN_TIMEOUT_MS,
           progress,
-          { maxAttempts: 4, signal },
+          { maxAttempts: 4, ...retry },
         );
       } catch (err) {
         const missing = err instanceof ApiError ? err.code?.match(/^missing:(\d+)$/) : null;
-        if (!missing) throw err;
+        if (!missing || !opts.parts[Number(missing[1])]) throw err;
         await stage(Number(missing[1]));
       }
     }
+    if (opts.keepUntilSaved) void kept.then(() => dropSlices(uploadId));
     // Long recordings are converted a few minutes per request.
+    let resumedStep = Boolean(resume?.progress);
     while (prepared && !prepared.prepared && prepared.prepareStep) {
-      eta.prepareStepDone(prepared.preparedSec ?? 0);
+      if (!resumedStep) eta.prepareStepDone(prepared.preparedSec ?? 0);
+      resumedStep = false;
       report();
       const minutes = Math.round((prepared.preparedSec ?? 0) / 60);
-      progress(`Conversion audio sur le serveur · ${minutes} min prêtes…`);
+      say(`Conversion audio sur le serveur · ${minutes} min prêtes…`, `conversion reprise à ${minutes} min`);
       const step = prepared.prepareStep;
       prepared = await post(
         { ...base(), phase: "run", chunkIndex: 0, chunkTotal: total, prepareStep: step },
         null,
         RUN_TIMEOUT_MS,
         progress,
-        { maxAttempts: 4, signal },
+        { maxAttempts: 4, ...retry },
       );
       if (!prepared.prepared && prepared.prepareStep === step) break;
     }
@@ -336,28 +487,40 @@ export async function diarizeServerMp3Parts(opts: {
     const pieces: Piece[] = [];
     let method = "gpt-4o-transcribe-diarize";
     let precision = false;
-    let done = 0;
+    const finished = known?.finished ?? [];
+    const reused = new Set(
+      [...new Set(finished.map((f) => f.index))].filter((i) => countFinished(finished.filter((f) => f.index === i)) === 1),
+    );
+    eta.partsReused(reused.size);
+    let done = reused.size;
     let split = 1;
     let slowParts = 0;
+    const count = () => {
+      say(`Diarisation ${done}/${partCount}…`, `${done}/${partCount} partie${done > 1 ? "s" : ""} déjà transcrite${done > 1 ? "s" : ""}`);
+    };
 
     const runPart = async (i: number) => {
-      eta.partStarted(i);
-      for (let subTotal = split; ; subTotal *= 2) {
+      const cached = reused.has(i);
+      if (!cached) eta.partStarted(i);
+      const start = earlier.some((f) => f.index === i) ? finishedSplit(earlier, i) : split;
+      for (let subTotal = start; ; subTotal *= 2) {
         const local: Piece[] = [];
         try {
           for (let subIndex = 0; subIndex < subTotal; subIndex++) {
-            const fields = () => ({ ...base(), phase: "part", chunkIndex: i, chunkTotal: partCount, subIndex, subTotal, ...hints });
+            // A piece already done is read back under the engine that did it.
+            const prior = earlier.find((f) => f.index === i && f.subTotal === subTotal && f.subIndex === subIndex);
+            const fields = (e: DiarizeEngine) => ({ ...base(), engine: e, phase: "part", chunkIndex: i, chunkTotal: partCount, subIndex, subTotal, ...hints });
             const canSplit = subTotal < 4;
             const stopOn = (err: unknown, attempt: number) =>
               (err instanceof ApiError && err.code === "fallback") || (canSplit && isSlow(err) && attempt >= 2);
             let data: ApiResponse;
             try {
-              data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, signal });
+              data = await post(fields(prior?.engine ?? engine), null, PART_TIMEOUT_MS, progress, { stopOn, ...retry });
             } catch (err) {
               if (!(err instanceof ApiError && err.code === "fallback")) throw err;
               engine = "openai";
               progress("Précision indisponible — diarisation OpenAI (secours)…");
-              data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, signal });
+              data = await post(fields(engine), null, PART_TIMEOUT_MS, progress, { stopOn, ...retry });
             }
             local.push({ offset: data.offsetSec ?? 0, length: data.lengthSec ?? 0, raw: data.raw ?? [], voices: data.voices, windows: data.windows });
             method = data.method || method;
@@ -377,13 +540,16 @@ export async function diarizeServerMp3Parts(opts: {
           throw err;
         }
       }
-      done += 1;
-      eta.partDone(i);
-      progress(`Diarisation ${done}/${partCount}…`);
-      report();
+      if (!cached) {
+        done += 1;
+        eta.partDone(i);
+        count();
+        report();
+      }
     };
 
-    progress(`Diarisation 0/${partCount}…`);
+    count();
+    report();
     const order = Array.from({ length: partCount }, (_, i) => i);
     // The first parts run alone so later ones reuse the same speaker voices.
     const seed = Math.min(partCount, SEED_PARTS);
@@ -396,27 +562,39 @@ export async function diarizeServerMp3Parts(opts: {
         "Aucune parole détectée (fichier trop court, silence, ou séance trop bruitée). Réessayez avec un autre enregistrement. [assemblage · vide]",
       );
     }
-    const result = buildDiarizationResult({ title: opts.title, createdAt, method, raw });
+    const result = buildDiarizationResult({ title, createdAt, method, raw });
     const turns = resultToTurns(result).map((t) => ({ speaker: t.speaker, text: t.text }));
-    return {
+    const out = {
       result,
-      markdown: turnsToMarkdown({ title: opts.title, createdAt, turns }),
+      markdown: turnsToMarkdown({ title, createdAt, turns }),
       method: result.method,
       precision,
+      uploadId,
+      uploadParts: total,
     };
+    keep = Boolean(opts.keepUntilSaved);
+    return out;
+  } catch (err) {
+    keep = Boolean(opts.keepUntilSaved) && canResume(err);
+    throw err;
   } finally {
     stop.abort();
-    void postOnce({ ...base(), phase: "done" }, null, 10_000).catch(() => undefined);
+    page.stop();
+    if (!keep) {
+      if (opts.keepUntilSaved) {
+        releaseImport(uploadId);
+        void kept.then(() => dropSlices(uploadId));
+      }
+      else void postOnce({ ...base(), phase: "done" }, null, 10_000).catch(() => undefined);
+    }
   }
 }
 
-export async function diarizePartsParallel(opts: {
+export async function diarizePartsParallel(opts: Callbacks & {
   gateway: GatewayParts;
   title: string;
   engine: DiarizeEngine;
-  onProgress?: (msg: string) => void;
   options?: ImportOptions;
-  onRemaining?: (ms: number | null) => void;
 }) {
   let parts = opts.gateway.parts;
   for (const size of [CHUNK_RETRY_BYTES, MIN_UPLOAD_BYTES, 0]) {
@@ -426,6 +604,8 @@ export async function diarizePartsParallel(opts: {
         title: opts.title,
         engine: opts.engine,
         onProgress: opts.onProgress,
+        onResume: opts.onResume,
+        keepUntilSaved: opts.keepUntilSaved,
         options: opts.options,
         onRemaining: opts.onRemaining,
         originalName: opts.gateway.uploadName,
@@ -439,4 +619,14 @@ export async function diarizePartsParallel(opts: {
     }
   }
   throw new Error("Envoi audio impossible.");
+}
+
+/** Find the slices of a picked file that match an unfinished upload. */
+export async function matchSlices(job: PendingImport, parts: File[]): Promise<File[] | null> {
+  for (const size of [CHUNK_RETRY_BYTES, MIN_UPLOAD_BYTES, 0]) {
+    if (parts.length === job.chunkTotal && (await fingerprintOf(parts)) === job.session.fingerprint) return parts;
+    if (!size || parts.length > job.chunkTotal) break;
+    parts = await resliceParts(parts, size);
+  }
+  return null;
 }

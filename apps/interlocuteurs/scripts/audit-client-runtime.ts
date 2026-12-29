@@ -315,6 +315,56 @@ async function main() {
   globalThis.fetch = realFetch;
   console.log("ok a failed import stops its other requests and names the step");
 
+  // An interrupted import keeps its progress and resumes under the same id.
+  const { canResume, findImport } = await import("../src/lib/diarize-chunks");
+  const { countFinished, fingerprintOf, parseImportSession } = await import("../src/lib/import-session");
+  const slices = [new File(["abc"], "a"), new File(["def"], "a"), new File(["ghi"], "a")];
+  const session = parseImportSession({ title: "Séance", createdAt: "2026-12-29T10:00:00Z", engine: "openai", options: { speakerCount: 2 }, fingerprint: await fingerprintOf(slices) })!;
+  const job = { uploadId: "audio_resume_1", session, uploadName: "a.mp3", uploadMime: "audio/mpeg", chunkTotal: 3 };
+  const calls: string[] = [];
+  let state: Record<string, unknown> = {};
+  let fail = false;
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const form = init!.body as FormData;
+    const phase = String(form.get("phase"));
+    const i = Number(form.get("chunkIndex"));
+    assert.equal(form.get("uploadId"), job.uploadId);
+    calls.push(`${phase}:${i}${form.get("subTotal") ? `/${form.get("subTotal")}` : ""}`);
+    if (phase === "resume") return Response.json({ ok: true, found: true, ...state });
+    if (phase === "run") return Response.json({ ok: true, prepared: true, partCount: 3 });
+    if (phase !== "part") return Response.json({ ok: true });
+    assert.equal(form.get("speakerCount"), "2");
+    if (fail && i === 2) return Response.json({ error: "Occupé.", retryable: true, code: "fallback" }, { status: 503 });
+    return Response.json({ ok: true, offsetSec: i * 40, lengthSec: 40, raw: [{ speaker: "S1", text: `phrase ${i}.`, start: 1, end: 5 }] });
+  }) as typeof fetch;
+  const base = { ...job, staged: [0, 2], uploaded: false, finished: [], active: [], saved: false };
+  state = { state: base };
+  const notes: string[] = [];
+  const resumeOpts = { title: "autre", engine: "openai" as const, keepUntilSaved: true, onResume: (n: string) => notes.push(n) };
+  const once = await diarizeServerMp3Parts({ ...resumeOpts, parts: slices, resume: (await findImport(job)).point! });
+  assert.deepEqual(calls.filter((c) => c.startsWith("stage")), ["stage:1"], "only missing slices are sent");
+  assert.equal(once.result.title, "Séance");
+  assert.equal(once.result.createdAt, session.createdAt);
+  assert.ok(!calls.some((c) => c.startsWith("done")), "kept until the result is saved");
+  const finished = [0, 1, 2].map((index) => ({ engine: "openai" as const, index, subTotal: 1, subIndex: 0 }));
+  assert.equal(countFinished(finished), 3);
+  calls.length = 0;
+  notes.length = 0;
+  state = { state: { ...base, staged: [], uploaded: true, finished }, prepared: true, partCount: 3 };
+  const second = await diarizeServerMp3Parts({ ...resumeOpts, parts: [], resume: (await findImport(job)).point! });
+  assert.ok(!calls.some((c) => /^(stage|run)/.test(c)), "upload and preparation are not repeated");
+  assert.deepEqual(second.result, once.result);
+  assert.match(notes[0]!, /3\/3 parties déjà transcrites/);
+  calls.length = 0;
+  fail = true;
+  state = { state: { ...base, staged: [], uploaded: true, finished: finished.slice(0, 1), active: [{ engine: "openai", index: 1, subTotal: 2, subIndex: 0 }] }, prepared: true, partCount: 3 };
+  await assert.rejects(diarizeServerMp3Parts({ ...resumeOpts, parts: [], resume: (await findImport(job)).point! }), canResume);
+  assert.ok(calls.includes("part:1/2"), "a split in progress is kept");
+  assert.ok(!calls.some((c) => c.startsWith("done")), "a passing failure keeps the import");
+  globalThis.fetch = realFetch;
+  assert.match(hook, /holdScreenAwake\(\)/);
+  console.log("ok interrupted imports resume from the last finished step");
+
   const eta = new ImportEta(4, 180, 1, 2, 0);
   assert.equal(eta.remainingMs(0), null, "no estimate before the first request");
   eta.sliceDone();

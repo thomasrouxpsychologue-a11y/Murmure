@@ -21,6 +21,15 @@
 - Le build échoue si le binaire ffmpeg embarqué manque.
 - `phase=done` libère l’import.
 
+## Reprise après verrouillage
+
+- Pendant l’import, la page demande un verrou d’écran (Screen Wake Lock) quand le navigateur l’accepte, et le redemande au retour.
+- iOS suspend Safari quand l’écran est verrouillé : la page n’envoie plus de requêtes. Seules celles déjà reçues par le serveur se terminent.
+- Le serveur garde la progression (tranches reçues, préparation, parties transcrites) et les réglages de l’import, liés à l’utilisateur connecté, jusqu’à 12 h après la dernière activité.
+- Au retour sur la page, ou après un rechargement de l’onglet, `phase=resume` indique où reprendre. Les tranches pas encore envoyées restent dans IndexedDB ; à défaut, il suffit de choisir le même fichier.
+- Un bail par partie (`audio_stage_leases`) fait attendre une requête en double au lieu de relancer OpenAI.
+- L’entrée d’historique reprend l’identifiant de l’import, et l’import n’est libéré qu’une fois cette entrée enregistrée.
+
 ## Historique
 
 - Chaque import réussi est enregistré dans la table Postgres `diarization_history`, propre à l’utilisateur connecté : titre, date de début, moteur, locuteurs, segments horodatés, durée et narration Markdown.
@@ -30,7 +39,7 @@
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-29d`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-29e`).
 
 | Secret | Rôle |
 |--------|------|
