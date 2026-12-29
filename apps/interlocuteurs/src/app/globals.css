@@ -1107,3 +1107,62 @@ textarea {
 .history-more {
   margin-top: 0.8rem;
 }
+
+.history-list {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.history-formats {
+  flex: 1 0 100%;
+}
+
+.history-formats .ghost-btn.is-active {
+  border-color: rgba(196, 107, 58, 0.7);
+  background: rgba(196, 107, 58, 0.14);
+}
+
+.history-text {
+  flex: 1 0 100%;
+  min-width: 0;
+  display: grid;
+  gap: 0.6rem;
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--line);
+}
+
+.history-text-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.history-text-name {
+  margin: 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.history-download {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
+.history-text-body {
+  margin: 0;
+  max-height: min(60vh, 30rem);
+  overflow: auto;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  background: rgba(8, 14, 11, 0.5);
+  color: rgba(243, 239, 228, 0.92);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 0.85rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
