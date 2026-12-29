@@ -7,6 +7,7 @@ import { formatRemaining } from "../lib/import-eta";
 import { MURMURE_LIVE_URL } from "../lib/murmure-link";
 import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
 import { useDiarize, type Engine } from "../lib/use-diarize";
+import { DiarizationHistory } from "./DiarizationHistory";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
 
 export type DiarizeSurface = "mobile" | "desktop";
@@ -366,6 +367,10 @@ export function DiarizeApp({ surface }: Props) {
 
         {d.result ? (
           <DiarizeResultPanel
+            key={d.saved.entry?.id}
+            saveState={d.saved.saveState}
+            saveError={d.saved.saveError}
+            onRetrySave={d.saved.retrySave}
             title={d.title}
             meta={d.meta}
             result={d.result}
@@ -380,6 +385,18 @@ export function DiarizeApp({ surface }: Props) {
             surface={surface}
           />
         ) : null}
+
+        <DiarizationHistory
+          activeId={d.saved.entry?.id ?? null}
+          disabled={d.busy}
+          hideEngine={isMobile}
+          onOpen={d.reopen}
+          onDeleted={(id) => {
+            if (d.saved.entry?.id !== id) return;
+            d.saved.clear();
+            d.reportError("Diarisation supprimée de l’historique.");
+          }}
+        />
 
         <p className="build-chip" role="status">
           {d.apiStatus == null

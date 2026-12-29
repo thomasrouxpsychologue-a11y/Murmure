@@ -1,0 +1,147 @@
+"use client";
+
+import { useState } from "react";
+import { isAuthSessionError } from "../lib/api-fetch";
+import { formatClockSec } from "../lib/export-diarization";
+import type { HistorySummary } from "../lib/history-types";
+import { useHistoryList } from "../lib/use-history";
+
+type Props = {
+  activeId: string | null;
+  disabled?: boolean;
+  /** /mobile stays OpenAI-only: no engine labels there. */
+  hideEngine?: boolean;
+  onOpen: (id: string) => Promise<boolean>;
+  onDeleted: (id: string) => void;
+};
+
+function formatDate(iso: string): string {
+  return new Intl.DateTimeFormat("fr-FR", { dateStyle: "medium", timeStyle: "short" }).format(new Date(iso));
+}
+
+function details(e: HistorySummary, hideEngine?: boolean): string {
+  const extra = e.speakerCount - e.speakers.length;
+  const speakers = e.speakers.join(", ") + (extra > 0 ? ` +${extra}` : "");
+  return [
+    formatDate(e.startedAt),
+    formatClockSec(e.durationSec),
+    speakers || null,
+    hideEngine ? null : e.precision ? "précision pyannote" : "OpenAI",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+export function DiarizationHistory({ activeId, disabled, hideEngine, onOpen, onDeleted }: Props) {
+  const h = useHistoryList();
+  const [opening, setOpening] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const locked = disabled || opening !== null || deleting !== null;
+
+  async function open(id: string) {
+    setActionError(null);
+    setOpening(id);
+    try {
+      if (await onOpen(id)) {
+        requestAnimationFrame(() => document.querySelector(".result")?.scrollIntoView({ behavior: "smooth", block: "start" }));
+      }
+    } catch (err) {
+      setActionError(
+        isAuthSessionError(err)
+          ? "Session Cursor expirée — rouvrez l’app depuis Cursor."
+          : err instanceof Error && err.name === "HistoryError"
+            ? err.message
+            : "Ouverture impossible. Réessayez.",
+      );
+    } finally {
+      setOpening(null);
+    }
+  }
+
+  async function remove(id: string) {
+    setActionError(null);
+    setDeleting(id);
+    try {
+      await h.remove(id);
+      onDeleted(id);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Suppression impossible. Réessayez.");
+    } finally {
+      setDeleting(null);
+      setConfirming(null);
+    }
+  }
+
+  return (
+    <section className="history" aria-label="Historique des diarisations">
+      <h2 className="history-title">Historique des diarisations</h2>
+      {actionError ? (
+        <p className="status-line status-warn" role="alert">
+          {actionError}
+        </p>
+      ) : null}
+      {h.error ? (
+        <div className="history-error" role="status">
+          <span>{h.error}</span>
+          <button type="button" className="ghost-btn" disabled={h.loading} onClick={() => void h.refresh()}>
+            Recharger l’historique
+          </button>
+        </div>
+      ) : null}
+      {h.entries === null ? (
+        h.error ? null : <p className="history-empty">Chargement de l’historique…</p>
+      ) : h.entries.length === 0 ? (
+        <p className="history-empty">Aucune diarisation enregistrée pour le moment.</p>
+      ) : (
+        <ul className="history-list">
+          {h.entries.map((e) => (
+            <li key={e.id} className={`history-item${e.id === activeId ? " is-active" : ""}`}>
+              <button
+                type="button"
+                className="history-open"
+                disabled={locked}
+                aria-current={e.id === activeId ? "true" : undefined}
+                onClick={() => void open(e.id)}
+              >
+                <span className="history-item-title">{e.title}</span>
+                <span className="history-item-meta">{opening === e.id ? "Ouverture…" : details(e, hideEngine)}</span>
+              </button>
+              {confirming === e.id ? (
+                <div className="history-actions">
+                  <button
+                    type="button"
+                    className="ghost-btn history-danger"
+                    disabled={locked}
+                    onClick={() => void remove(e.id)}
+                  >
+                    {deleting === e.id ? "Suppression…" : "Confirmer la suppression"}
+                  </button>
+                  <button type="button" className="ghost-btn" disabled={locked} onClick={() => setConfirming(null)}>
+                    Annuler
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="ghost-btn history-delete"
+                  disabled={locked}
+                  aria-label={`Supprimer ${e.title}`}
+                  onClick={() => setConfirming(e.id)}
+                >
+                  Supprimer
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {h.more ? (
+        <button type="button" className="ghost-btn history-more" disabled={h.loading} onClick={() => void h.loadMore()}>
+          Afficher plus
+        </button>
+      ) : null}
+    </section>
+  );
+}

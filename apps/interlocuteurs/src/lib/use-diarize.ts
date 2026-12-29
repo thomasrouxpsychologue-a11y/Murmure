@@ -11,17 +11,16 @@ import {
 } from "./api-fetch";
 import { attachSniffedMetaToPickedFile, displayTitleFromFileName } from "./audio-file";
 import { GATEWAY_MAX_BYTES, UPLOAD_MAX_BYTES } from "./client-audio-chunk";
-import { renameSpeaker } from "./diarization-build";
-import type { DiarizationResult } from "./diarization-types";
 import {
   diarizePartsParallel,
   ensureGatewayParts,
   type GatewayParts,
 } from "./diarize-chunks";
-import { diarizationToMarkdown } from "./export-diarization";
+import { resultMeta } from "./history-types";
 import { GatewayError, readJsonResponse } from "./http-json";
 import { withBackgroundRetries } from "./transient-network";
 import { validatePlaudAudioFile } from "./plaud-audio";
+import { useSavedResult } from "./use-history";
 
 export type ApiStatus = {
   diarizeReady?: boolean;
@@ -90,9 +89,8 @@ export function useDiarize(
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [remainingMs, setRemainingMs] = useState<number | null>(null);
-  const [title, setTitle] = useState("Diarisation");
-  const [result, setResult] = useState<DiarizationResult | null>(null);
-  const [meta, setMeta] = useState<string | null>(null);
+  const saved = useSavedResult();
+  const { clear: clearResult, create: createResult, open: openResult } = saved;
   const [apiStatus, setApiStatus] = useState<ApiStatus | null>(null);
   const [engine, setEngine] = useState<Engine>(
     lockOpenAi ? "openai" : defaultEngine,
@@ -100,8 +98,6 @@ export function useDiarize(
   const [engineTouched, setEngineTouched] = useState(false);
   const [speakerCount, setSpeakerCount] = useState("");
   const [vocabulary, setVocabulary] = useState("");
-  const [showMd, setShowMd] = useState(false);
-  const [markdown, setMarkdown] = useState("");
   const [authSessionLost, setAuthSessionLost] = useState(false);
   const pendingRetryRef = useRef<{ file: File; gateway: GatewayParts } | null>(null);
   const retryingRef = useRef(false);
@@ -237,10 +233,7 @@ export function useDiarize(
       if (!optsRun?.gatewayPrepared) {
         setStatusMsg(null);
       }
-      setResult(null);
-      setMarkdown("");
-      setMeta(null);
-      setShowMd(false);
+      clearResult();
 
       let gateway: GatewayParts | null = optsRun?.gatewayPrepared ?? null;
       let wakeLock: { release: () => Promise<void> } | null = null;
@@ -284,7 +277,6 @@ export function useDiarize(
 
         const picked = gateway ? file : await attachSniffedMetaToPickedFile(file);
         const entryTitle = optsRun?.titleHint || displayTitleFromFileName(picked.name) || "Diarisation";
-        setTitle(entryTitle);
 
         // Desktop may select precision before secrets exist → OpenAI fallback.
         let effectiveEngine: Engine = lockOpenAi ? "openai" : engine;
@@ -313,7 +305,7 @@ export function useDiarize(
         }
 
         step = "import";
-        const { result: built, markdown: md, method, precision } = await diarizePartsParallel({
+        const { result: built, markdown: md, precision } = await diarizePartsParallel({
           gateway,
           title: entryTitle,
           engine: effectiveEngine,
@@ -324,25 +316,13 @@ export function useDiarize(
 
         pendingRetryRef.current = null;
         setAuthSessionLost(false);
-        setResult(built);
-        setMarkdown(md.trim() || "");
-        setTitle(built.title || entryTitle);
-        setMeta(
-          [
-            `${built.segments.length} segments`,
-            parts.length > 1 ? `${parts.length} parties` : null,
-            built.segments.filter((s) => s.overlap).length
-              ? `${built.segments.filter((s) => s.overlap).length} chevauchements`
-              : null,
-            built.segments.filter((s) => s.shortTurn).length
-              ? `${built.segments.filter((s) => s.shortTurn).length} tours courts`
-              : null,
-            method || null,
-            precision ? "précision pyannote" : "OpenAI",
-          ]
-            .filter(Boolean)
-            .join(" · "),
-        );
+        setStatusMsg("Enregistrement dans l’historique…");
+        await createResult({
+          result: built,
+          markdown: md.trim() || "",
+          precision,
+          uploadParts: parts.length,
+        });
         setStatusMsg("Narration prête — ouvrez Murmure pour le résumé.");
       } catch (err) {
         if (isAuthSessionError(err)) {
@@ -375,7 +355,7 @@ export function useDiarize(
         setBusy(false);
       }
     },
-    [engine, lockOpenAi, refreshStatus, speakerCount, vocabulary],
+    [engine, lockOpenAi, refreshStatus, clearResult, createResult, speakerCount, vocabulary],
   );
 
   runDiarizeRef.current = runDiarize;
@@ -383,11 +363,8 @@ export function useDiarize(
   const beginImport = useCallback((message: string) => {
     setBusy(true);
     setStatusMsg(message);
-    setResult(null);
-    setMarkdown("");
-    setMeta(null);
-    setShowMd(false);
-  }, []);
+    clearResult();
+  }, [clearResult]);
 
   const importPickedFile = useCallback(
     async (file: File, clearInput: () => void) => {
@@ -424,14 +401,15 @@ export function useDiarize(
     [beginImport, runDiarize],
   );
 
-  function onRename(speakerId: string, label: string) {
-    setResult((prev) => {
-      if (!prev) return prev;
-      const next = renameSpeaker(prev, speakerId, label);
-      setMarkdown(diarizationToMarkdown(next));
-      return next;
-    });
-  }
+  const reopen = useCallback(
+    async (id: string) => {
+      if (busyRef.current) return false;
+      if (!(await openResult(id))) return false;
+      setStatusMsg("Diarisation rouverte depuis l’historique.");
+      return true;
+    },
+    [openResult],
+  );
 
   const reportError = useCallback((message: string) => {
     setBusy(false);
@@ -450,10 +428,10 @@ export function useDiarize(
     busy,
     statusMsg,
     remainingMs,
-    title,
-    setTitle,
-    result,
-    meta,
+    saved,
+    title: saved.entry?.result.title ?? "Diarisation",
+    result: saved.entry?.result ?? null,
+    meta: saved.entry ? resultMeta(saved.entry, lockOpenAi) : null,
     apiStatus,
     engine,
     setEngine: chooseEngine,
@@ -461,14 +439,15 @@ export function useDiarize(
     setSpeakerCount,
     vocabulary,
     setVocabulary,
-    showMd,
-    setShowMd,
-    markdown,
-    setMarkdown,
+    showMd: saved.showMd,
+    setShowMd: saved.setShowMd,
+    markdown: saved.entry?.markdown ?? "",
+    setMarkdown: saved.setMarkdown,
     runDiarize,
     importPickedFile,
     beginImport,
-    onRename,
+    onRename: saved.rename,
+    reopen,
     reportError,
     authSessionLost,
     reconnectSession,
