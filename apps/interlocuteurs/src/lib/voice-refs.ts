@@ -7,18 +7,19 @@ import { PCM_RATE } from "./audio-limits";
 import { embedClip } from "./voice-embedding";
 
 const CLIP_SEC = 3.5;
-const HALF_SEC = 2;
 const CANDIDATES = 14;
 const FRAME = PCM_RATE / 20;
-/** Both halves of a sample must sound like one voice. */
-const STEADY = 0.45;
 /** Samples above this similarity are grouped as one voice. */
 const SAME = 0.52;
 /** A further reference must differ clearly from those already chosen. */
-const DISTINCT = 0.47;
+const DISTINCT = 0.5;
 const MIN_GROUP = 2;
 
 export type Clip = { at: number; pcm: Uint8Array };
+export type VoiceRef = Clip & { vec: number[] };
+
+/** Whether two embeddings sound like the same voice. */
+export const sameVoice = (a: number[], b: number[]) => a.length === b.length && dot(a, b) >= SAME;
 
 function dot(a: number[], b: number[]): number {
   let s = 0;
@@ -82,16 +83,14 @@ export function candidateClips(stretches: Clip[]): Clip[] {
 }
 
 /** Choose up to `max` clips, each of a different voice. Returns null when voices cannot be compared. */
-export async function pickVoiceRefs(stretches: Clip[], max: number, budgetMs: number, embed = embedClip): Promise<Clip[] | null> {
-  const start = Date.now();
-  const deadline = start + budgetMs;
-  const searchEnd = start + budgetMs * 0.75;
+export async function pickVoiceRefs(stretches: Clip[], max: number, budgetMs: number, embed = embedClip): Promise<VoiceRef[] | null> {
+  const deadline = Date.now() + budgetMs;
   const clips = candidateClips(stretches);
   // Spread the order so a search cut short still covers the recording.
   const order = [0, 2, 1, 3].flatMap((p) => clips.filter((_, i) => i % 4 === p));
   const found: { clip: Clip; vec: number[] }[] = [];
   for (const clip of order) {
-    if (Date.now() >= searchEnd) break;
+    if (Date.now() >= deadline) break;
     const vec = await embed(clip.pcm, deadline - Date.now());
     if (!vec) {
       if (!found.length) return null;
@@ -124,25 +123,15 @@ export async function pickVoiceRefs(stretches: Clip[], max: number, budgetMs: nu
     groups = groups.filter((_, k) => k !== i);
   }
 
-  const half = HALF_SEC * PCM_RATE * 2;
-  const steady = async (pcm: Uint8Array) => {
-    const a = await embed(pcm.subarray(0, half), deadline - Date.now());
-    const b = a && (await embed(pcm.subarray(pcm.length - half), deadline - Date.now()));
-    return Boolean(a && b && dot(a, b) >= STEADY);
-  };
   const chosen: number[][] = [];
-  const out: Clip[] = [];
+  const out: VoiceRef[] = [];
   for (const g of groups.sort((x, y) => y.length - x.length)) {
     if (chosen.length >= max || g.length < MIN_GROUP) break;
     if (!chosen.every((c) => sim(c, g) < DISTINCT)) continue;
     const centre = (i: number) => g.reduce((s, j) => s + dot(found[i]!.vec, found[j]!.vec), 0);
-    for (const i of [...g].sort((x, y) => centre(y) - centre(x)).slice(0, 2)) {
-      if (await steady(found[i]!.clip.pcm)) {
-        chosen.push(g);
-        out.push(found[i]!.clip);
-        break;
-      }
-    }
+    const best = found[g.reduce((p, q) => (centre(q) > centre(p) ? q : p))]!;
+    chosen.push(g);
+    out.push({ ...best.clip, vec: best.vec });
   }
   return out.sort((x, y) => x.at - y.at);
 }

@@ -21,6 +21,7 @@ import {
   STAGE_MAX_PART_BYTES,
   addSpeakerRef,
   cacheResult,
+  claimSpeakerRef,
   clearStagedAudio,
   findPreparedJob,
   pcmToFile,
@@ -36,8 +37,8 @@ import {
 } from "../../../lib/server-mp3-pipeline";
 import { beforeDeadline, startBudget, type RequestBudget } from "../../../lib/request-budget";
 import type { VoiceWindow } from "../../../lib/turn-refinement";
-import { scanVoices, voiceEmbeddings, type VoiceScan } from "../../../lib/voice-embedding";
-import { pickVoiceRefs, searchRanges } from "../../../lib/voice-refs";
+import { embedClip, scanVoices, voiceEmbeddings, type VoiceScan } from "../../../lib/voice-embedding";
+import { pickVoiceRefs, sameVoice, searchRanges } from "../../../lib/voice-refs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -54,7 +55,10 @@ const PRECISION_TRANSLATE_MS = 4_000;
 /** Extra time to scan near speaker changes the background scan missed. */
 const SCAN_EXTRA_MS = 3_000;
 /** Longest search for voice references before transcription starts. */
-const REFS_BUDGET_MS = 6_000;
+const REFS_BUDGET_MS = 5_000;
+const REF_VOICES = "ref-voices";
+/** Longest stretch of a reference embedded to compare it. */
+const REF_EMBED_SEC = 3.5;
 
 const NO_STORE = { "cache-control": "private, no-store" };
 
@@ -108,6 +112,35 @@ function pcmSlice(pcm: Uint8Array, startSec: number, endSec: number): Uint8Array
   return pcm.slice(a, Math.max(a, b));
 }
 
+type RefVoices = Record<string, number[]>;
+const round = (v: number[]) => v.map((x) => Math.round(x * 1000) / 1000);
+
+/**
+ * Name a voice this part's references did not cover. Parts that ran alongside
+ * may have stored the same voice meanwhile, so it is compared with theirs.
+ */
+async function shareSpeakerRef(sub: string, uploadId: string, sample: Uint8Array, seen: number, maxRefs: number, ms: number, taken: Set<string>) {
+  const deadline = Date.now() + ms;
+  const embed = (pcm: Uint8Array) => embedClip(pcm.subarray(0, REF_EMBED_SEC * PCM_BYTES_PER_SEC), deadline - Date.now());
+  const vec = await embed(sample);
+  if (!vec) return addSpeakerRef(sub, uploadId, sample, maxRefs);
+  for (let tries = 0; tries < 4; tries++) {
+    const now = await readSpeakerRefs(sub, uploadId);
+    const voices = (await readCachedResult<RefVoices>(sub, uploadId, REF_VOICES)) ?? {};
+    for (const r of now.slice(seen)) {
+      const other = voices[r.name] ?? (await embed(r.pcm));
+      if (other && !taken.has(r.name) && sameVoice(vec, other)) return r.name;
+    }
+    if (now.length >= maxRefs) return null;
+    const name = await claimSpeakerRef(sub, uploadId, now.length + 1, sample);
+    if (name) {
+      await cacheResult(sub, uploadId, REF_VOICES, { ...voices, [name]: round(vec) });
+      return name;
+    }
+  }
+  return null;
+}
+
 /** Map this part's speakers onto the import's stable speaker references. */
 async function stabilizeSpeakers(
   sub: string,
@@ -118,6 +151,7 @@ async function stabilizeSpeakers(
   scope: string,
   maxRefs: number,
   budget: RequestBudget,
+  shared = false,
 ): Promise<RawDiarizedSegment[]> {
   const known = new Set(refs.map((r) => r.name));
   const mapping = new Map<string, string>();
@@ -137,7 +171,10 @@ async function stabilizeSpeakers(
         const sample = pcmSlice(pcm, best.start!, Math.min(best.end!, best.start! + 6));
         if (sample.length >= 2.5 * PCM_BYTES_PER_SEC) {
           // A late write only costs this part the shared label.
-          name = await beforeDeadline(addSpeakerRef(sub, uploadId, sample, maxRefs), budget.end - 250, () => null);
+          const stored = shared
+            ? shareSpeakerRef(sub, uploadId, sample, refs.length, maxRefs, Math.min(2_000, budget.left()), new Set(mapping.values()))
+            : addSpeakerRef(sub, uploadId, sample, maxRefs);
+          name = await beforeDeadline(stored, budget.end - 250, () => null);
           if (name) count += 1;
         }
       }
@@ -264,7 +301,7 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
         pcm = pcm.subarray(0, Math.floor(keptSec * PCM_RATE) * 2);
         pace.resumeMs = Math.round((offsetSec + keptSec - CHUNK_OVERLAP_SECONDS) * 1000);
       }
-      raw = await stabilizeSpeakers(viewerSub, uploadId, segments, pcm, refs, scope, Math.min(4, speakerCount ?? 4), budget);
+      raw = await stabilizeSpeakers(viewerSub, uploadId, segments, pcm, refs, scope, Math.min(4, speakerCount ?? 4), budget, adaptive);
       segments.forEach((s, i) => early.names.set(s.speaker, raw[i]!.speaker));
     }
   } finally {
@@ -337,8 +374,13 @@ async function handleRefs(form: FormData, viewerSub: string, uploadId: string, b
     return null;
   });
   if (!clips) return reply(false, 0);
-  let stored = 0;
-  for (const c of clips) if (await addSpeakerRef(viewerSub, uploadId, c.pcm, max)) stored += 1;
+  const voices: RefVoices = {};
+  for (const [i, c] of clips.entries()) {
+    const name = await claimSpeakerRef(viewerSub, uploadId, i + 1, c.pcm);
+    if (name) voices[name] = round(c.vec);
+  }
+  const stored = Object.keys(voices).length;
+  if (stored) await cacheResult(viewerSub, uploadId, REF_VOICES, voices);
   return reply(true, stored);
 }
 

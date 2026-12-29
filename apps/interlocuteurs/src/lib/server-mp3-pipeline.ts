@@ -931,3 +931,15 @@ export async function addSpeakerRef(
   }
   return null;
 }
+
+/** Store a voice sample under exactly the `slot`-th name; false when another part took it. */
+export async function claimSpeakerRef(sub: string, uploadId: string, slot: number, pcm: Uint8Array): Promise<string | null> {
+  if (slot > MAX_SPEAKER_REFS) return null;
+  const name = `S${slot}`;
+  const rows = await sql<{ name: string }>(
+    `insert into audio_stage_speakers (sub, upload_id, name, pcm) values ($1, $2, $3, $4)
+     on conflict (sub, upload_id, name) do nothing returning name`,
+    [safeSubDir(sub), assertUploadId(uploadId), name, buf(pcm)],
+  );
+  return rows[0]?.name ?? null;
+}
