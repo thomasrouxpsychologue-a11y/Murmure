@@ -1,12 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { useRef, useState } from "react";
+import { useRef } from "react";
 import { MAX_SPEAKER_COUNT, MAX_VOCABULARY_CHARS } from "../lib/import-options";
 import { formatRemaining } from "../lib/import-eta";
 import { MURMURE_LIVE_URL } from "../lib/murmure-link";
 import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
-import { useDiarize, type Engine } from "../lib/use-diarize";
+import { useDiarize } from "../lib/use-diarize";
+import { DesktopLayout } from "./DesktopLayout";
 import { DiarizationHistory } from "./DiarizationHistory";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
 
@@ -18,16 +19,9 @@ type Props = {
 
 export function DiarizeApp({ surface }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
-  const [dragActive, setDragActive] = useState(false);
   const isMobile = surface === "mobile";
   // Phone: OpenAI only. Desktop: OpenAI until sidecar secrets exist.
   const d = useDiarize("openai", { lockOpenAi: isMobile });
-
-  function onPick(files: FileList | null) {
-    const file = files?.[0];
-    if (!file || d.busy) return;
-    void d.runDiarize(file);
-  }
 
   /**
    * iOS Safari invalidates `input.files[0]` as soon as `value` is cleared.
@@ -47,6 +41,47 @@ export function DiarizeApp({ surface }: Props) {
   // Also block while the private Cursor session is lost (HTML gate).
   const canImport =
     !d.authSessionLost && (isMobile ? openaiUp : openaiUp || precisionUp);
+
+  const options = (
+    <fieldset className="import-options" disabled={d.busy}>
+      <legend className="engine-legend">Options (facultatif)</legend>
+      <label className="import-option">
+        <span>Nombre de locuteurs</span>
+        <select
+          id="speaker-count"
+          value={d.speakerCount}
+          onChange={(e) => d.setSpeakerCount(e.target.value)}
+        >
+          <option value="">Automatique</option>
+          {Array.from({ length: MAX_SPEAKER_COUNT }, (_, i) => (
+            <option key={i + 1} value={String(i + 1)}>
+              {i + 1}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="import-option import-option-wide">
+        <span>Vocabulaire : noms et mots fréquents</span>
+        <input
+          id="vocabulary"
+          type="text"
+          value={d.vocabulary}
+          maxLength={MAX_VOCABULARY_CHARS}
+          placeholder="Ex. Camille, EMDR, supervision"
+          autoComplete="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          enterKeyHint="done"
+          onChange={(e) => d.setVocabulary(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") e.currentTarget.blur();
+          }}
+        />
+      </label>
+    </fieldset>
+  );
+
+  if (!isMobile) return <DesktopLayout d={d} canImport={canImport} options={options} />;
 
   return (
     <div className={`shell shell-${surface}`}>
@@ -85,191 +120,23 @@ export function DiarizeApp({ surface }: Props) {
           <div className="hero-copy">
             <p className="brand">Interlocuteurs</p>
             <h1 className="headline">
-              {isMobile
-                ? "Import Plaud → narration"
-                : "Plaud → narration diarisée"}
+              Import Plaud → narration
             </h1>
             <p className="lede">
-              {isMobile
-                ? "Importez un audio Plaud depuis Fichiers (WAV, MP3, M4A, ALAC, FLAC…). Envoi par morceaux sans décodage lourd Safari — diarisation OpenAI, texte seul. Résumé : Murmure."
-                : precisionUp
-                  ? "Glissez un export Plaud (tous formats audio courants). Pipeline pyannote + Whisper — ou OpenAI en secours. Résumé dans Murmure."
-                  : "Glissez un export Plaud (WAV, MP3, M4A, ALAC, FLAC…). OpenAI actif ; le chemin précision (pyannote) se configure plus tard. Résumé dans Murmure."}
+              Importez un audio Plaud depuis Fichiers (WAV, MP3, M4A, ALAC, FLAC…). Envoi par morceaux sans décodage lourd Safari — diarisation OpenAI, texte seul. Résumé : Murmure.
             </p>
           </div>
 
-          <div
-            className={`dropzone dropzone-${surface}${dragActive ? " is-active" : ""}${d.busy ? " is-busy" : ""}`}
-            onDragEnter={
-              isMobile
-                ? undefined
-                : (e) => {
-                    e.preventDefault();
-                    setDragActive(true);
-                  }
-            }
-            onDragOver={
-              isMobile
-                ? undefined
-                : (e) => {
-                    e.preventDefault();
-                    setDragActive(true);
-                  }
-            }
-            onDragLeave={isMobile ? undefined : () => setDragActive(false)}
-            onDrop={
-              isMobile
-                ? undefined
-                : (e) => {
-                    e.preventDefault();
-                    setDragActive(false);
-                    onPick(e.dataTransfer.files);
-                  }
-            }
-          >
+          <div className={`dropzone dropzone-${surface}${d.busy ? " is-busy" : ""}`}>
             <p className="drop-title">Import Plaud (audio)</p>
             <p className="drop-hint">
-              {isMobile
-                ? "Choisissez un export Plaud (WAV, MP3, M4A, AAC, ALAC, FLAC, OGG, CAF, WEBM…). Sans type MIME (iOS) : détection automatique + conversion serveur."
-                : "Glissez-déposez un export Plaud Note Pro (tous formats audio courants). .wave / sans extension / octet-stream : détection automatique."}
+              Choisissez un export Plaud (WAV, MP3, M4A, AAC, ALAC, FLAC, OGG, CAF, WEBM…). Sans type MIME (iOS) : détection automatique + conversion serveur.
             </p>
             <p className="plaud-badge" role="note">
               Diarisation · Plaud → texte
             </p>
 
-            {!isMobile ? (
-              <>
-                <fieldset className="engine-fieldset" disabled={d.busy}>
-                  <legend className="engine-legend">Moteur</legend>
-                  <label
-                    className={`engine-option${precisionUp ? "" : " is-later"}`}
-                    title={
-                      precisionUp
-                        ? "pyannote + Whisper — précision maximale"
-                        : "Chemin présent — configurez URL + token plus tard"
-                    }
-                  >
-                    <input
-                      type="radio"
-                      name="engine"
-                      checked={d.engine === "precision"}
-                      onChange={() => d.setEngine("precision")}
-                    />
-                    Précision (pyannote)
-                    {!precisionUp ? (
-                      <span className="engine-later"> · plus tard</span>
-                    ) : null}
-                  </label>
-                  <label
-                    className={`engine-option${openaiUp ? "" : " is-muted"}`}
-                    title={
-                      precisionUp
-                        ? "Secours cloud"
-                        : "Moteur actif tant que le sidecar n’est pas lié"
-                    }
-                  >
-                    <input
-                      type="radio"
-                      name="engine"
-                      checked={d.engine === "openai"}
-                      onChange={() => d.setEngine("openai" as Engine)}
-                      disabled={!openaiUp}
-                    />
-                    {precisionUp ? "Secours OpenAI" : "OpenAI (actif)"}
-                  </label>
-                </fieldset>
-
-                <div className="precision-config" aria-label="Sidecar précision">
-                  <p className="precision-config-title">
-                    Sidecar pyannote — secrets Cursor (plus tard)
-                  </p>
-                  <label className="precision-field">
-                    <span>DIARIZE_PRECISION_URL</span>
-                    <input
-                      type="text"
-                      readOnly
-                      tabIndex={-1}
-                      placeholder="https://… (URL publique du sidecar GPU)"
-                      defaultValue=""
-                      aria-describedby="precision-url-hint"
-                    />
-                    <span id="precision-url-hint" className="precision-field-hint">
-                      {d.apiStatus?.precisionUrlSet
-                        ? "Secret lié côté serveur"
-                        : "Placeholder — à lier dans Cursor Secrets"}
-                    </span>
-                  </label>
-                  <label className="precision-field">
-                    <span>DIARIZE_PRECISION_TOKEN</span>
-                    <input
-                      type="password"
-                      readOnly
-                      tabIndex={-1}
-                      placeholder="même secret que le sidecar"
-                      defaultValue=""
-                      aria-describedby="precision-token-hint"
-                    />
-                    <span
-                      id="precision-token-hint"
-                      className="precision-field-hint"
-                    >
-                      {d.apiStatus?.precisionTokenSet
-                        ? "Secret lié côté serveur"
-                        : "Placeholder — à lier dans Cursor Secrets"}
-                    </span>
-                  </label>
-                  <p className="precision-config-note">
-                    <code>HF_TOKEN</code> reste uniquement sur la machine
-                    sidecar (<code>services/interlocuteurs-precision-sidecar</code>
-                    ). OpenAI fonctionne tant que ces secrets n’existent pas.
-                  </p>
-                  {d.apiStatus && !precisionUp ? (
-                    <p className="setup-fallback" role="status">
-                      {d.apiStatus.precisionSetupHint ||
-                        d.apiStatus.setupHint ||
-                        "OpenAI reste le secours jusqu’à configuration."}
-                    </p>
-                  ) : null}
-                </div>
-              </>
-            ) : null}
-
-            <fieldset className="import-options" disabled={d.busy}>
-              <legend className="engine-legend">Options (facultatif)</legend>
-              <label className="import-option">
-                <span>Nombre de locuteurs</span>
-                <select
-                  id="speaker-count"
-                  value={d.speakerCount}
-                  onChange={(e) => d.setSpeakerCount(e.target.value)}
-                >
-                  <option value="">Automatique</option>
-                  {Array.from({ length: MAX_SPEAKER_COUNT }, (_, i) => (
-                    <option key={i + 1} value={String(i + 1)}>
-                      {i + 1}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="import-option import-option-wide">
-                <span>Vocabulaire : noms et mots fréquents</span>
-                <input
-                  id="vocabulary"
-                  type="text"
-                  value={d.vocabulary}
-                  maxLength={MAX_VOCABULARY_CHARS}
-                  placeholder="Ex. Camille, EMDR, supervision"
-                  autoComplete="off"
-                  autoCapitalize="off"
-                  spellCheck={false}
-                  enterKeyHint="done"
-                  onChange={(e) => d.setVocabulary(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") e.currentTarget.blur();
-                  }}
-                />
-              </label>
-            </fieldset>
+            {options}
 
             <div className="cta-row">
               {/*
@@ -287,12 +154,8 @@ export function DiarizeApp({ surface }: Props) {
                   : d.apiStatus == null
                     ? "Vérification…"
                     : !canImport
-                      ? isMobile
-                        ? "OpenAI indisponible"
-                        : "Import indisponible"
-                      : isMobile
-                        ? "Importer audio Plaud"
-                        : "Choisir un fichier audio"}
+                      ? "OpenAI indisponible"
+                      : "Importer audio Plaud"}
                 <input
                   ref={inputRef}
                   className="file-input"
@@ -341,12 +204,8 @@ export function DiarizeApp({ surface }: Props) {
             ) : null}
             {d.apiStatus && !canImport && !d.authSessionLost ? (
               <p className="status-line status-warn" role="status">
-                {isMobile
-                  ? d.apiStatus.setupHint ||
-                    "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor."
-                  : d.apiStatus.setupHint ||
-                    d.apiStatus.precisionSetupHint ||
-                    "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor."}
+                {d.apiStatus.setupHint ||
+                  "OPENAI_API_KEY manquante — ajoutez-la dans les secrets Cursor."}
               </p>
             ) : null}
             {canImport &&
@@ -401,28 +260,12 @@ export function DiarizeApp({ surface }: Props) {
         <p className="build-chip" role="status">
           {d.apiStatus == null
             ? "Vérification du mode…"
-            : isMobile
-              ? [
-                  d.apiStatus.openaiReady ? "OpenAI · téléphone" : "OpenAI off",
-                  `build ${d.apiStatus.buildId ?? "—"}`,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")
-              : [
-                  d.apiStatus.precisionReady
-                    ? "précision pyannote prête"
-                    : d.apiStatus.precisionConfigured
-                      ? "précision configurée · non joignable"
-                      : "précision · à configurer",
-                  d.apiStatus.openaiReady
-                    ? d.apiStatus.precisionReady
-                      ? "secours OpenAI prêt"
-                      : "OpenAI actif"
-                    : null,
-                  `build ${d.apiStatus.buildId ?? "—"}`,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
+            : [
+                d.apiStatus.openaiReady ? "OpenAI · téléphone" : "OpenAI off",
+                `build ${d.apiStatus.buildId ?? "—"}`,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
         </p>
         {isMobile ? (
           <p className="install-tip">
