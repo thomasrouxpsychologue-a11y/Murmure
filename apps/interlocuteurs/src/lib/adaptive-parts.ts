@@ -1,9 +1,9 @@
 /**
- * Choose how much audio one diarization call gets from the speed OpenAI has
- * shown so far in this import, and drive the calls over the whole recording.
+ * Choose how much audio one diarization call gets so that the whole import
+ * ends soonest, within the speed OpenAI has shown so far, and drive the calls.
  */
 
-import { CHUNK_OVERLAP_SECONDS, REQUEST_BUDGET_MS, SEGMENT_SECONDS } from "./audio-limits";
+import { CHUNK_OVERLAP_SECONDS, REQUEST_BUDGET_MS } from "./audio-limits";
 
 /** Time of one call that does not depend on the audio length. */
 const FIXED_SEC = 1.5;
@@ -11,6 +11,17 @@ const FIXED_SEC = 1.5;
 const TARGET_SHARE = 0.8;
 /** A call may run this much over the target to save one split. */
 const SLACK = 1.05;
+/**
+ * Longest audio planned per call. Up to about this length the model works in
+ * one pass, which is quicker and cheaper per second than longer calls.
+ */
+export const PREFERRED_WINDOW_SEC = 26;
+/** Shortest audio planned only to keep every lane busy. */
+const MIN_EVEN_SEC = 16;
+/** Seconds of work per second of audio assumed before any call. */
+const TYPICAL_RATE = 0.4;
+/** Time one request spends outside the diarization call. */
+const OVERHEAD_SEC = 1;
 /** Shortest audio planned from the measured speed. */
 const MIN_WINDOW_SEC = 8;
 /** Shortest piece a slow call is cut into. */
@@ -68,9 +79,14 @@ export class PartPacing {
   /** Longest audio to send in the next call. */
   windowSec(): number {
     const rate = this.rate();
-    if (!rate) return SEGMENT_SECONDS;
+    if (!rate) return PREFERRED_WINDOW_SEC;
     const sec = (this.budget * TARGET_SHARE - FIXED_SEC) / rate;
-    return Math.min(SEGMENT_SECONDS, Math.max(MIN_WINDOW_SEC, sec));
+    return Math.min(PREFERRED_WINDOW_SEC, Math.max(MIN_WINDOW_SEC, sec));
+  }
+
+  /** Expected seconds one request on `audioSec` takes. */
+  costSec(audioSec: number): number {
+    return OVERHEAD_SEC + FIXED_SEC + (this.rate() ?? TYPICAL_RATE) * audioSec;
   }
 }
 
@@ -111,9 +127,41 @@ function audioSec(w: PartWindow, durationMs: number): number {
 
 /** Fewest even calls that cover `audio` seconds within `limitSec` each. */
 function callsFor(audio: number, limitSec: number): number {
-  const limit = Math.min(SEGMENT_SECONDS + 0.01, limitSec * SLACK);
+  const limit = limitSec * SLACK;
   if (audio <= limit) return 1;
   return Math.max(2, Math.ceil((audio - CHUNK_OVERLAP_SECONDS) / (limit - CHUNK_OVERLAP_SECONDS) - 1e-6));
+}
+
+const evenSec = (audio: number, n: number) => (audio + (n - 1) * CHUNK_OVERLAP_SECONDS) / n;
+
+/**
+ * Number of even calls that ends soonest. `free` holds, for each lane, the
+ * seconds until it can take a call.
+ */
+export function fastestCount(audio: number, limitSec: number, free: number[], cost: (sec: number) => number): number {
+  const fewest = callsFor(audio, limitSec);
+  if (free.length < 2) return fewest;
+  // Far from the end every lane stays busy whatever the count.
+  if (fewest > 4 * free.length) return fewest;
+  let best = fewest;
+  let soonest = Infinity;
+  for (let n = fewest; n <= fewest + free.length; n++) {
+    const len = evenSec(audio, n);
+    if (n > fewest && len < MIN_EVEN_SEC) break;
+    const lanes = [...free];
+    const c = cost(len);
+    for (let k = 0; k < n; k++) {
+      lanes.sort((x, y) => x - y);
+      lanes[0]! += c;
+    }
+    const end = Math.max(...lanes);
+    // An extra cut must buy a noticeable gain.
+    if (end < soonest * (n === fewest ? 1 : 0.95)) {
+      soonest = end;
+      best = n;
+    }
+  }
+  return best;
 }
 
 function cutAt(w: PartWindow, durationMs: number, k: number, n: number): number {
@@ -128,17 +176,47 @@ function piece(w: PartWindow, durationMs: number, k: number, n: number): PartWin
   return out;
 }
 
+/** How many calls may run at once; pressure from the server lowers it for a while. */
+export class Lanes {
+  private cap: number;
+  private calm = 0;
+  private pausedUntil = 0;
+  constructor(private readonly max: number, private readonly floor = 1) {
+    this.cap = max;
+  }
+  get limit() {
+    return this.cap;
+  }
+  /** Milliseconds left before a new call may start. */
+  wait(now = Date.now()) {
+    return Math.max(0, this.pausedUntil - now);
+  }
+  ease(pauseMs = 0, now = Date.now()) {
+    this.calm = 0;
+    // Several calls failing together count once.
+    if (now >= this.pausedUntil) this.cap = Math.max(this.floor, Math.ceil(this.cap / 2));
+    this.pausedUntil = Math.max(this.pausedUntil, now + Math.max(pauseMs, 1_000));
+  }
+  settled() {
+    if (this.cap < this.max && ++this.calm >= 4) {
+      this.cap += 1;
+      this.calm = 0;
+    }
+  }
+}
+
 /**
  * Cover the recording with calls through `send`. The first `seed` answers
- * come one at a time so that later calls share the same voices; the rest run
- * `parallel` at once. `plannedCutsMs` are the cuts chosen at preparation,
- * kept whenever full-length calls fit.
+ * come one at a time, for when later calls depend on voices found by earlier
+ * ones; the rest run `parallel` at once.
  */
 export async function runWindows<T extends WindowOutcome>(opts: {
   durationMs: number;
-  plannedCutsMs: number[];
   parallel: number;
+  lanes?: Lanes;
   seed: number;
+  /** Gap between the starts of two calls. */
+  staggerMs?: number;
   pacing?: PartPacing;
   send: (w: PartWindow) => Promise<T>;
   onResult: (w: PartWindow, r: T) => void;
@@ -148,28 +226,33 @@ export async function runWindows<T extends WindowOutcome>(opts: {
   onFailure?: (err: unknown) => void;
   now?: () => number;
 }): Promise<void> {
-  const { durationMs, plannedCutsMs } = opts;
+  const { durationMs } = opts;
   const pacing = opts.pacing ?? new PartPacing();
+  const lanes = opts.lanes ?? new Lanes(opts.parallel);
   const now = opts.now ?? Date.now;
   const retry: PartWindow[] = [];
   let cursor: PartWindow | null = { fromMs: 0 };
   let nextCap = Infinity;
-  let running = 0;
+  const running = new Map<PartWindow, number>();
   let answered = 0;
   let covered = 0;
   let failure: { err: unknown } | null = null;
+  let lastStart = -Infinity;
 
   const carve = (): PartWindow => {
     const rest = cursor!;
     const limit = Math.min(nextCap, pacing.windowSec());
+    const capped = nextCap < Infinity;
     nextCap = Infinity;
-    const n = callsFor(audioSec(rest, durationMs), limit);
-    let w = piece(rest, durationMs, 0, n);
-    if (!rest.exactFrom && (rest.fromMs === 0 || plannedCutsMs.includes(rest.fromMs))) {
-      const ahead = plannedCutsMs.filter((c) => c > rest.fromMs);
-      const planned: PartWindow = ahead.length ? { fromMs: rest.fromMs, toMs: ahead[0] } : { fromMs: rest.fromMs };
-      if (ahead.length + 1 === n && callsFor(audioSec(planned, durationMs), limit) === 1) w = planned;
+    const audio = audioSec(rest, durationMs);
+    let n = callsFor(audio, limit);
+    if (!capped && answered >= opts.seed) {
+      const t = now();
+      const free = [...running.values()].map((end) => Math.max(0, (end - t) / 1000));
+      while (free.length < lanes.limit) free.push(0);
+      n = fastestCount(audio, limit, free, (sec) => pacing.costSec(sec));
     }
+    const w = piece(rest, durationMs, 0, n);
     cursor = w.toMs != null ? { fromMs: w.toMs } : null;
     return w;
   };
@@ -183,7 +266,9 @@ export async function runWindows<T extends WindowOutcome>(opts: {
     return piece(w, durationMs, 0, n);
   };
 
-  const step = async (w: PartWindow) => {
+  const step = async (w: PartWindow, delay: number) => {
+    if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+    if (failure) return;
     const t0 = now();
     const r = await opts.send(w);
     const took = (r.diarizeMs ?? 0) / 1000;
@@ -202,6 +287,7 @@ export async function runWindows<T extends WindowOutcome>(opts: {
       return;
     }
     answered += 1;
+    lanes.settled();
     opts.onResult(w, r);
     if (took > 0) pacing.measured(r.lengthSec, took, budget);
     if (r.resumeMs != null && r.resumeMs > w.fromMs) {
@@ -216,16 +302,26 @@ export async function runWindows<T extends WindowOutcome>(opts: {
   };
 
   await new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const pump = () => {
+      clearTimeout(timer);
       if (failure) {
-        if (!running) reject(failure.err);
+        if (!running.size) reject(failure.err);
         return;
       }
-      while (running < (answered < opts.seed ? 1 : opts.parallel)) {
+      const wait = lanes.wait(now());
+      if (wait > 0 && (cursor || retry.length)) {
+        timer = setTimeout(pump, wait);
+        return;
+      }
+      while (running.size < (answered < opts.seed ? 1 : lanes.limit)) {
         const w = take();
         if (!w) break;
-        running += 1;
-        step(w)
+        const t = now();
+        const start = Math.max(t, lastStart + (opts.staggerMs ?? 0));
+        lastStart = start;
+        running.set(w, start + pacing.costSec(audioSec(w, durationMs)) * 1000);
+        step(w, start - t)
           .catch((err) => {
             if (!failure) {
               failure = { err };
@@ -233,11 +329,11 @@ export async function runWindows<T extends WindowOutcome>(opts: {
             }
           })
           .finally(() => {
-            running -= 1;
+            running.delete(w);
             pump();
           });
       }
-      if (!running && !failure) resolve();
+      if (!running.size && !failure) resolve();
     };
     pump();
   });

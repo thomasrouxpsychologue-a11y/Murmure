@@ -24,8 +24,8 @@ export const PCM_RATE = 16_000;
 export const PCM_BYTES_PER_SEC = PCM_RATE * 2;
 
 /**
- * Longest audio per OpenAI call. When gpt-4o-transcribe-diarize answers
- * slowly, calls are shortened to fit OPENAI_CALL_TIMEOUT_MS (adaptive-parts.ts).
+ * Longest audio per OpenAI call. Imports plan shorter calls that fit
+ * OPENAI_CALL_TIMEOUT_MS (adaptive-parts.ts).
  */
 export const SEGMENT_SECONDS = 45;
 /** Overlap between consecutive parts (seconds). */
@@ -44,8 +44,16 @@ export const PREPARE_MAX_STEPS = 8;
 export const MAX_PREPARED_PARTS =
   Math.ceil(MAX_AUDIO_SECONDS / (SEGMENT_SECONDS - CHUNK_OVERLAP_SECONDS)) + 2;
 
-/** Parallel OpenAI part requests on desktop. */
-export const DIARIZE_PARALLEL = 3;
+/**
+ * Parallel OpenAI part requests on every surface. The browser only waits for
+ * them; beyond this the server's voice analysis falls behind the calls.
+ */
+export const DIARIZE_PARALLEL = 4;
+/** Gap between the starts of two part requests. */
+export const DIARIZE_STAGGER_MS = 300;
+/** Parallel upload slices. */
+export const UPLOAD_PARALLEL = 4;
+export const UPLOAD_PARALLEL_WEBKIT = 2;
 /**
  * Hard limit for the original picked file. PCM WAV is reduced to 16 kHz mono
  * slice by slice before upload, so the picked file may exceed the staged cap.

@@ -2,10 +2,19 @@
  * Client: upload slices → server prepare → short idempotent part requests → stitch.
  */
 
-import { canSplitWindow, runWindows, type PartWindow } from "./adaptive-parts";
+import { canSplitWindow, Lanes, runWindows, type PartWindow } from "./adaptive-parts";
 import { apiFetch, isAuthSessionError } from "./api-fetch";
 import { isAppleWebKit } from "./audio-file";
-import { CHUNK_OVERLAP_SECONDS, CHUNK_RETRY_BYTES, CLIENT_UPLOAD_BYTES, DIARIZE_PARALLEL, MIN_UPLOAD_BYTES, REQUEST_BUDGET_MS } from "./audio-limits";
+import {
+  CHUNK_RETRY_BYTES,
+  CLIENT_UPLOAD_BYTES,
+  DIARIZE_PARALLEL,
+  DIARIZE_STAGGER_MS,
+  MIN_UPLOAD_BYTES,
+  REQUEST_BUDGET_MS,
+  UPLOAD_PARALLEL,
+  UPLOAD_PARALLEL_WEBKIT,
+} from "./audio-limits";
 import {
   prepareClientWhisperParts,
   resliceParts,
@@ -54,6 +63,7 @@ type ApiResponse = {
   diarizeMs?: number;
   budgetMs?: number;
   resumeMs?: number;
+  ready?: boolean;
 };
 
 class ApiError extends Error {
@@ -137,6 +147,7 @@ const authStatus = new WeakMap<Error, string>();
 const STEP_NAMES: Record<string, string> = {
   stage: "envoi",
   run: "préparation",
+  refs: "préparation",
   part: "transcription",
 };
 
@@ -144,7 +155,7 @@ const STEP_NAMES: Record<string, string> = {
 export function describeFailure(err: unknown, fields: Record<string, string | number>, attempts: number): string {
   const phase = String(fields.phase);
   const step = STEP_NAMES[phase] ?? phase;
-  const where = phase === "run" ? step : `${step} ${Number(fields.chunkIndex ?? 0) + 1}/${fields.chunkTotal}`;
+  const where = phase === "run" || phase === "refs" ? step : `${step} ${Number(fields.chunkIndex ?? 0) + 1}/${fields.chunkTotal}`;
   const status = statusOf(err);
   const what = status
     ? `HTTP ${status}${err instanceof ApiError && err.code ? ` ${err.code}` : ""}`
@@ -190,6 +201,7 @@ async function post(
   opts: {
     maxAttempts?: number;
     stopOn?: (err: unknown, attempt: number) => boolean;
+    onRetry?: (err: unknown) => void;
     signal?: AbortSignal;
   } = {},
 ): Promise<ApiResponse> {
@@ -205,6 +217,7 @@ async function post(
       if (!retryable(err) || attempt >= limit || opts.stopOn?.(err, attempt)) {
         throw tagFailure(err, fields, attempt);
       }
+      if (!isDocumentHidden()) opts.onRetry?.(err);
       onProgress?.(
         isDocumentHidden()
           ? "Écran verrouillé — reprise au déverrouillage…"
@@ -219,12 +232,12 @@ async function post(
 export { stitchPieces };
 
 /** Run items in parallel; the first failure stops the others before it is thrown. */
-async function mapPool<T>(items: T[], concurrency: number, fn: (item: T) => Promise<void>, stop: AbortController) {
+async function mapPool<T>(items: T[], lanes: () => number, fn: (item: T) => Promise<void>, stop: AbortController) {
   let next = 0;
   let failure: { err: unknown } | null = null;
   await Promise.all(
-    Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-      while (!failure && next < items.length) {
+    Array.from({ length: Math.min(lanes(), items.length) }, async (_, lane) => {
+      while (!failure && next < items.length && lane < lanes()) {
         const item = items[next++]!;
         try {
           await fn(item);
@@ -267,11 +280,17 @@ export async function diarizeServerMp3Parts(opts: {
   const speakerCount = opts.options?.speakerCount;
   const vocabulary = opts.options?.vocabulary?.join(", ") ?? "";
   const hints = { ...(speakerCount ? { speakerCount } : {}), ...(vocabulary ? { vocabulary } : {}) };
+  const uploadParallel = isAppleWebKit() ? UPLOAD_PARALLEL_WEBKIT : UPLOAD_PARALLEL;
+  let uploadLanes = uploadParallel;
   const stage = (i: number) =>
-    post({ ...base(), phase: "stage", chunkIndex: i, chunkTotal: total }, opts.parts[i]!, STAGE_TIMEOUT_MS, progress, { signal });
+    post({ ...base(), phase: "stage", chunkIndex: i, chunkTotal: total }, opts.parts[i]!, STAGE_TIMEOUT_MS, progress, {
+      signal,
+      // An unsteady connection carries on one slice at a time.
+      onRetry: () => (uploadLanes = 1),
+    });
 
-  const uploadParallel = isAppleWebKit() ? 1 : 3;
-  const partParallel = isAppleWebKit() ? 2 : DIARIZE_PARALLEL;
+  // The optional GPU sidecar keeps its earlier pace.
+  const partParallel = engine === "precision" ? 3 : DIARIZE_PARALLEL;
   const head = new Uint8Array(await opts.parts[0]!.arrayBuffer());
   const size = opts.parts.reduce((n, p) => n + p.size, 0);
   const eta = new ImportEta(total, guessAudioSeconds(head, size), uploadParallel, partParallel);
@@ -293,7 +312,7 @@ export async function diarizeServerMp3Parts(opts: {
     const indices = opts.parts.map((_, i) => i);
     if (total > 1) {
       await uploadOne(0);
-      await mapPool(indices.slice(1), uploadParallel, uploadOne, stop);
+      await mapPool(indices.slice(1), () => uploadLanes, uploadOne, stop);
     }
 
     eta.startPrepare();
@@ -348,6 +367,26 @@ export async function diarizeServerMp3Parts(opts: {
     const starts = prepared.partStartsSec ?? [0];
     let busyMs = 0;
     let calls = 0;
+    const lanes = new Lanes(partParallel);
+    const onRetry = (err: unknown) => {
+      if (statusOf(err) === 429) lanes.ease(3_000);
+      else if (err instanceof GatewayError || statusOf(err) === 503) lanes.ease();
+    };
+
+    // With voice references chosen up front, every part can start at once.
+    let seed = SEED_PARTS;
+    if (engine === "openai" && partCount > 1) {
+      progress("Repérage des voix…");
+      try {
+        const refs = await post({ ...base(), phase: "refs", ...hints }, null, PART_TIMEOUT_MS, progress, { maxAttempts: 2, signal });
+        if (refs.ready) seed = 0;
+      } catch (err) {
+        if (signal.aborted || isAuthSessionError(err)) throw err;
+      }
+      progress(`Diarisation 0/${partCount}…`);
+    }
+    eta.seedParts = seed;
+
     const send = async (w: PartWindow) => {
       let chunkIndex = 0;
       while (chunkIndex + 1 < starts.length && starts[chunkIndex + 1]! * 1000 <= w.fromMs) chunkIndex++;
@@ -369,15 +408,16 @@ export async function diarizeServerMp3Parts(opts: {
       let data: ApiResponse;
       try {
         try {
-          data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, signal });
+          data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, onRetry, signal });
         } catch (err) {
           if (!(err instanceof ApiError && err.code === "fallback")) throw err;
           engine = "openai";
           progress("Précision indisponible — diarisation OpenAI (secours)…");
-          data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, signal });
+          data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, onRetry, signal });
         }
       } catch (err) {
         if (signal.aborted || !cutByHost(err)) throw err;
+        lanes.ease();
         data = { deferred: true, lengthSec: spanSec, diarizeMs: REQUEST_BUDGET_MS };
       }
       busyMs += Date.now() - began;
@@ -385,9 +425,10 @@ export async function diarizeServerMp3Parts(opts: {
     };
     await runWindows({
       durationMs: Math.round(durationSec * 1000),
-      plannedCutsMs: starts.slice(1).map((s) => Math.round((s + CHUNK_OVERLAP_SECONDS / 2) * 1000)),
       parallel: partParallel,
-      seed: SEED_PARTS,
+      lanes,
+      seed,
+      staggerMs: DIARIZE_STAGGER_MS,
       send,
       onResult: (_w, data) => {
         pieces.push({ offset: data.offsetSec ?? 0, length: data.lengthSec, raw: data.raw ?? [], voices: data.voices, windows: data.windows });

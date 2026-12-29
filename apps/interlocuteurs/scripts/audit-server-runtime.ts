@@ -153,7 +153,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-29g");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-29h");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -233,6 +233,15 @@ async function main() {
       pcm[i] = pauses.some((p) => Math.abs(t - p) < 0.4) ? 0 : Math.round(8000 * Math.sin((2 * Math.PI * 220 * i) / 16000));
     }
     const wav = wrapPcm16k(new Uint8Array(pcm.buffer));
+    const { pickVoiceRefs, searchRanges } = await import("../src/lib/voice-refs");
+    const two = new Int16Array(120 * 16000);
+    for (let i = 0; i < two.length; i++) two[i] = (i % 2 ? 1 : -1) * (Math.floor(i / (20 * 16000)) % 2 ? 6000 : 3000);
+    const twoBytes = new Uint8Array(two.buffer);
+    const stretches = searchRanges(two.length).map((r) => ({ at: r.from, pcm: twoBytes.subarray(r.from * 2, r.to * 2) }));
+    const voiceOf = (b: Uint8Array) => (Math.abs(new DataView(b.buffer, b.byteOffset).getInt16(0, true)) > 4500 ? 1 : 0);
+    const picked = await pickVoiceRefs(stretches, 4, 5_000, async (b) => (voiceOf(b) ? [1, 0] : [0, 1]));
+    assert.deepEqual(picked!.map((c) => voiceOf(c.pcm)), [0, 1], "one reference per voice");
+    assert.equal(await pickVoiceRefs(stretches, 4, 5_000, async () => null), null);
     const inner = subRange(new Uint8Array(pcm.buffer, 20 * 32000, 24 * 32000), 1, 2);
     assert.ok(Math.abs(20 + inner.start / 32000 + inner.overlapSec / 2 - 30) < 0.4, "sub-split in a pause");
     for (const direct of [true, false]) {
@@ -244,6 +253,8 @@ async function main() {
       const run = await call({ ...ob, phase: "run", chunkIndex: 0 });
       assert.equal(run.json.partCount, planParts(pcm.length).length);
       run.json.partStartsSec.slice(1).forEach((st: number, i: number) => assert.ok(Math.abs(st + 1 - pauses[i]!) < 0.4, `cut at ${st + 1}`));
+      const none = await call({ ...ob, phase: "refs" });
+      assert.equal(none.json.ready, false, "without voice analysis the client falls back to sequential parts");
       if (!direct) {
         delete process.env.VOICE_EMBEDDINGS;
         timingMode = "ok";

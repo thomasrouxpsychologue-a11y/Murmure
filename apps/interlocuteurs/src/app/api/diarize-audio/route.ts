@@ -28,6 +28,7 @@ import {
   readPartPcm,
   readPreparedWavMeta,
   readSpeakerRefs,
+  readStretches,
   readWindowPcm,
   prepareStep,
   stageAudioChunk,
@@ -36,6 +37,7 @@ import {
 import { beforeDeadline, startBudget, type RequestBudget } from "../../../lib/request-budget";
 import type { VoiceWindow } from "../../../lib/turn-refinement";
 import { scanVoices, voiceEmbeddings, type VoiceScan } from "../../../lib/voice-embedding";
+import { pickVoiceRefs, searchRanges } from "../../../lib/voice-refs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -51,6 +53,8 @@ const MIN_TRANSCRIBE_MS = 8_000;
 const PRECISION_TRANSLATE_MS = 4_000;
 /** Extra time to scan near speaker changes the background scan missed. */
 const SCAN_EXTRA_MS = 3_000;
+/** Longest search for voice references before transcription starts. */
+const REFS_BUDGET_MS = 6_000;
 
 const NO_STORE = { "cache-control": "private, no-store" };
 
@@ -312,6 +316,33 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
 }
 
 /**
+ * Store voice references chosen on the server, so that all parts may start
+ * together. `ready: false` tells the client to find them the sequential way.
+ */
+async function handleRefs(form: FormData, viewerSub: string, uploadId: string, budget: RequestBudget) {
+  const speakerCount = parseSpeakerCount(str(form, "speakerCount"));
+  const reply = (ready: boolean, refs: number) => json({ ok: true, phase: "refs", ready, refs });
+  if (speakerCount === 1) return reply(true, 0);
+  const max = Math.min(4, speakerCount ?? 4);
+  const known = await readSpeakerRefs(viewerSub, uploadId);
+  if (known.length) return reply(true, known.length);
+  const ms = Math.min(REFS_BUDGET_MS, budget.left());
+  const clips = await beforeDeadline(
+    readStretches(viewerSub, uploadId, searchRanges).then((s) => pickVoiceRefs(s, max, ms)),
+    Date.now() + ms + 1_000,
+    () => null,
+  ).catch((err) => {
+    if (err instanceof DiarizeError) throw err;
+    console.warn("voice references unavailable", err instanceof Error ? err.message : err);
+    return null;
+  });
+  if (!clips) return reply(false, 0);
+  let stored = 0;
+  for (const c of clips) if (await addSpeakerRef(viewerSub, uploadId, c.pcm, max)) stored += 1;
+  return reply(true, stored);
+}
+
+/**
  * Voice diarization in short, idempotent requests:
  * phase=stage stores one slice, phase=run advances preparation by one bounded step,
  * phase=part runs one OpenAI call, phase=done frees the import.
@@ -358,7 +389,7 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
     const uploadId = str(form, "uploadId");
     const engine = str(form, "engine").toLowerCase() === "precision" ? "precision" : "openai";
 
-    if (!["stage", "run", "part", "done"].includes(phase)) {
+    if (!["stage", "run", "refs", "part", "done"].includes(phase)) {
       return jsonError("Version de l’app périmée. Rechargez la page puis réimportez le fichier.", 400);
     }
     if (!uploadId) return jsonError("uploadId manquant pour l’envoi audio fragmenté.", 400);
@@ -366,6 +397,17 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
     if (phase === "done") {
       await clearStagedAudio(viewerSub, uploadId);
       return json({ ok: true, phase: "done" });
+    }
+
+    if (phase === "refs") {
+      if (!rateLimit(`diarize-refs:${viewerSub}`, 20)) {
+        return jsonError("Trop d’imports audio d’un coup. Nouvel essai dans un instant.", 429, { retryable: true });
+      }
+      try {
+        return await handleRefs(form, viewerSub, uploadId, budget);
+      } catch (err) {
+        return failure(err, "phase=refs");
+      }
     }
 
     if (phase === "part") {

@@ -774,6 +774,22 @@ export async function readWindowPcm(
   return { pcm: await readRange(safeSub, id, l, start, end), offsetSec: start / PCM_RATE };
 }
 
+/** Several stretches of the prepared recording, in samples. */
+export async function readStretches(
+  sub: string,
+  uploadId: string,
+  plan: (samples: number) => { from: number; to: number }[],
+): Promise<{ at: number; pcm: Uint8Array }[]> {
+  const safeSub = safeSubDir(sub);
+  const id = assertUploadId(uploadId);
+  const meta = await loadUpload(safeSub, id);
+  const l = meta?.kind === "wav" ? parseLayout(meta) : null;
+  if (!l) throw expired("Préparation audio expirée. Réimportez le fichier.");
+  const ranges = plan(l.samples);
+  const audio = await readRanges(safeSub, id, l, ranges);
+  return ranges.map((r, i) => ({ at: r.from, pcm: audio[i]! }));
+}
+
 async function readRange(safeSub: string, id: string, l: Layout, start: number, end: number): Promise<Uint8Array> {
   const part = { start, end };
   const src: Source = { sub: safeSub, id, offsets: l.offsets ?? [], size: l.size ?? 0 };

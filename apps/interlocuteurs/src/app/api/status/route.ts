@@ -14,7 +14,7 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const BUILD_ID = "interlocuteurs-phone-audit-2026-12-29g";
+const BUILD_ID = "interlocuteurs-phone-audit-2026-12-29h";
 
 async function probePrecision(): Promise<boolean> {
   if (!hasPrecisionBackend()) return false;
