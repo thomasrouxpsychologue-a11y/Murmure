@@ -40,7 +40,7 @@ export function SpeakerEditor({ speakers, onRename }: Props) {
                 type="text"
                 value={spk.label}
                 onChange={(e) => onRename(spk.id, e.target.value)}
-                maxLength={60}
+                maxLength={200}
               />
             </label>
           </li>

@@ -10,7 +10,7 @@ import {
   reopenPrivateAppSession,
 } from "./api-fetch";
 import { attachSniffedMetaToPickedFile, displayTitleFromFileName } from "./audio-file";
-import { GATEWAY_MAX_BYTES, UPLOAD_MAX_BYTES } from "./client-audio-chunk";
+import { GATEWAY_MAX_BYTES, sizeCap, UPLOAD_MAX_BYTES } from "./client-audio-chunk";
 import {
   diarizePartsParallel,
   ensureGatewayParts,
@@ -80,6 +80,7 @@ function withStep(message: string, step: string, status: string): string {
 
 function formatPickSize(bytes: number): string {
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} Ko`;
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} Go`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
 }
 
@@ -275,7 +276,7 @@ export function useDiarize(
         step = "lecture";
         if (!file.size) throw new Error("Fichier audio vide.");
         if (file.size > UPLOAD_MAX_BYTES) {
-          throw new Error(`Fichier trop volumineux (max ${Math.round(UPLOAD_MAX_BYTES / (1024 * 1024))} Mo).`);
+          throw new Error(`Fichier trop volumineux (max ${sizeCap(UPLOAD_MAX_BYTES)}).`);
         }
 
         const picked = gateway ? file : await attachSniffedMetaToPickedFile(file);
@@ -376,7 +377,7 @@ export function useDiarize(
       );
       try {
         if (file.size > UPLOAD_MAX_BYTES) {
-          throw new Error(`Fichier trop volumineux (max ${Math.round(UPLOAD_MAX_BYTES / (1024 * 1024))} Mo).`);
+          throw new Error(`Fichier trop volumineux (max ${sizeCap(UPLOAD_MAX_BYTES)}).`);
         }
         const meta = await attachSniffedMetaToPickedFile(file);
         const check = await validatePlaudAudioFile(meta);

@@ -10,8 +10,9 @@ import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ADPCM_BLOCK_SAMPLES, AdpcmEncoder, adpcmWavHeader, readAdpcmHeader } from "./adpcm";
-import { GATEWAY_MAX_BYTES, MAX_AUDIO_SECONDS, MAX_AUDIO_TOLERANCE_SECONDS, PCM_RATE, STAGE_SLICE_LIMIT, STAGE_TOTAL_BYTES } from "./audio-limits";
+import { GATEWAY_MAX_BYTES, MAX_AUDIO_SECONDS, MAX_AUDIO_TOLERANCE_SECONDS, PCM_RATE, SESSION_AUDIO_SECONDS, sizeCap, STAGE_SLICE_LIMIT, STAGE_TOTAL_BYTES } from "./audio-limits";
 import {
+  copyFrames,
   cutWhole,
   decodePcm,
   encodeMp3,
@@ -27,6 +28,7 @@ import {
   slowError,
   sourceLabel,
   wavHeader,
+  windowedPlan,
   type Fit,
   type OutputPlan,
   type Probe,
@@ -37,6 +39,7 @@ import { DiarizeError } from "./diarize-error";
 import { inputExtension } from "./ffmpeg-normalize";
 import type { RequestBudget } from "./request-budget";
 import { sweepStaleStages } from "./server-mp3-pipeline";
+import { canReadInPlace, dropStagedSource, readsInPlace, withStagedSource, type StagedInput } from "./staged-source";
 import { parseWavInfo } from "./wav-split";
 
 const MAX_SESSIONS = 2;
@@ -54,6 +57,15 @@ const WRITE_BYTES = 24 * 1024 * 1024;
 const COLD_MS = 5_000;
 const DB_LANES = 3;
 const MAX_SEC = MAX_AUDIO_SECONDS + MAX_AUDIO_TOLERANCE_SECONDS;
+/** Largest piece cut in one pass; larger ones are built a window at a time. */
+const ONE_PASS_BYTES = 256 * 1024 * 1024;
+/** Longest time one request spends indexing a raw stream. */
+const INDEX_MS = 8_000;
+const onePass = () => (globalThis as { cutOnePass?: number }).cutOnePass ?? ONE_PASS_BYTES;
+/** Lets audits build large-piece exports from small files. */
+export function setOnePassBytes(bytes: number | undefined) {
+  (globalThis as { cutOnePass?: number }).cutOnePass = bytes;
+}
 
 type Key = { sub: string; id: string };
 
@@ -67,7 +79,7 @@ function keyOf(viewer: string, id: string): Key {
 
 const expired = () => new DiarizeError("Le fichier n’est plus sur le serveur.", 410, false, "expired");
 const tooLong = () => new DiarizeError(`Enregistrement trop long (max ${MAX_AUDIO_SECONDS / 3600} h).`, 422);
-const tooBig = () => new DiarizeError(`Fichier trop volumineux (max ${STAGE_TOTAL_BYTES / (1024 * 1024)} Mo).`, 422);
+const tooBig = () => new DiarizeError(`Fichier trop volumineux (max ${sizeCap(STAGE_TOTAL_BYTES)}).`, 422);
 
 function buf(v: unknown): Buffer {
   if (v instanceof Uint8Array) return Buffer.from(v.buffer, v.byteOffset, v.byteLength);
@@ -165,11 +177,14 @@ export async function stageCutSlice(viewer: string, id: string, index: number, t
   }
   if (s.metaJson) return;
   if (s.total !== total) throw new DiarizeError("Nombre de morceaux audio incohérent.", 400);
-  const stats = await sql<{ n: string | number }>(
-    `select coalesce(sum(octet_length(bytes)), 0)::bigint as n from audio_stage_parts
-     where sub = $1 and upload_id = $2 and chunk_index < $3 and chunk_index <> $4`,
-    [k.sub, k.id, PEAKS_BASE, index],
-  );
+  const stats =
+    total * GATEWAY_MAX_BYTES <= STAGE_TOTAL_BYTES
+      ? []
+      : await sql<{ n: string | number }>(
+          `select coalesce(sum(octet_length(bytes)), 0)::bigint as n from audio_stage_parts
+           where sub = $1 and upload_id = $2 and chunk_index < $3 and chunk_index <> $4`,
+          [k.sub, k.id, PEAKS_BASE, index],
+        );
   if (Number(stats[0]?.n ?? 0) + bytes.length > STAGE_TOTAL_BYTES) {
     await drop(k);
     throw tooBig();
@@ -187,12 +202,15 @@ type Local = {
   used: number;
   busy: number;
   made?: { cutId: string; file: string };
+  /** Extension of a large file, which is read in place. */
+  inPlace?: string;
 };
 const locals = ((globalThis as { cutLocals?: Map<string, Local> }).cutLocals ??= new Map());
 const LOCAL_TTL_MS = 3 * 60 * 1000;
 const COPY_MS = 8_000;
 
 async function dropLocal(key: string) {
+  dropStagedSource(key);
   const e = locals.get(key);
   if (!e || e.busy) return;
   locals.delete(key);
@@ -216,8 +234,24 @@ async function copySource(k: Key, s: Session, e: Local, until: number) {
   }
 }
 
-/** Run `fn` on the local copy. With `later`, give up for now when the copy takes long. */
-async function withSource<T>(k: Key, s: Session, fn: (path: string, local: Local) => Promise<T>, later?: () => Promise<T> | T): Promise<T> {
+async function layoutOf(k: Key, s: Session) {
+  const rows = await sql<{ len: number }>(
+    `select octet_length(bytes) as len from audio_stage_parts where sub = $1 and upload_id = $2 and chunk_index < $3 order by chunk_index`,
+    [k.sub, k.id, PEAKS_BASE],
+  );
+  if (rows.length !== s.total) throw expired();
+  let size = 0;
+  const offsets = rows.map((r) => (size += Number(r.len)) - Number(r.len));
+  return { offsets, size };
+}
+
+/** Run `fn` on the local copy, or on the stored slices of a large file. With `later`, give up for now when the copy takes long. */
+async function withSource<T>(
+  k: Key,
+  s: Session,
+  fn: (path: string, local: Local, staged?: StagedInput) => Promise<T>,
+  later?: () => Promise<T> | T,
+): Promise<T> {
   const key = `${k.sub}/${k.id}`;
   for (const [other, e] of locals) {
     if (other !== key && (Date.now() - e.used > LOCAL_TTL_MS || locals.size > 2)) await dropLocal(other);
@@ -236,6 +270,16 @@ async function withSource<T>(k: Key, s: Session, fn: (path: string, local: Local
   const asked = Date.now();
   entry.busy++;
   try {
+    if (!entry.file && !entry.inPlace) {
+      const rows = await sql<{ n: string | number }>(
+        `select coalesce(sum(octet_length(bytes)), 0)::bigint as n from audio_stage_parts where sub = $1 and upload_id = $2 and chunk_index < $3`,
+        [k.sub, k.id, PEAKS_BASE],
+      );
+      if (await canReadInPlace(Number(rows[0]?.n ?? 0))) entry.inPlace = inputExtension((await getRows(k, 0, 0))[0]!, s.name);
+    }
+    if (entry.inPlace) {
+      return await withStagedSource({ ...k, ext: entry.inPlace, layout: () => layoutOf(k, s) }, (input) => fn(input.path, entry, input));
+    }
     while (entry.copied < s.total) {
       if (later && Date.now() - asked > COPY_MS) return await later();
       entry.copying ??= copySource(k, s, entry, later ? asked + COPY_MS : Infinity).finally(() => (entry.copying = null));
@@ -274,11 +318,14 @@ type Analysis = {
   exactSamples?: number;
   /** Where the samples of a PCM WAV sit, when every upload slice but the last has one size. */
   pcm?: { start: number; slice: number; end: number };
+  /** Size of the uploaded file, and of its slices when all but the last have one size. */
+  bytes?: number;
+  slice?: number;
   done: boolean;
 };
 
 export type AnalyzeReply =
-  | { done: false; step: number; analyzedSec: number; guessSec: number | null; wait?: boolean }
+  | { done: false; step: number; analyzedSec: number; guessSec: number | null; wait?: boolean; indexing?: boolean }
   | { done: true; info: CutSourceInfo };
 
 function infoOf(a: Analysis, name: string): CutSourceInfo {
@@ -299,10 +346,10 @@ function infoOf(a: Analysis, name: string): CutSourceInfo {
 const replyOf = (a: Analysis, name: string): AnalyzeReply =>
   a.done ? { done: true, info: infoOf(a, name) } : { done: false, step: a.step, analyzedSec: a.samples / PEAK_RATE, guessSec: a.probe.guessSec };
 
-/** Fine detail for short files, at most about 180 000 peaks for two hours. */
+/** Fine detail for short files, at most about 200 000 peaks for long ones. */
 function peaksRate(guess: number | null): number {
-  const g = guess ?? MAX_AUDIO_SECONDS;
-  return [100, 50, 40, 25].find((r) => r * g <= 180_000) ?? 25;
+  const g = guess ?? SESSION_AUDIO_SECONDS;
+  return [100, 50, 40, 25].find((r) => r * g <= 180_000) ?? [20, 10, 8, 5].find((r) => r * g <= 200_000) ?? 4;
 }
 
 export async function analyzeCutSource(viewer: string, id: string, step: number, budget: RequestBudget, force = false): Promise<AnalyzeReply> {
@@ -327,14 +374,15 @@ export async function analyzeCutSource(viewer: string, id: string, step: number,
     if (rows.slice(0, -1).every((r) => Number(r.len) === first) && Number(rows[rows.length - 1]!.len) <= first) slice = first;
   }
 
-  const next = await withSource<Analysis | null>(k, s, async (path) => {
+  let indexing = false;
+  const next = await withSource<Analysis | null>(k, s, async (path, _local, staged) => {
     if (!a) {
       const probe = await probeFile(path, Math.min(10_000, workLeft(budget)));
       // Headers of raw streams only estimate the length; trust the others to refuse early.
       if ((probe.guessSec ?? 0) > MAX_SEC && ["wav", "mov", "flac", "aiff", "caf"].includes(probe.container)) throw tooLong();
       const [head] = await getRows(k, 0, 0);
       const adpcm = readAdpcmHeader(head!);
-      a = { probe, peaksPerSec: peaksRate(probe.guessSec), step: 0, samples: 0, peakCount: 0, done: false };
+      a = { probe, peaksPerSec: peaksRate(probe.guessSec), step: 0, samples: 0, peakCount: 0, done: false, bytes, ...(slice ? { slice } : {}) };
       if (adpcm !== null) a.exactSamples = Math.floor((adpcm * PEAK_RATE) / PCM_RATE);
       const wav = probe.container === "wav" && slice ? parseWavInfo(head!) : null;
       if (wav && wav.blockAlign === (probe.channels * probe.bits) / 8 && wav.sampleRate === probe.rate) a.pcm = { start: wav.dataStart, slice, end: wav.dataSize > 0 ? Math.min(bytes, wav.dataStart + wav.dataSize) : bytes };
@@ -345,6 +393,14 @@ export async function analyzeCutSource(viewer: string, id: string, step: number,
     for (let n = 0; ; n++) {
       const spent = Date.now() - began;
       if (n > 0 && (spent + spent / n > CHAIN_MS || workLeft(budget) < 5_000)) break;
+      if (staged && !(await staged.reach(cur.step * ANALYZE_STEP_SEC, Date.now() + Math.max(1_000, Math.min(INDEX_MS, workLeft(budget) - 8_000))))) {
+        if (n > 0) break;
+        if (!force) {
+          indexing = true;
+          return null;
+        }
+        await staged.reach(cur.step * ANALYZE_STEP_SEC);
+      }
       const meter = new PeakMeter(PEAK_RATE / cur.peaksPerSec, stepSamples + PEAK_RATE);
       await decodePcm(path, cur.step * ANALYZE_STEP_SEC, ANALYZE_STEP_SEC + 1, PEAK_RATE, 1, runLeft(budget), (c) => meter.push(c));
       const finished = meter.samples < stepSamples + PEAK_RATE / 2;
@@ -358,7 +414,7 @@ export async function analyzeCutSource(viewer: string, id: string, step: number,
     }
     return cur;
   }, force ? undefined : () => null);
-  if (!next) return { done: false, step, analyzedSec: (a?.samples ?? 0) / PEAK_RATE, guessSec: a?.probe.guessSec ?? null, wait: true };
+  if (!next) return { done: false, step, analyzedSec: (a?.samples ?? 0) / PEAK_RATE, guessSec: a?.probe.guessSec ?? null, wait: true, ...(indexing ? { indexing } : {}) };
   if (next.done && next.samples < PEAK_RATE / 10) throw new DiarizeError("Ce fichier ne contient pas d’audio.", 422);
   const saved = await sql(
     `update audio_stage_uploads set meta_json = $3, created_at = now() where sub = $1 and upload_id = $2 and coalesce(meta_json, '') = $4 returning upload_id`,
@@ -488,7 +544,7 @@ function progressOf(j: Job, wait = false): CutProgress {
     size: j.done ? j.size : 0,
   };
   if (wait) base.wait = true;
-  if ((plan.kind === "pcm" || plan.kind === "mp3") && plan.note) base.note = plan.note;
+  if ((plan.kind === "pcm" || plan.kind === "mp3" || plan.kind === "frames") && plan.note) base.note = plan.note;
   if (plan.kind === "pcm" && j.done) base.header = wavHeader(j.size, plan.rate, plan.channels, plan.bits, plan.float).toString("base64");
   if (plan.kind === "adpcm" && j.done) base.header = Buffer.from(adpcmWavHeader(j.frames)).toString("base64");
   return base;
@@ -501,7 +557,7 @@ async function collect(path: string, start: number, len: number, rate: number, c
 }
 
 /** Produce the next window of a piece built in several passes. */
-async function nextWindow(path: string, j: Job, windowSec: number, ms: number): Promise<{ data: Buffer; job: Job }> {
+async function nextWindow(path: string, j: Job, windowSec: number, ms: number, probe: Probe): Promise<{ data: Buffer; job: Job }> {
   const { plan } = j;
   const start = j.startMs / 1000;
   const total = (j.endMs - j.startMs) / 1000;
@@ -535,10 +591,36 @@ async function nextWindow(path: string, j: Job, windowSec: number, ms: number): 
     const emitted = (data.length * 8) / (plan.kbps * 1000);
     return { data, job: { ...j, covered: j.covered + emitted, done: last || emitted < len - 1 } };
   }
+  if (plan.kind === "frames") {
+    const data = await copyFrames(path, plan, probe, start + j.covered, len, last && j.toEnd, j.covered ? null : total, ms);
+    if (!data.length && !j.covered) throw new DiarizeError("Découpe impossible dans ce format.", 422, false, "cut");
+    return { data, job: { ...j, covered: j.covered + len, done: last || !data.length } };
+  }
   throw new Error("unexpected plan");
 }
 
-const FIRST_WINDOW = { pcm: 240, adpcm: 300, mp3: 60 };
+const FIRST_WINDOW = { pcm: 240, adpcm: 300, mp3: 60, frames: 600 };
+
+/** About how many bytes a one-pass cut of `seconds` produces. */
+function copyBytes(a: Analysis, plan: OutputPlan, seconds: number): number {
+  const { rate, channels, bits, kbps } = a.probe;
+  if (plan.kind === "lossless" && plan.codec.startsWith("pcm_")) return seconds * rate * channels * (bits / 8);
+  const total = a.samples / PEAK_RATE;
+  const perSec = a.bytes ? a.bytes / total : (kbps * 1000) / 8;
+  // A video's size says little about its sound.
+  return seconds * (kbps && perSec > (kbps * 1000) / 4 ? (kbps * 1000) / 8 : perSec);
+}
+
+async function readAt(file: string, at: number, len: number): Promise<Buffer> {
+  const fh = await fs.open(file, "r");
+  try {
+    const b = Buffer.alloc(Math.max(0, len));
+    const { bytesRead } = await fh.read(b, 0, b.length, at);
+    return b.subarray(0, bytesRead);
+  } finally {
+    await fh.close();
+  }
+}
 
 export type CutRequest = {
   cutId: string;
@@ -601,7 +683,17 @@ export async function cutPiece(viewer: string, id: string, req: CutRequest, budg
       seconds: Math.min(durationMs, Math.max(endMs - startMs, req.spanMs || 0)) / 1000,
       bytes: Math.min(CUT_DESKTOP_EXPORT_BYTES, Math.max(16 * 1024 * 1024, req.maxBytes || CUT_DESKTOP_EXPORT_BYTES)),
     };
-    const plan = planFor(req.target, a.probe, s.name, seconds, fit, req.careful);
+    let plan = planFor(req.target, a.probe, s.name, seconds, fit, req.careful);
+    if ((plan.kind === "copy" || plan.kind === "lossless") && readsInPlace(a.bytes ?? 0)) {
+      const room = { seconds, bytes: Math.min(CUT_MAX_OUTPUT_BYTES, (fit.bytes * seconds) / fit.seconds) };
+      const size = copyBytes(a, plan, seconds);
+      const direct = a.probe.container === "mp3" && a.probe.codec === "mp3" && a.slice;
+      if (size > room.bytes + Math.min(8 * 1024 * 1024, room.bytes / 10)) {
+        // Too large for this device as it is: a lighter MP3 fits.
+        const mp3 = mp3Plan(a.probe, room);
+        plan = mp3.kind === "mp3" ? { ...mp3, note: `Export converti en MP3 ${mp3.kbps} kbit/s pour tenir dans la mémoire de cet appareil.` } : mp3;
+      } else if (size > onePass() && !direct) plan = windowedPlan(plan, a.probe, room);
+    }
     job = { cutId: req.cutId, plan, startMs, endMs, toEnd: endMs >= durationMs - 5, step: 0, done: false, covered: 0, frames: 0, size: 0, fit };
     if (held) {
       await sql(`delete from audio_stage_results where sub = $1 and upload_id = $2 and result_key = $3`, [k.sub, k.id, JOB]);
@@ -648,59 +740,90 @@ export async function cutPiece(viewer: string, id: string, req: CutRequest, budg
   };
 
   try {
-    return await withSource<CutReply>(k, s, async (path, local) => {
+    return await withSource<CutReply>(k, s, async (path, local, staged) => {
       let j = claimed;
       const began = Date.now();
       const spent = () => Date.now() - began;
+      const room = { seconds, bytes: Math.min(CUT_MAX_OUTPUT_BYTES, (j.fit.bytes * seconds) / j.fit.seconds) };
+      const indexUntil = req.force ? Infinity : began + INDEX_MS;
+      const wait = async () => {
+        const r = await commit(claimed, undefined, true);
+        if (r.progress.wait) r.progress.indexing = true;
+        return r;
+      };
+
+      if (staged) {
+        if (j.plan.kind === "copy" && j.plan.mux === "mp3" && a.slice && !j.whole && copyBytes(a, j.plan, seconds) > onePass()) {
+          const r = await staged.mp3Frames(j.startMs / 1000, j.toEnd ? null : j.endMs / 1000, indexUntil);
+          if (r === "wait") return wait();
+          if (r) return commit({ ...j, done: true, step: j.step + 1, size: r.end - r.at, direct: { at: r.at, slice: a.slice } });
+        }
+        if (!(await staged.reach(j.startMs / 1000 + j.covered, indexUntil))) return wait();
+      }
 
       if (j.plan.kind === "copy" || j.plan.kind === "lossless") {
-        let data: Buffer | null = null;
-        if (local.made?.cutId === j.cutId) data = await fs.readFile(local.made.file).catch(() => null);
-        if (!data) {
+        if (local.made && local.made.cutId !== j.cutId) {
+          await fs.rm(local.made.file, { force: true }).catch(() => undefined);
+          local.made = undefined;
+        }
+        const file = join(local.dir, `made-${j.cutId}`);
+        let total = local.made ? await fs.stat(file).then((st) => st.size, () => 0) : 0;
+        if (!total) {
+          local.made = undefined;
           try {
-            data = await cutWhole(path, j.plan, a.probe, j.startMs / 1000, seconds, j.toEnd, runLeft(budget));
+            if (staged && copyBytes(a, j.plan, seconds) > onePass()) throw new DiarizeError("Morceau trop volumineux.", 422, false, "large");
+            total = await cutWhole(path, j.plan, a.probe, j.startMs / 1000, seconds, j.toEnd, runLeft(budget), file);
+            local.made = { cutId: j.cutId, file };
           } catch (err) {
-            if (!(err instanceof DiarizeError) || (err.code !== "cut" && err.code !== "slow")) throw err;
+            if (!(err instanceof DiarizeError) || (err.code !== "cut" && err.code !== "slow" && err.code !== "large")) throw err;
             if (j.whole) throw restart();
             if (err.code === "slow" && !req.careful) throw err;
             const lighter = err.code === "slow" && j.plan.kind === "lossless" ? planFor(req.target, a.probe, s.name, seconds, j.fit, true) : null;
-            const mp3 = mp3Plan(a.probe, { seconds, bytes: Math.min(CUT_MAX_OUTPUT_BYTES, (j.fit.bytes * seconds) / j.fit.seconds) });
-            j = { ...j, plan: lighter?.kind === "copy" ? lighter : mp3.kind === "mp3" ? { ...mp3, note: `Le format ${j.plan.label} n’a pas pu être conservé : export en MP3.` } : mp3 };
+            const mp3 = mp3Plan(a.probe, room);
+            const fallback = lighter?.kind === "copy" ? lighter : staged && err.code !== "cut" ? windowedPlan(j.plan, a.probe, room) : mp3.kind === "mp3" ? { ...mp3, note: `Le format ${j.plan.label} n’a pas pu être conservé : export en MP3.` } : mp3;
+            j = { ...j, plan: fallback };
             if (err.code === "slow") return commit({ ...j, step: j.step + 1 });
           }
         }
-        if (data) {
-          if (j.whole && j.whole !== data.length) throw restart();
-          if (data.length <= len && !j.size) return inline(j, data);
+        if (total) {
+          if (j.whole && j.whole !== total) throw restart();
+          const drop = async () => {
+            await fs.rm(file, { force: true }).catch(() => undefined);
+            local.made = undefined;
+          };
+          if (total <= len && !j.size) {
+            const data = await fs.readFile(file);
+            await drop();
+            return inline(j, data);
+          }
           const stepBytes = Math.floor(WRITE_BYTES / 3 / CUT_READ_BYTES) * CUT_READ_BYTES;
           let size = j.size;
-          do size = await appendOut(k, size, data.subarray(size, size + stepBytes));
-          while (size < data.length && size - j.size < WRITE_BYTES * 2 && spent() < CHAIN_MS && workLeft(budget) > 6_000);
-          const done = size >= data.length;
-          if (local.made && (done || local.made.cutId !== j.cutId)) {
-            await fs.rm(local.made.file, { force: true }).catch(() => undefined);
-            local.made = undefined;
-          }
-          if (!done && !local.made) {
-            const file = join(local.dir, `made-${j.cutId}`);
-            await fs.writeFile(file, data);
-            local.made = { cutId: j.cutId, file };
-          }
-          return commit({ ...j, whole: data.length, size, done, step: j.step + 1 }, done ? data : undefined);
+          do size = await appendOut(k, size, await readAt(file, size, Math.min(stepBytes, total - size)));
+          while (size < total && size - j.size < WRITE_BYTES * 2 && spent() < CHAIN_MS && workLeft(budget) > 6_000);
+          const done = size >= total;
+          const head = done ? await readAt(file, 0, len) : undefined;
+          if (done) await drop();
+          return commit({ ...j, whole: total, size, done, step: j.step + 1 }, head);
         }
       }
 
       const kind = j.plan.kind as keyof typeof FIRST_WINDOW;
       let windowSec = FIRST_WINDOW[kind] / (req.careful ? 4 : 1);
       if (j.plan.kind === "pcm") windowSec = Math.min(windowSec, Math.max(5, (8 * 1024 * 1024) / ((j.plan.rate * j.plan.channels * j.plan.bits) / 8)));
+      if (j.plan.kind === "frames") windowSec = Math.min(windowSec, Math.max(10, (8 * 1024 * 1024) / Math.max(1, copyBytes(a, j.plan, 1))));
       let slowest = 0;
       let written = 0;
       for (;;) {
         const t = Date.now();
         let w: { data: Buffer; job: Job };
         try {
-          w = await nextWindow(path, j, windowSec, runLeft(budget));
+          await staged?.reach(j.startMs / 1000 + j.covered);
+          w = await nextWindow(path, j, windowSec, runLeft(budget), a.probe);
         } catch (err) {
+          if (err instanceof DiarizeError && err.code === "cut" && j.plan.kind === "frames" && !j.size) {
+            const mp3 = mp3Plan(a.probe, room);
+            return commit({ ...j, plan: mp3.kind === "mp3" ? { ...mp3, note: `Le format ${j.plan.label} n’a pas pu être conservé : export en MP3.` } : mp3, step: j.step + 1 });
+          }
           if (!(err instanceof DiarizeError) || err.code !== "slow") throw err;
           if (written) break;
           if (windowSec <= 15 || workLeft(budget) < 6_000) throw slowError();
@@ -741,5 +864,8 @@ export async function previewClip(viewer: string, id: string, startMs: number, b
   const durationMs = (a.samples * 1000) / PEAK_RATE;
   if (!(startMs >= 0 && startMs < durationMs)) throw new DiarizeError("Position hors limites.", 400);
   const len = Math.min(PREVIEW_SECONDS, (durationMs - startMs) / 1000);
-  return withSource(k, s, (path) => encodeMp3(path, { rate: 22050, channels: 1, kbps: 40 }, startMs / 1000, len, runLeft(budget)));
+  return withSource(k, s, async (path, _local, staged) => {
+    await staged?.reach(startMs / 1000, Date.now() + INDEX_MS);
+    return encodeMp3(path, { rate: 22050, channels: 1, kbps: 40 }, startMs / 1000, len, runLeft(budget));
+  });
 }

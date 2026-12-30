@@ -478,6 +478,65 @@ async function main() {
   console.log("ok remaining-time estimate");
 
   {
+    const limits = await import("../src/lib/audio-limits");
+    const slices = await import("../src/lib/slice-store");
+    const long = await import("../src/lib/long-assembly");
+    const { resliceParts } = await import("../src/lib/client-audio-chunk");
+    const { validatePlaudAudioFile } = await import("../src/lib/plaud-audio");
+    assert.ok(limits.MAX_AUDIO_SECONDS >= 12 * 3600 && limits.STAGE_TOTAL_BYTES >= 2 * 1024 ** 3);
+    assert.equal(limits.sizeCap(limits.STAGE_TOTAL_BYTES), "2 Go");
+    assert.equal(limits.sizeCap(128 * 1024 * 1024), "128 Mo");
+    assert.equal(parseVocabulary(Array.from({ length: 300 }, (_, i) => `terme${i}`).join(",")).length, 200);
+    assert.equal(parseVocabulary("x".repeat(150))[0]!.length, 100);
+    for (const [name, type] of [["a.wma", "audio/x-ms-wma"], ["a.mkv", "video/x-matroska"], ["a.webm", "video/webm"], ["a.mov", "video/quicktime"]]) {
+      assert.ok((await validatePlaudAudioFile(new File([new Uint8Array(200)], name!, { type }))).ok, name);
+    }
+
+    // Large files are sliced as they are sent.
+    const bytes = new Uint8Array(500_000).map((_, i) => i % 253);
+    const lazy = slices.slicesOfBlob(new Blob([bytes]), CLIENT_UPLOAD_BYTES);
+    assert.deepEqual(lazy.map((p) => p.size), [CLIENT_UPLOAD_BYTES, CLIENT_UPLOAD_BYTES, 500_000 - 2 * CLIENT_UPLOAD_BYTES]);
+    const sent: Uint8Array[] = [];
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = init!.body as FormData;
+      if (form.get("phase") === "stage") sent[Number(form.get("chunkIndex"))] = new Uint8Array(await (form.get("audio") as Blob).arrayBuffer());
+      if (form.get("phase") === "run") return Response.json({ error: "Arrêt.", retryable: false }, { status: 422 });
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+    await assert.rejects(diarizeServerMp3Parts({ parts: await resliceParts(lazy, 96 * 1024), title: "t", engine: "openai" }), /Arrêt/);
+    globalThis.fetch = realFetch;
+    assert.equal(sent.length, 6);
+    assert.ok(Buffer.concat(sent).equals(bytes));
+
+    // Many hours keep one label per voice and every word.
+    const prints = [0, 1, 2].map((k) => Array.from({ length: 16 }, (_, i) => (i % 3 === k ? 0.4 : 0)));
+    const hours: Piece[] = [];
+    for (let i = 0; i < 300; i++) {
+      const order = [i % 3, (i + 1) % 3];
+      hours.push({
+        offset: i * 40,
+        length: 42,
+        raw: order.map((k, j) => ({ speaker: `0_${i}:${j}`, text: `voix${k} mot${i}x${j}`, start: 5 + j * 15, end: 15 + j * 15, wordTimes: [5 + j * 15, 9 + j * 15, 10 + j * 15, 15 + j * 15] })),
+        voices: Object.fromEntries(order.map((k, j) => [`0_${i}:${j}`, { vec: prints[k]! }])),
+      });
+    }
+    for (const count of [undefined, 3]) {
+      const out = long.assemblePieces(hours, count);
+      assert.equal(out.length, 600);
+      const who = new Map<string, Set<string>>();
+      for (const s of out) (who.get(s.text.split(" ")[0]!) ?? who.set(s.text.split(" ")[0]!, new Set()).get(s.text.split(" ")[0]!)!).add(s.speaker);
+      assert.ok([...who.values()].every((v) => v.size === 1));
+      assert.equal(new Set(out.map((s) => s.speaker)).size, 3);
+    }
+    assert.equal(new Set(long.assemblePieces(hours, 2).map((s) => s.speaker)).size, 2);
+    assert.deepEqual(long.assemblePieces(hours.slice(0, 20)), assemblePieces(hours.slice(0, 20)));
+    const many = buildDiarizationResult({ title: "t", method: "m", raw: Array.from({ length: 3000 }, (_, i) => ({ speaker: i === 1000 ? "S2" : "S1", text: "mot.", start: i * 0.5, end: i === 1000 ? 510 : i * 0.5 + 0.4 })) });
+    assert.equal(many.segments.filter((s) => s.overlap).length, 20);
+    assert.ok(resultToTurns(many).length > 3);
+    console.log("ok raised limits, lazy slices and assembly of many hours");
+  }
+
+  {
     const cut = await import("../src/lib/cut-plan");
     const { CutSession } = await import("../src/lib/cut-client");
     const { zipFiles } = await import("../src/lib/zip-store");

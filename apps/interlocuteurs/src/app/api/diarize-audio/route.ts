@@ -45,7 +45,7 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 /** Route-level mirrors of the pipeline caps. */
-const MAX_AUDIO_PARTS = 2048;
+const MAX_AUDIO_PARTS = 32768;
 const MAX_STAGE_PART_BYTES = 512 * 1024;
 const MAX_SUB_SPLIT = 4;
 /** Below this, too little of the budget is left to start transcribing. */

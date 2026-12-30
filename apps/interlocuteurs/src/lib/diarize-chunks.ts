@@ -12,8 +12,10 @@ import {
   DIARIZE_STAGGER_MS,
   MIN_UPLOAD_BYTES,
   REQUEST_BUDGET_MS,
+  SESSION_AUDIO_SECONDS,
   UPLOAD_PARALLEL,
   UPLOAD_PARALLEL_WEBKIT,
+  WHOLE_COPY_BYTES,
 } from "./audio-limits";
 import {
   prepareClientWhisperParts,
@@ -29,7 +31,9 @@ import type { ImportOptions } from "./import-options";
 import type { Voice } from "./link-speakers";
 import { guessAudioSeconds, ImportEta, SEED_PARTS } from "./import-eta";
 import { stitchPieces, type Piece } from "./stitch";
-import { assemblePieces, type VoiceWindow } from "./turn-refinement";
+import { assemblePieces } from "./long-assembly";
+import { dropSlices, loadSlice } from "./slice-store";
+import type { VoiceWindow } from "./turn-refinement";
 import { backoff, isDocumentHidden, isRetryableStatus, isTransientNetworkError } from "./transient-network";
 
 export type DiarizeEngine = "precision" | "openai";
@@ -38,6 +42,8 @@ export type GatewayParts = ClientChunkResult;
 const STAGE_TIMEOUT_MS = 45_000;
 const RUN_TIMEOUT_MS = 50_000;
 const PART_TIMEOUT_MS = 50_000;
+/** Attempts per request in a long import, where giving up loses hours of work. */
+const LONG_ATTEMPTS = 12;
 
 type ApiResponse = {
   ok?: boolean;
@@ -200,12 +206,13 @@ async function post(
   onProgress?: (msg: string) => void,
   opts: {
     maxAttempts?: number;
+    long?: boolean;
     stopOn?: (err: unknown, attempt: number) => boolean;
     onRetry?: (err: unknown) => void;
     signal?: AbortSignal;
   } = {},
 ): Promise<ApiResponse> {
-  const maxAttempts = opts.maxAttempts ?? 6;
+  const maxAttempts = opts.long ? LONG_ATTEMPTS : (opts.maxAttempts ?? 6);
   for (let attempt = 1; ; attempt++) {
     if (opts.signal?.aborted) throw new DOMException("Import arrêté.", "AbortError");
     try {
@@ -213,7 +220,7 @@ async function post(
     } catch (err) {
       if (opts.signal?.aborted) throw err;
       // Rate limits reset per minute, so wait those out longer.
-      const limit = statusOf(err) === 429 ? Math.max(maxAttempts, 10) : maxAttempts;
+      const limit = statusOf(err) === 429 ? Math.max(maxAttempts + (opts.long ? 8 : 0), 10) : maxAttempts;
       if (!retryable(err) || attempt >= limit || opts.stopOn?.(err, attempt)) {
         throw tagFailure(err, fields, attempt);
       }
@@ -282,9 +289,11 @@ export async function diarizeServerMp3Parts(opts: {
   const hints = { ...(speakerCount ? { speakerCount } : {}), ...(vocabulary ? { vocabulary } : {}) };
   const uploadParallel = isAppleWebKit() ? UPLOAD_PARALLEL_WEBKIT : UPLOAD_PARALLEL;
   let uploadLanes = uploadParallel;
-  const stage = (i: number) =>
-    post({ ...base(), phase: "stage", chunkIndex: i, chunkTotal: total }, opts.parts[i]!, STAGE_TIMEOUT_MS, progress, {
+  const heavy = opts.parts.reduce((n, p) => n + p.size, 0) > WHOLE_COPY_BYTES;
+  const stage = async (i: number) =>
+    post({ ...base(), phase: "stage", chunkIndex: i, chunkTotal: total }, await loadSlice(opts.parts[i]!), STAGE_TIMEOUT_MS, progress, {
       signal,
+      long: heavy,
       // An unsteady connection carries on one slice at a time.
       onRetry: () => (uploadLanes = 1),
     });
@@ -325,7 +334,7 @@ export async function diarizeServerMp3Parts(opts: {
           total === 1 ? opts.parts[0]! : null,
           RUN_TIMEOUT_MS,
           progress,
-          { maxAttempts: 4, signal },
+          { maxAttempts: heavy ? 8 : 4, signal },
         );
       } catch (err) {
         const missing = err instanceof ApiError ? err.code?.match(/^missing:(\d+)$/) : null;
@@ -345,7 +354,7 @@ export async function diarizeServerMp3Parts(opts: {
         null,
         RUN_TIMEOUT_MS,
         progress,
-        { maxAttempts: 4, signal },
+        { maxAttempts: heavy || (prepared.preparedSec ?? 0) > SESSION_AUDIO_SECONDS ? 8 : 4, signal },
       );
       if (!prepared.prepared && prepared.prepareStep === step) break;
     }
@@ -364,6 +373,7 @@ export async function diarizeServerMp3Parts(opts: {
 
     progress(`Diarisation 0/${partCount}…`);
     const durationSec = prepared.durationSec ?? 0;
+    const long = durationSec > SESSION_AUDIO_SECONDS;
     const starts = prepared.partStartsSec ?? [0];
     let busyMs = 0;
     let calls = 0;
@@ -408,12 +418,12 @@ export async function diarizeServerMp3Parts(opts: {
       let data: ApiResponse;
       try {
         try {
-          data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, onRetry, signal });
+          data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, onRetry, signal, long });
         } catch (err) {
           if (!(err instanceof ApiError && err.code === "fallback")) throw err;
           engine = "openai";
           progress("Précision indisponible — diarisation OpenAI (secours)…");
-          data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, onRetry, signal });
+          data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, onRetry, signal, long });
         }
       } catch (err) {
         if (signal.aborted || !cutByHost(err)) throw err;
@@ -446,6 +456,10 @@ export async function diarizeServerMp3Parts(opts: {
       onFailure: () => stop.abort(),
     });
 
+    if (long) {
+      progress("Assemblage des voix…");
+      await new Promise((r) => setTimeout(r, 50));
+    }
     const raw = assemblePieces(pieces, speakerCount);
     if (!raw.length) {
       throw new Error(
@@ -477,7 +491,7 @@ export async function diarizePartsParallel(opts: {
   let parts = opts.gateway.parts;
   for (const size of [CHUNK_RETRY_BYTES, MIN_UPLOAD_BYTES, 0]) {
     try {
-      return await diarizeServerMp3Parts({
+      const out = await diarizeServerMp3Parts({
         parts,
         title: opts.title,
         engine: opts.engine,
@@ -487,8 +501,14 @@ export async function diarizePartsParallel(opts: {
         originalName: opts.gateway.uploadName,
         originalMime: opts.gateway.uploadMime,
       });
+      void dropSlices(parts);
+      return out;
     } catch (err) {
-      if (statusOf(err) !== 413 || !size) throw err;
+      if (statusOf(err) !== 413 || !size) {
+        // After a lost session the same slices are sent again.
+        if (!isAuthSessionError(err)) void dropSlices(parts);
+        throw err;
+      }
       opts.onRemaining?.(null);
       opts.onProgress?.("Envoi refusé (413) — nouvel essai avec des morceaux plus petits…");
       parts = await resliceParts(parts, size);

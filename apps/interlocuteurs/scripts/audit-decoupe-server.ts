@@ -5,10 +5,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ADPCM_HEADER_BYTES, decodeAdpcm, readAdpcmHeader } from "../src/lib/adpcm";
-import { CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES } from "../src/lib/audio-limits";
+import { CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES, MAX_AUDIO_SECONDS } from "../src/lib/audio-limits";
 import { planFor } from "../src/lib/cut-ffmpeg";
-import { CUT_MOBILE_EXPORT_BYTES, CUT_READ_BYTES, decodeFrame, type CutProgress, type CutSourceInfo } from "../src/lib/cut-plan";
+import { CUT_DESKTOP_EXPORT_BYTES, CUT_MAX_OUTPUT_BYTES, CUT_MOBILE_EXPORT_BYTES, CUT_READ_BYTES, decodeFrame, type CutProgress, type CutSourceInfo } from "../src/lib/cut-plan";
 import { bundledFfmpegPath } from "../src/lib/ffmpeg-normalize";
+import { setWholeCopyLimit } from "../src/lib/staged-source";
 
 const ff = bundledFfmpegPath();
 
@@ -140,11 +141,16 @@ export async function auditDecoupeServer() {
     const fitted = await cut(uploadId, 0, 20_000, "wav", 0, { spanMs: 400_000, maxBytes: 16 * 1024 * 1024 });
     assert.ok(fitted.note && (fitted.size / 20) * 400 <= 16 * 1024 * 1024);
     const stereo = { container: "mov", codec: "aac", rate: 48000, channels: 2, bits: 32, kbps: 256, guessSec: 7200 };
-    const fit = { seconds: 7200, bytes: CUT_MOBILE_EXPORT_BYTES };
+    const fit = { seconds: MAX_AUDIO_SECONDS, bytes: CUT_MOBILE_EXPORT_BYTES };
     const mp3 = planFor("mp3", stereo, "a.m4a", 600, fit);
-    assert.ok(mp3.kind === "mp3" && (mp3.kbps * 125 * 7200) <= fit.bytes);
-    const wav = planFor("wav", stereo, "a.m4a", 600, fit);
+    assert.ok(mp3.kind === "mp3" && (mp3.kbps * 125 * fit.seconds) <= fit.bytes);
+    const wav = planFor("wav", stereo, "a.m4a", 600, { ...fit, seconds: 7200 });
     assert.ok(wav.kind === "pcm" && wav.rate * wav.channels * 2 * 7200 <= fit.bytes);
+    const endless = planFor("wav", stereo, "a.m4a", MAX_AUDIO_SECONDS, fit);
+    assert.ok(endless.kind === "mp3" && endless.note && endless.kbps * 125 * fit.seconds <= fit.bytes);
+    // An hour of stereo WAV now leaves a computer at full quality.
+    const hour = planFor("wav", stereo, "a.m4a", 3600, { seconds: 3600, bytes: CUT_DESKTOP_EXPORT_BYTES });
+    assert.ok(hour.kind === "pcm" && !hour.note && 3600 * hour.rate * hour.channels * 2 <= CUT_MAX_OUTPUT_BYTES);
 
     assert.equal((await call({ phase: "cut", uploadId, cutId: "piece_bad_1", startMs: 5000, endMs: 4000, format: "mp3" })).status, 400);
     assert.equal((await call({ phase: "cut", uploadId, cutId: "piece_bad_1", startMs: 0, endMs: 4000, format: "exe" })).status, 400);
@@ -163,9 +169,45 @@ export async function auditDecoupeServer() {
 
     assert.equal((await open(Buffer.from("not audio at all ".repeat(100)), "x.mp3")).r.status, 422);
     assert.equal((await open(Buffer.from("ffconcat version 1.0\nfile '/etc/hostname'\n"), "x.mp3")).r.status, 422);
-    // A FLAC header announcing three hours is refused before decoding.
+    // Large files are read in place and large pieces are built in windows.
+    setWholeCopyLimit(0);
+    try {
+      assert.equal((await open(Buffer.from("ffconcat version 1.0\nfile 'http://127.0.0.1/'\n"), "x.mp3")).r.status, 422);
+      const big: [string, string[], string, string][] = [
+        ["g.mp3", ["-b:a", "32k"], "mp3", "mp3"],
+        ["g.m4a", ["-c:a", "aac", "-b:a", "32k"], "m4a", "aac"],
+        ["g.aac", ["-c:a", "aac", "-b:a", "32k"], "m4a", "aac"],
+        ["g.flac", ["-ar", "8000"], "flac", "flac"],
+        ["g.aiff", ["-ar", "8000"], "aiff", "wav"],
+        ["g.ogg", ["-c:a", "libvorbis"], "ogg", "mp3"],
+      ];
+      for (const [name, args, whole, windowed] of big) {
+        store.setOnePassBytes(undefined);
+        const g = await open(make(name, args, 700), name);
+        assert.equal(g.r.status, 200, `${name} ${JSON.stringify(g.r.json)}`);
+        near(g.info.durationMs / 1000, 700, 0.5, name);
+        const pk = (await call({ phase: "peaks", uploadId: g.uploadId, offset: 0 })).body;
+        assert.ok(pk[650 * g.info.peaksPerSec]! > 2 * pk[320 * g.info.peaksPerSec]!, `${name} waveform in place`);
+        const small = await cut(g.uploadId, 400_000, 420_000, "original");
+        assert.equal(small.ext, whole, name);
+        near(seconds(small.bytes, whole), 20, 0.3, `${name} in place`);
+        near(seconds((await cut(g.uploadId, 400_000, 430_000, "wav")).bytes, "wav"), 30, 0.05, `${name} wav in place`);
+        near(seconds((await call({ phase: "preview", uploadId: g.uploadId, startMs: 500_000 })).body, "mp3"), 36, 0.2, `${name} preview in place`);
+        store.setOnePassBytes(1);
+        const out = await cut(g.uploadId, 20_000, name.endsWith("ogg") ? 80_000 : 680_000, "original", 1);
+        assert.equal(out.ext, windowed, name);
+        near(seconds(out.bytes, windowed), name.endsWith("ogg") ? 60 : 660, 1, `${name} in windows`);
+        await call({ phase: "done", uploadId: g.uploadId });
+        console.log(`ok decoupe ${name} read in place → ${windowed}`);
+      }
+    } finally {
+      setWholeCopyLimit(undefined);
+      store.setOnePassBytes(undefined);
+    }
+
+    // A FLAC header announcing more than the limit is refused before decoding.
     const long = Buffer.from(make("h.flac", [], 2));
-    long.writeUInt32BE(3 * 3600 * 22050, 22);
+    long.writeUInt32BE(MAX_AUDIO_SECONDS * 22050 + 3600 * 22050, 22);
     const refused = (await open(long, "h.flac")).r;
     assert.equal(refused.status, 422);
     assert.match(refused.json.error, /trop long/);

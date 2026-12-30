@@ -20,6 +20,12 @@ const EXT_MIME: Record<string, string> = {
   aif: "audio/aiff",
   amr: "audio/amr",
   "3gp": "audio/3gpp",
+  wma: "audio/x-ms-wma",
+  oga: "audio/ogg",
+  mka: "audio/x-matroska",
+  mkv: "video/x-matroska",
+  mov: "video/quicktime",
+  m4b: "audio/mp4",
 };
 
 const KNOWN_EXT = Object.keys(EXT_MIME).join("|");
@@ -171,7 +177,7 @@ export function isAcceptableAudioPick(file: File): boolean {
   const t = (file.type || "").toLowerCase().split(";")[0]?.trim() ?? "";
   if (isWavNameOrMime(name, t)) return true;
   if (t.startsWith("audio/")) return true;
-  if (t === "video/mp4" || t === "video/quicktime") return true;
+  if (t === "video/mp4" || t === "video/quicktime" || t === "video/webm" || t === "video/x-matroska") return true;
   if (t.startsWith("image/") || t.startsWith("text/") || t.includes("pdf") || t.includes("zip")) {
     return false;
   }

@@ -52,7 +52,7 @@ const PLAUD_NAME_HINT =
   /plaud|note\s*pro|enregistrement|recording|rec[_-]?\d|session|seance|séance/i;
 
 const AUDIO_EXT_RE =
-  /\.(wa(?:v|ve)|mp3|mpeg|m4a|mp4|aac|alac|flac|ogg|opus|webm|caf|aiff?|amr|3gp)$/i;
+  /\.(wa(?:v|ve)|mp3|mpeg|m4a|mp4|aac|alac|flac|ogg|opus|webm|caf|aiff?|amr|3gp|wma|oga|mka|mkv|mov|m4b)$/i;
 
 /** ID3v2 or MPEG frame sync. */
 export function isMp3Header(bytes: ArrayBuffer | Uint8Array): boolean {
@@ -256,6 +256,8 @@ export const PLAUD_FILE_ACCEPT = [
   "audio/x-caf",
   "audio/aiff",
   "video/mp4",
+  "video/webm",
+  "video/quicktime",
   ".wav",
   ".wave",
   ".mp3",
@@ -272,4 +274,10 @@ export const PLAUD_FILE_ACCEPT = [
   ".aif",
   ".amr",
   ".3gp",
+  ".wma",
+  ".oga",
+  ".mka",
+  ".mkv",
+  ".mov",
+  ".m4b",
 ].join(",");

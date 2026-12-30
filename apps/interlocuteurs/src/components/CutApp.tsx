@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { isAuthSessionError, reopenPrivateAppSession } from "../lib/api-fetch";
 import { attachSniffedMetaToPickedFile } from "../lib/audio-file";
+import { MAX_AUDIO_SECONDS, sizeCap, STAGE_TOTAL_BYTES, UPLOAD_MAX_BYTES } from "../lib/audio-limits";
 import { CutSession, exportBudget, type CutFile, type Progress } from "../lib/cut-client";
 import { detectSurface, handOffPiece, type ImportSurface } from "../lib/cut-handoff";
 import {
@@ -13,6 +14,7 @@ import {
   cutRefusal,
   fileBase,
   formatTime,
+  LIST_PAGE,
   parseTime,
   pieceName,
   piecesOf,
@@ -28,8 +30,6 @@ import { zipFiles } from "../lib/zip-store";
 import { clampView, CutWaveform, MIN_SPAN_MS, type TapMode, type View } from "./CutWaveform";
 import "./decoupe.css";
 
-const ACCEPT = `${PLAUD_FILE_ACCEPT},.wma,.oga,.mka,.mkv,.mov,video/webm,video/quicktime`;
-const EXTRA = /\.(wma|oga|mka|mkv|mov|webm)$/i;
 
 type Loaded = { session: CutSession; file: File; note: string | null };
 type Busy = { message: string; share: number | null };
@@ -39,7 +39,8 @@ type Saved = { loaded: Loaded; cuts: number[]; format: CutFormat; surface: Impor
 /** Survives a trip to an import page, so the cuts are still there on return. */
 let kept: Saved | null = null;
 
-const sizeLabel = (n: number) => (n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} Ko` : `${(n / (1024 * 1024)).toFixed(1).replace(".", ",")} Mo`);
+const sizeLabel = (n: number) =>
+  n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} Ko` : n < 1024 ** 3 ? `${(n / (1024 * 1024)).toFixed(1).replace(".", ",")} Mo` : `${(n / 1024 ** 3).toFixed(2).replace(".", ",")} Go`;
 const pieceKey = (p: Piece, f: CutFormat) => `${p.startMs}-${p.endMs}-${f}`;
 
 function messageOf(err: unknown): string {
@@ -66,6 +67,18 @@ function Bar({ busy, onCancel }: { busy: Busy; onCancel: () => void }) {
       <div className={`cut-bar${busy.share === null ? " is-idle" : ""}`} aria-hidden>
         <span style={busy.share === null ? undefined : { width: `${Math.max(3, busy.share * 100)}%` }} />
       </div>
+    </div>
+  );
+}
+
+/** Moves through a long list one page at a time. */
+function Pager({ page, total, what, onPage }: { page: number; total: number; what: string; onPage: (p: number) => void }) {
+  if (total <= LIST_PAGE) return null;
+  return (
+    <div className="cut-pager">
+      <button type="button" className="cut-btn cut-icon" aria-label={`Page précédente (${what})`} disabled={page === 0} onClick={() => onPage(page - 1)}>‹</button>
+      <span>{page * LIST_PAGE + 1}–{Math.min(total, (page + 1) * LIST_PAGE)} sur {total}</span>
+      <button type="button" className="cut-btn cut-icon" aria-label={`Page suivante (${what})`} disabled={(page + 1) * LIST_PAGE >= total} onClick={() => onPage(page + 1)}>›</button>
     </div>
   );
 }
@@ -127,9 +140,12 @@ export function CutApp() {
   const readyRef = useRef<Record<string, Ready>>({});
   const [note, setNote] = useState<string | null>(null);
   const [over, setOver] = useState(false);
+  const [pageAt, setPageAt] = useState(0);
 
   const duration = loaded?.session.info.durationMs ?? 0;
   const pieces = useMemo(() => (duration ? piecesOf(cuts, duration) : []), [cuts, duration]);
+  const page = Math.min(pageAt, Math.max(0, Math.ceil(pieces.length / LIST_PAGE) - 1));
+  const from = page * LIST_PAGE;
 
   const setCuts = useCallback((next: number[]) => {
     cutsRef.current = next;
@@ -150,6 +166,7 @@ export function CutApp() {
       setCuts(c);
       setUndo(null);
       setSelected(null);
+      setPageAt(0);
       setView({ start: 0, span: d });
       setTimeMs(0);
       setHint(null);
@@ -231,7 +248,7 @@ export function CutApp() {
     void task("Lecture du fichier…", async (progress, signal) => {
       const file = await attachSniffedMetaToPickedFile(picked);
       const check = await validatePlaudAudioFile(file);
-      if (!check.ok && !EXTRA.test(file.name)) throw new Error(check.detail ? `${check.error} ${check.detail}` : check.error);
+      if (!check.ok) throw new Error(check.detail ? `${check.error} ${check.detail}` : check.error);
       const { session, note } = await CutSession.open(file, file.name, progress, signal);
       loaded?.session.close();
       forget();
@@ -241,6 +258,11 @@ export function CutApp() {
   }
 
   /* ----- Cut points ----- */
+
+  const select = (i: number) => {
+    setSelected(i);
+    if (i >= 0) setPageAt(Math.floor(i / LIST_PAGE));
+  };
 
   const add = (ms: number): number => {
     const cur = cutsRef.current;
@@ -252,7 +274,7 @@ export function CutApp() {
     const next = addCut(cur, ms);
     setCuts(next);
     const i = next.indexOf(Math.round(ms));
-    setSelected(i);
+    select(i);
     setHint(null);
     return i;
   };
@@ -273,7 +295,7 @@ export function CutApp() {
     }
     const next = addCut(cur.filter((_, k) => k !== i), ms);
     setCuts(next);
-    setSelected(next.indexOf(Math.round(ms)));
+    select(next.indexOf(Math.round(ms)));
     setHint(null);
     return true;
   };
@@ -289,6 +311,7 @@ export function CutApp() {
     setUndo(cutsRef.current.length ? cutsRef.current : null);
     setCuts(r.cuts);
     setSelected(null);
+    setPageAt(0);
     setHint(null);
   };
 
@@ -434,7 +457,7 @@ export function CutApp() {
           id="cut-file"
           className="file-input"
           type="file"
-          accept={ACCEPT}
+          accept={PLAUD_FILE_ACCEPT}
           aria-label="Fichier audio à découper"
           disabled={Boolean(busy)}
           data-testid="cut-file"
@@ -470,7 +493,7 @@ export function CutApp() {
               }}
             >
               {picker("Choisir un fichier audio", true)}
-              <p>MP3, WAV, M4A, AAC, OGG, Opus, FLAC, WEBM, AIFF… Jusqu’à 2 h et 128 Mo (1 Go pour un WAV).</p>
+              <p>MP3, WAV, M4A, AAC, OGG, Opus, FLAC, WEBM, AIFF… Jusqu’à {MAX_AUDIO_SECONDS / 3600} h et {sizeCap(STAGE_TOTAL_BYTES)} ({sizeCap(UPLOAD_MAX_BYTES)} pour un WAV).</p>
             </div>
             {status}
           </section>
@@ -515,7 +538,7 @@ export function CutApp() {
                 onSeek={seek}
                 onAdd={add}
                 onMove={move}
-                onSelect={setSelected}
+                onSelect={select}
                 onRemove={remove}
               />
 
@@ -595,8 +618,11 @@ export function CutApp() {
 
                 {cuts.length ? (
                   <>
+                    <Pager page={page} total={pieces.length} what="coupes" onPage={setPageAt} />
                     <ol className="cut-list">
-                      {cuts.map((c, i) => (
+                      {cuts.slice(from, from + LIST_PAGE).map((c, row) => {
+                        const i = from + row;
+                        return (
                         <li key={i} className={i === selected ? "is-on" : ""} onFocus={() => setSelected(i)}>
                           <button type="button" className="cut-num" aria-label={`Écouter avant la coupe ${i + 1}`} onClick={() => { setSelected(i); jump(c - 2000); }}>{i + 1}</button>
                           <TimeField ms={c} label={`Temps de la coupe ${i + 1}`} disabled={locked} onCommit={(v) => retype(i, v)} />
@@ -604,7 +630,8 @@ export function CutApp() {
                           <button type="button" className="cut-btn cut-icon" aria-label={`Coupe ${i + 1} : 0,5 s plus tard`} disabled={locked} onClick={() => move(i, c + 500)}>+</button>
                           <button type="button" className="cut-btn cut-icon cut-del" aria-label={`Supprimer la coupe ${i + 1}`} disabled={locked} onClick={() => remove(i)}>✕</button>
                         </li>
-                      ))}
+                        );
+                      })}
                     </ol>
                     {hintAt === "list" ? warning : null}
                     <button type="button" className="cut-link" disabled={locked} onClick={() => replace({ cuts: [] })}>Effacer toutes les coupes</button>
@@ -646,8 +673,9 @@ export function CutApp() {
                 </div>
                 {statusAt === "all" ? status : null}
                 {note ? <p className="cut-note">{note}</p> : null}
+                <Pager page={page} total={pieces.length} what="morceaux" onPage={setPageAt} />
                 <ol className="cut-pieces">
-                  {pieces.map((p) => {
+                  {pieces.slice(from, from + LIST_PAGE).map((p) => {
                     const r = ready[`${pieceKey(p, format)}-${p.index}`];
                     return (
                       <li key={p.index} data-testid="cut-piece">
@@ -679,6 +707,7 @@ export function CutApp() {
                     );
                   })}
                 </ol>
+                <Pager page={page} total={pieces.length} what="morceaux" onPage={setPageAt} />
               </section>
             </div>
           </>

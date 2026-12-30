@@ -3,9 +3,9 @@
 export type ImportOptions = { speakerCount?: number; vocabulary?: string[] };
 
 export const MAX_SPEAKER_COUNT = 10;
-export const MAX_VOCABULARY_CHARS = 400;
-const MAX_TERMS = 30;
-const MAX_TERM_CHARS = 50;
+export const MAX_VOCABULARY_CHARS = 4000;
+const MAX_TERMS = 200;
+const MAX_TERM_CHARS = 100;
 
 export function parseSpeakerCount(value: string | number | undefined | null): number | undefined {
   const n = Number(String(value ?? "").trim());

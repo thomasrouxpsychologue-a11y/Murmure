@@ -65,7 +65,7 @@ function parseSegment(v: unknown): DiarizationSegment {
     speakerId: text(v.speakerId, 200),
     start: num(v.start),
     end: num(v.end),
-    text: text(v.text, 200_000),
+    text: text(v.text, 2_000_000),
   };
   if (v.confidence !== undefined) seg.confidence = num(v.confidence);
   if (typeof v.shortTurn === "boolean") seg.shortTurn = v.shortTurn;
@@ -77,7 +77,7 @@ export function parseHistoryEntry(id: string, raw: unknown): HistoryEntry {
   if (!isRecord(raw) || !isRecord(raw.result)) throw invalid();
   const r = raw.result;
   if (!Array.isArray(r.speakers) || !Array.isArray(r.segments)) throw invalid();
-  if (r.speakers.length > 20_000 || r.segments.length > 200_000) throw invalid();
+  if (r.speakers.length > 20_000 || r.segments.length > 500_000) throw invalid();
   const createdAt = text(r.createdAt, 64);
   if (Number.isNaN(Date.parse(createdAt))) throw invalid();
   const result: DiarizationResult = {

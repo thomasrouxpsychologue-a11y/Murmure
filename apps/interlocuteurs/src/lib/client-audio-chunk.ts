@@ -1,5 +1,5 @@
 import { ADPCM_HEADER_BYTES, AdpcmEncoder, adpcmBytesFor, adpcmWavHeader } from "./adpcm";
-import { sniffAudioExt } from "./audio-file";
+import { isAppleWebKit, sniffAudioExt } from "./audio-file";
 import {
   CLIENT_UPLOAD_BYTES,
   GATEWAY_MAX_BYTES,
@@ -8,11 +8,17 @@ import {
   PCM_RATE,
   MIN_UPLOAD_BYTES,
   PCM_BYTES_PER_SEC,
+  sizeCap,
   STAGE_TOTAL_BYTES,
+  WHOLE_COPY_BYTES,
 } from "./audio-limits";
+import { openSpool, resliceLazy, slicesOfBlob, type Spool } from "./slice-store";
 import { canReduceWav, parseWavInfo, Pcm16kReducer, wavHeader16k } from "./wav-split";
 
-export { CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES, UPLOAD_MAX_BYTES } from "./audio-limits";
+export { CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES, sizeCap, UPLOAD_MAX_BYTES } from "./audio-limits";
+
+/** Most a device keeps in memory when it has no storage for a large file. */
+const MEMORY_FALLBACK_BYTES = 256 * 1024 * 1024;
 
 export type ClientChunkProgress = (info: { index: number; total: number }) => void;
 
@@ -42,8 +48,43 @@ const yieldToUi = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 function assertStagedSize(size: number) {
   if (size > STAGE_TOTAL_BYTES) {
     throw new Error(
-      `Fichier trop volumineux (${Math.round(size / (1024 * 1024))} Mo, max ${STAGE_TOTAL_BYTES / (1024 * 1024)} Mo). Exportez en MP3 ou découpez l’enregistrement.`,
+      `Fichier trop volumineux (${Math.round(size / (1024 * 1024))} Mo, max ${sizeCap(STAGE_TOTAL_BYTES)}). Exportez en MP3 ou découpez l’enregistrement.`,
     );
+  }
+}
+
+/** Storage for a large file on Safari, or null to keep it in memory. */
+async function spoolFor(size: number): Promise<Spool | null> {
+  if (size <= WHOLE_COPY_BYTES || !isAppleWebKit()) return null;
+  try {
+    return await openSpool(size);
+  } catch {
+    return noSpool(size);
+  }
+}
+
+function noSpool(size: number): null {
+  if (size <= MEMORY_FALLBACK_BYTES) return null;
+  throw new Error(`Pas assez d’espace libre sur cet appareil pour préparer ce fichier (${Math.round(size / (1024 * 1024))} Mo). Libérez de l’espace ou découpez l’enregistrement.`);
+}
+
+async function spoolBlob(blob: Blob, budget: number, onProgress?: ClientChunkProgress): Promise<File[] | null> {
+  const spool = await spoolFor(blob.size);
+  if (!spool) return null;
+  const total = Math.ceil(blob.size / budget);
+  try {
+    for (let off = 0; off < blob.size; off += 1024 * 1024) {
+      const end = Math.min(blob.size, off + 1024 * 1024);
+      const bytes = new Uint8Array(await blob.slice(off, end).arrayBuffer());
+      if (bytes.length !== end - off) throw new RangeError("Lecture du fichier interrompue. Réimportez-le depuis Fichiers.");
+      await spool.write(bytes);
+      onProgress?.({ index: Math.min(total, Math.ceil(end / budget)), total });
+    }
+    return await spool.slices(budget);
+  } catch (err) {
+    await spool.drop().catch(() => undefined);
+    if (err instanceof RangeError || (err instanceof DOMException && /^Not(Readable|Found)Error$/.test(err.name))) throw err;
+    return noSpool(blob.size);
   }
 }
 
@@ -54,6 +95,13 @@ async function splitOpaqueForServerReassemblyFromBlob(
   onProgress?: ClientChunkProgress,
 ): Promise<File[]> {
   assertStagedSize(blob.size);
+  if (blob.size > WHOLE_COPY_BYTES) {
+    const lazy = isAppleWebKit() ? await spoolBlob(blob, budget, onProgress) : slicesOfBlob(blob, budget);
+    if (lazy) {
+      onProgress?.({ index: lazy.length, total: lazy.length });
+      return lazy;
+    }
+  }
   const parts: File[] = [];
   const total = Math.max(1, Math.ceil(blob.size / budget));
   for (let off = 0; off < blob.size; off += budget) {
@@ -69,10 +117,42 @@ async function splitOpaqueForServerReassemblyFromBlob(
   return parts;
 }
 
+/** The same reduction as below, written to the device's storage. */
+async function reduceToSpool(
+  blob: Blob,
+  info: NonNullable<ReturnType<typeof parseWavInfo>>,
+  frames: number,
+  budget: number,
+  target: boolean,
+  spool: Spool,
+  total: number,
+  onProgress?: ClientChunkProgress,
+): Promise<File[]> {
+  const reducer = new Pcm16kReducer(info);
+  const encoder = new AdpcmEncoder();
+  await spool.write(new Uint8Array(ADPCM_HEADER_BYTES));
+  let written = ADPCM_HEADER_BYTES;
+  const window = Math.max(1, Math.floor((1024 * 1024) / info.blockAlign)) * info.blockAlign;
+  const end = info.dataStart + frames * info.blockAlign;
+  for (let off = info.dataStart; off < end; off += window) {
+    const stop = Math.min(end, off + window);
+    const src = new Uint8Array(await blob.slice(off, stop).arrayBuffer());
+    if (src.byteLength !== stop - off) throw new RangeError("Lecture du fichier interrompue. Réimportez-le depuis Fichiers.");
+    const out = encoder.push(target ? src : reducer.push(src));
+    await spool.write(out);
+    written += out.length;
+    onProgress?.({ index: Math.min(total, Math.ceil(written / budget)), total });
+  }
+  await spool.write(encoder.finish());
+  await spool.patch(adpcmWavHeader(encoder.samples));
+  onProgress?.({ index: total, total });
+  return spool.slices(budget);
+}
+
 /**
  * PCM WAV → 16 kHz mono WAV slices, streamed in small windows.
  * Anything longer than one slice is stored as 4-bit ADPCM, which needs a
- * quarter of the uploads and lets two hours fit the staging cap.
+ * quarter of the uploads and lets twelve hours fit the staging cap.
  * Plain JS on the samples: no Web Audio, no full-file decode in memory.
  */
 async function reduceWavToSlices(
@@ -99,6 +179,17 @@ async function reduceWavToSlices(
     : 44 + Math.ceil(seconds * PCM_BYTES_PER_SEC);
   const total = Math.max(1, Math.ceil(estimate / budget));
   assertStagedSize(estimate);
+
+  const spool = await spoolFor(estimate);
+  if (spool) {
+    try {
+      return await reduceToSpool(blob, info, frames, budget, target, spool, total, onProgress);
+    } catch (err) {
+      await spool.drop().catch(() => undefined);
+      if (err instanceof RangeError || (err instanceof DOMException && /^Not(Readable|Found)Error$/.test(err.name))) throw err;
+      noSpool(estimate);
+    }
+  }
 
   const reducer = new Pcm16kReducer(info);
   const encoder = compact ? new AdpcmEncoder() : null;
@@ -177,5 +268,5 @@ export async function prepareClientWhisperParts(
 
 /** Re-slice already prepared parts into smaller ones after a gateway 413. */
 export async function resliceParts(parts: File[], partBytes: number): Promise<File[]> {
-  return splitOpaqueForServerReassemblyFromBlob(new Blob(parts), sliceBudget(partBytes));
+  return resliceLazy(parts, sliceBudget(partBytes)) ?? splitOpaqueForServerReassemblyFromBlob(new Blob(parts), sliceBudget(partBytes));
 }
