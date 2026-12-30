@@ -331,7 +331,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
 
       {entry.demoMode ? (
         <p className="demo-banner" role="status">
-          Mode démo — OPENAI_API_KEY manquante pour Whisper / ChatGPT.
+          Mode démo — OPENAI_API_KEY manquante pour la rédaction ChatGPT.
         </p>
       ) : null}
 

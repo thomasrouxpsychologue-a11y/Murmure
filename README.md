@@ -1,8 +1,8 @@
-# Murmure — résumé clinique
+# Murmure — résumé clinique (texte diarisé)
 
-Application web (téléphone + ordinateur) pour **résumer** une narration : plan → document → journal.
+Application web (téléphone + ordinateur) pour **résumer** une diarisation **texte** : plan → document → journal.
 
-La **diarisation Plaud** vit dans l’app sœur **Interlocuteurs** (`apps/interlocuteurs`).
+**Pas d’audio dans Murmure.** La diarisation Plaud vit dans l’app sœur **Interlocuteurs** (`apps/interlocuteurs`).
 
 ## Deux apps
 
@@ -11,12 +11,22 @@ La **diarisation Plaud** vit dans l’app sœur **Interlocuteurs** (`apps/interl
 | **Interlocuteurs** | Diarisation Plaud → texte | `/mobile`, `/desktop` |
 | **Murmure** | Résumé / compte rendu | `/mobile`, `/desktop` |
 
+## Chaîne produit
+
+1. **Interlocuteurs** — import audio (Plaud…) → diarisation par interlocuteur → export Markdown / handoff
+2. **Murmure** — import / collage / JSON diarisé → choix du plan → rédaction CR → journal
+
 ## Fonctionnalités Murmure
 
 - Recevoir une narration depuis Interlocuteurs (handoff / presse-papiers / JSON Compte)
-- Choisir un plan de compte rendu, rédiger, valider dans le journal
+- Importer un fichier texte (`.md`, `.txt`) ou coller une diarisation
+- Choisir un plan de compte rendu (séance / réunion / dipôle), rédiger, valider dans le journal
 - Persistance IndexedDB (v1 — pas de sync multi-appareil)
-- Import audio optionnel (Whisper) si besoin — préférer Interlocuteurs pour Plaud
+- Export JSON local, export .docx / .md
+
+## HTTP 413 (Payload Too Large)
+
+Sur l’hébergement Cursor, un **413** signifie que la requête dépasse la limite de taille de la passerelle. Historiquement, Murmure le déclenchait en envoyant de l’**audio** (`/api/transcribe`, `/api/diarize-audio`). Ces routes ont été **retirées** : plus d’upload audio, donc plus de 413 « fichier trop lourd » côté Murmure. Les routes texte (`/api/report`, `/api/diarize`) refusent aussi les corps excessifs avec un message clair.
 
 ## Démarrage local
 
@@ -27,19 +37,23 @@ npm run dev
 
 Ouvrir [http://127.0.0.1:3000](http://127.0.0.1:3000) → choisir Téléphone ou Ordinateur.
 
+Sans `OPENAI_API_KEY`, l’app fonctionne en mode démo (squelettes Markdown).
+
 Interlocuteurs en local : `cd apps/interlocuteurs && npm run dev` → port 3010.
 
 ## Secrets (apps publiées Cursor)
 
 | Nom | Rôle |
 |-----|------|
-| `OPENAI_API_KEY` | Whisper / résumé / diarisation Interlocuteurs |
+| `OPENAI_API_KEY` | Rédaction CR + diarisation texte optionnelle |
 
 ## Structure
 
-- `src/app` — Murmure (pages + API résumé / report)
-- `apps/interlocuteurs` — diarisation dédiée
-- `services/interlocuteurs-precision-sidecar` — sidecar GPU optionnel (hors publish)
+- `src/app` — Murmure (pages `/`, `/mobile`, `/desktop` + API report / diarize texte / status / summarize)
+- `src/components` — UI (chooser, import texte, journal, détail)
+- `src/lib` — IndexedDB, OpenAI texte, templates CR, ingest texte
+- `apps/interlocuteurs` — diarisation audio dédiée
+- `cursor/identity.ts` — identité viewer (apps privées / équipe)
 
 ## Licence
 

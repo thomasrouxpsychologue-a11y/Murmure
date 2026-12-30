@@ -46,7 +46,7 @@ export const REPORT_TEMPLATES: Record<ReportKind, ReportTemplate> = {
     ],
     writingHints: [
       "Présents : liste à puces des personnes nommées ou clairement identifiables.",
-      "Sujets abordés : listes développées et complètes (puces ou sous-listes), sans omettre un thème traité dans l’audio.",
+      "Sujets abordés : listes développées et complètes (puces ou sous-listes), sans omettre un thème traité dans le texte.",
       "Discussion : un résumé développé d’environ 750 mots (viser 700–800), fidèle au déroulé, paragraphes fluides — pas une liste sèche.",
       "Décisions : développées et exhaustives ; chaque décision en puce avec le contexte utile (qui / quoi / échéance si dit).",
       "En attentes : uniquement une liste à puces des points en suspens / à suivre.",

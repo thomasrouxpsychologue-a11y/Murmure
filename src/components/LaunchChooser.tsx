@@ -16,9 +16,9 @@ export function LaunchChooser() {
           <p className="brand">Murmure</p>
           <h1 className="headline">Résumé clinique</h1>
           <p className="lede">
-            Une seule chose : partir d’une narration (souvent depuis{" "}
+            Une seule chose : partir d’une diarisation texte (souvent depuis{" "}
             <strong>Interlocuteurs</strong>) et produire un compte rendu.
-            Téléphone et ordinateur — même parcours.
+            Téléphone et ordinateur — même parcours. Pas d’audio ici.
           </p>
 
           <div className="chooser-cards">
@@ -34,8 +34,8 @@ export function LaunchChooser() {
               <span className="chooser-kicker">Ordinateur</span>
               <span className="chooser-title">Résumé bureau</span>
               <span className="chooser-copy">
-                Même flux résumé sur grand écran. Pas de diarisation ici —
-                utilisez Interlocuteurs pour Plaud.
+                Même flux résumé sur grand écran. Import texte uniquement —
+                la diarisation Plaud se fait dans Interlocuteurs.
               </span>
             </Link>
           </div>

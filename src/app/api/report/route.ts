@@ -28,6 +28,18 @@ export async function POST(request: Request) {
     );
   }
 
+  const contentLength = Number(request.headers.get("content-length") || "0");
+  // Soft guard vs hosting gateway 413 (Payload Too Large) on oversized JSON.
+  if (contentLength > 3_500_000) {
+    return NextResponse.json(
+      {
+        error:
+          "Texte trop volumineux (413). Raccourcissez la diarisation avant rédaction.",
+      },
+      { status: 413 },
+    );
+  }
+
   let body: {
     transcript?: string;
     title?: string;
@@ -50,6 +62,16 @@ export async function POST(request: Request) {
     return NextResponse.json(
       { error: "Texte trop court pour un compte rendu." },
       { status: 400 },
+    );
+  }
+
+  if (transcript.length > 400_000) {
+    return NextResponse.json(
+      {
+        error:
+          "Texte trop volumineux (413). Découpez la diarisation ou exportez une version plus courte.",
+      },
+      { status: 413 },
     );
   }
 

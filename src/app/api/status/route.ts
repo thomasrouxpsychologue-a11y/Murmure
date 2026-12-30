@@ -4,16 +4,17 @@ import { hasOpenAiKey } from "../../../lib/openai";
 export const runtime = "nodejs";
 
 /** Bump when shipping UI users must not confuse with cache. */
-const BUILD_ID = "murmure-resume-2026-12-16a";
+const BUILD_ID = "texte-seul-resume-2026-12-20a";
 
 export async function GET() {
   const ready = hasOpenAiKey();
   return NextResponse.json(
     {
-      whisperReady: ready,
+      /** Legacy field — always false: Whisper lives in Interlocuteurs. */
+      whisperReady: false,
       llmReady: ready,
       buildId: BUILD_ID,
-      product: "resume-only",
+      product: "texte-seul",
     },
     { headers: { "cache-control": "private, no-store" } },
   );

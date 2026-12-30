@@ -2,78 +2,54 @@
 
 import { useId, useState } from "react";
 import {
-  blobLooksLikeWav,
-  isAcceptableAudioPick,
-  snapshotPickedAudioFile,
-} from "../lib/audio-file";
+  ingestPlainOrMarkdown,
+  ingestTextFile,
+  isAcceptableTextPick,
+  type IngestedText,
+} from "../lib/text-ingest";
 
 type Props = {
   busy: boolean;
-  onAudio: (
-    blob: Blob,
-    meta: { source: "upload"; fileName?: string },
-  ) => void | Promise<void>;
+  onText: (ingested: IngestedText) => void | Promise<void>;
   onCancelBusy?: () => void;
 };
 
 /**
- * Step 1 only — choose the audio file.
- * Safari iOS: opacity-0 overlay input (no hidden + programmatic click).
- * Desktop: drag-and-drop onto the zone.
- * Always snapshot the File before clearing the input (Safari invalidates it).
+ * Step 1 — import diarization / transcript text only (no audio).
+ * File (.md / .txt / .json Interlocuteurs), paste, or drag-and-drop.
  */
-export function ImportPanel({ busy, onAudio, onCancelBusy }: Props) {
+export function ImportPanel({ busy, onText, onCancelBusy }: Props) {
   const inputId = useId();
+  const pasteId = useId();
   const [error, setError] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
+  const [paste, setPaste] = useState("");
   const [picking, setPicking] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+
+  async function deliver(ingested: IngestedText) {
+    setFileName(ingested.sourceLabel);
+    setError(null);
+    await onText(ingested);
+  }
 
   async function ingestFile(picked: File) {
     setPicking(true);
     setError(null);
-
-    let stable: File;
     try {
-      stable = await snapshotPickedAudioFile(picked);
+      if (!isAcceptableTextPick(picked)) {
+        setError(
+          "Choisissez un fichier texte (.md, .txt) ou JSON Interlocuteurs — pas d’audio.",
+        );
+        return;
+      }
+      const ingested = await ingestTextFile(picked);
+      await deliver(ingested);
     } catch (err) {
-      setPicking(false);
       setError(
         err instanceof Error
           ? err.message
-          : "Impossible de lire le fichier. Réessayez.",
-      );
-      return;
-    }
-
-    try {
-      let wav = false;
-      try {
-        wav =
-          /\.wa(?:v|ve)$/i.test(stable.name || "") ||
-          /wav|wave/i.test(stable.type || "") ||
-          (await blobLooksLikeWav(stable));
-      } catch {
-        wav = /\.wa(?:v|ve)$/i.test(stable.name || "");
-      }
-
-      if (!wav && !isAcceptableAudioPick(stable)) {
-        setError("Choisissez un fichier audio (wav, mp3, m4a…).");
-        setPicking(false);
-        return;
-      }
-
-      const label = stable.name?.trim() || (wav ? "audio.wav" : "audio");
-      const ensuredName =
-        wav && !/\.wa(?:v|ve)$/i.test(label) ? `${label}.wav` : label;
-
-      setFileName(ensuredName);
-      await onAudio(stable, { source: "upload", fileName: ensuredName });
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? `Impossible d’ajouter l’audio : ${err.message}`
-          : "Impossible d’ajouter l’audio. Réessayez.",
+          : "Impossible d’importer ce fichier. Réessayez.",
       );
     } finally {
       setPicking(false);
@@ -87,8 +63,25 @@ export function ImportPanel({ busy, onAudio, onCancelBusy }: Props) {
     try {
       await ingestFile(picked);
     } finally {
-      // MUST clear after snapshot inside ingestFile's copy — clear here for picker.
       input.value = "";
+    }
+  }
+
+  async function onPasteSubmit() {
+    setPicking(true);
+    setError(null);
+    try {
+      const ingested = ingestPlainOrMarkdown(paste, {
+        preferAsDiarization: true,
+      });
+      await deliver(ingested);
+      setPaste("");
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Collage impossible. Réessayez.",
+      );
+    } finally {
+      setPicking(false);
     }
   }
 
@@ -116,8 +109,8 @@ export function ImportPanel({ busy, onAudio, onCancelBusy }: Props) {
   const locked = busy || picking;
 
   return (
-    <section className="importer" aria-label="1. Choix du fichier audio">
-      <p className="pipeline-step-label">1 — Choix du fichier</p>
+    <section className="importer" aria-label="1. Import diarisation texte">
+      <p className="pipeline-step-label">1 — Diarisation texte</p>
       <div
         className={
           locked
@@ -135,7 +128,7 @@ export function ImportPanel({ busy, onAudio, onCancelBusy }: Props) {
           id={inputId}
           className="import-file-input"
           type="file"
-          accept="audio/*,.wav,.wave,.mp3,.m4a,.caf,.aac,.ogg,.webm,.flac"
+          accept=".md,.markdown,.txt,.text,.json,text/*,application/json"
           disabled={locked}
           onChange={(ev) => {
             void onFileChange(ev);
@@ -157,41 +150,69 @@ export function ImportPanel({ busy, onAudio, onCancelBusy }: Props) {
                 strokeLinejoin="round"
               />
               <path
-                d="M12 18v-6m0 0 2.5 2.5M12 12l-2.5 2.5"
+                d="M8 13h8M8 17h5"
                 stroke="currentColor"
                 strokeWidth="1.6"
                 strokeLinecap="round"
-                strokeLinejoin="round"
               />
             </svg>
           </span>
           <span className="import-file-copy">
-            <span className="import-hero-label">
-              {picking
-                ? "Lecture du fichier…"
-                : dragOver
-                  ? "Déposez le fichier audio"
-                  : "Choisir un fichier audio"}
-            </span>
-            <span className="import-hero-hint">
-              WAV, mp3, m4a — clic ou glisser-déposer (ordinateur).
+            <strong>Importer une diarisation</strong>
+            <span>
+              Markdown, texte, ou JSON Interlocuteurs — glisser-déposer
+              accepté. Pas d’audio.
             </span>
           </span>
         </label>
       </div>
 
+      <div className="import-paste" style={{ marginTop: "0.85rem" }}>
+        <label className="field" htmlFor={pasteId}>
+          <span className="pipeline-step-label" style={{ marginBottom: "0.35rem" }}>
+            Ou coller le texte diarisé
+          </span>
+          <textarea
+            id={pasteId}
+            className="raw-full-editor"
+            rows={8}
+            value={paste}
+            disabled={locked}
+            placeholder="### Locuteur 1&#10;&#10;…&#10;&#10;### Locuteur 2&#10;&#10;…"
+            onChange={(e) => setPaste(e.target.value)}
+          />
+        </label>
+        <button
+          type="button"
+          className="solid-btn"
+          disabled={locked || !paste.trim()}
+          onClick={() => void onPasteSubmit()}
+          style={{ marginTop: "0.6rem" }}
+        >
+          Utiliser ce texte →
+        </button>
+      </div>
+
+      {fileName ? (
+        <p className="import-file-name" aria-live="polite">
+          Source : {fileName}
+        </p>
+      ) : null}
+      {error ? (
+        <p className="import-error" role="alert">
+          {error}
+        </p>
+      ) : null}
       {busy && onCancelBusy ? (
-        <button type="button" className="ghost-btn" onClick={onCancelBusy}>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={onCancelBusy}
+          style={{ marginTop: "0.5rem" }}
+        >
           Annuler
         </button>
       ) : null}
-
-      {fileName ? (
-        <p className="import-file" aria-live="polite">
-          {picking ? "Préparation…" : "Fichier"} : {fileName}
-        </p>
-      ) : null}
-      {error ? <p className="form-error">{error}</p> : null}
     </section>
   );
 }

@@ -41,15 +41,6 @@ export type ReportResponse = {
   message?: string;
 };
 
-export type TranscribeResponse = {
-  text: string;
-  demoMode: boolean;
-  message?: string;
-  chunked?: boolean;
-  parts?: number;
-  method?: string;
-};
-
 export type SummarizeResponse = {
   summary: string;
   demoMode: boolean;
@@ -57,6 +48,7 @@ export type SummarizeResponse = {
 };
 
 export type StatusResponse = {
+  /** Always false in Murmure (Whisper = Interlocuteurs). Kept for older clients. */
   whisperReady: boolean;
   llmReady: boolean;
   buildId?: string;

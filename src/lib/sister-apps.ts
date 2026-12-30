@@ -18,23 +18,13 @@ export type InterlocuteursHandoffV1 = {
   surface?: "mobile" | "desktop";
 };
 
+/** Stable absolute URL — no window branch (avoids SSR/client hydration mismatch). */
 export function murmureAppUrl(): string {
-  if (typeof window === "undefined") return MURMURE_LIVE_URL;
-  const h = window.location.hostname;
-  if (h === "localhost" || h === "127.0.0.1") {
-    return "http://127.0.0.1:3000";
-  }
   return MURMURE_LIVE_URL;
 }
 
+/** Stable absolute URL — local Interlocuteurs: open 3010 manually when needed. */
 export function interlocuteursAppUrl(path: "" | "/mobile" | "/desktop" = ""): string {
-  if (typeof window === "undefined") {
-    return `${INTERLOCUTEURS_LIVE_URL}${path}`;
-  }
-  const h = window.location.hostname;
-  if (h === "localhost" || h === "127.0.0.1") {
-    return `http://127.0.0.1:3010${path}`;
-  }
   return `${INTERLOCUTEURS_LIVE_URL}${path}`;
 }
 

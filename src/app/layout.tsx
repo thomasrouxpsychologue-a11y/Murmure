@@ -26,7 +26,7 @@ const sans = localFont({
 export const metadata: Metadata = {
   title: "Murmure — Résumé",
   description:
-    "Résumé clinique : partir d’une narration (Interlocuteurs) pour produire un compte rendu. Téléphone et ordinateur.",
+    "Résumé clinique : partir d’une diarisation texte (Interlocuteurs) pour produire un compte rendu. Téléphone et ordinateur. Pas d’audio.",
   applicationName: "Murmure",
   icons: {
     icon: [
