@@ -77,6 +77,23 @@ function Content({ content }: { content: NotesContent[] }) {
   );
 }
 
+/** Beyond about three hours of speech, notes are shown a stretch at a time to keep phones responsive. */
+const PAGED_WORDS = 30_000;
+const PAGE_PARAGRAPHS = 400;
+
+/** The first blocks holding about `limit` paragraphs. */
+function firstBlocks(blocks: NotesBlock[], limit: number): NotesBlock[] {
+  const out: NotesBlock[] = [];
+  let left = limit;
+  for (const b of blocks) {
+    if (left <= 0) break;
+    const n = "content" in b ? b.content.length : 0;
+    out.push(n > left && "content" in b ? { ...b, content: b.content.slice(0, left) } : b);
+    left -= Math.max(1, n);
+  }
+  return out;
+}
+
 type Props = {
   notes: FormattedNotes;
   /** Title shown when the text has none of its own. */
@@ -89,6 +106,7 @@ type Props = {
 };
 
 export function NotesView({ notes, fallbackTitle, kicker, actions, children }: Props) {
+  const [limit, setLimit] = useState(PAGE_PARAGRAPHS);
   const title = notes.title || fallbackTitle?.trim() || null;
   const spoken = notes.speakers.reduce((s, x) => s + x.words, 0);
   const stats = [
@@ -102,6 +120,8 @@ export function NotesView({ notes, fallbackTitle, kicker, actions, children }: P
     first && first.kind !== "heading"
       ? [{ kind: "heading", text: notes.turns ? "Échanges" : "Texte" }, ...notes.blocks]
       : notes.blocks;
+  const shown = notes.words > PAGED_WORDS && limit !== Infinity ? firstBlocks(blocks, limit) : blocks;
+  const partial = shown.length < blocks.length || shown[shown.length - 1] !== blocks[blocks.length - 1];
 
   return (
     <article className="notes" aria-label="Notes mises en forme">
@@ -143,7 +163,7 @@ export function NotesView({ notes, fallbackTitle, kicker, actions, children }: P
 
           <div className="notes-body">
             {blocks.length === 0 ? <p className="notes-empty">Aucun texte à afficher.</p> : null}
-            {blocks.map((b, i) => {
+            {shown.map((b, i) => {
               if (b.kind === "heading") {
                 return (
                   <h3 key={i} className="notes-section">
@@ -177,6 +197,19 @@ export function NotesView({ notes, fallbackTitle, kicker, actions, children }: P
               );
             })}
           </div>
+          {partial ? (
+            <div className="notes-more">
+              <p className="notes-meta">Texte très long : seul le début est affiché. La rédaction lit le texte entier.</p>
+              <div className="notes-actions">
+                <button type="button" className="ghost-btn" onClick={() => setLimit((n) => n + PAGE_PARAGRAPHS)}>
+                  Afficher la suite
+                </button>
+                <button type="button" className="ghost-btn" onClick={() => setLimit(Infinity)}>
+                  Tout afficher
+                </button>
+              </div>
+            </div>
+          ) : null}
         </>
       )}
     </article>

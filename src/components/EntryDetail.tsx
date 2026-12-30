@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { renameSpeaker } from "../lib/diarization-build";
 import { downloadMarkdownFile } from "../lib/diarize-md";
 import {
@@ -19,6 +19,8 @@ import {
   type ReportKind,
 } from "../lib/report-templates";
 import { readJsonResponse } from "../lib/http-json";
+import { isLongReport, REPORT_MAX_CHARS, REPORT_TOO_LONG, type LongProgress } from "../lib/long-report";
+import { requestLongReport } from "../lib/long-report-client";
 import type { DiaryEntry, DiarizationResult, ReportResponse } from "../lib/types";
 import { formatClock, formatEntryTime } from "../lib/format";
 import { coversText, hintsFrom, parseNotes, resolveNotes, sameText } from "../lib/notes-format";
@@ -27,6 +29,7 @@ import { DiarizationTimeline } from "./DiarizationTimeline";
 import { DocPreview } from "./DocPreview";
 import { EditableNotes } from "./NotesView";
 import { ReportKindPicker } from "./ReportKindPicker";
+import { ReportProgress } from "./ReportProgress";
 import { SpeakerEditor } from "./SpeakerEditor";
 
 type Props = {
@@ -93,6 +96,8 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
   const [dirty, setDirty] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
+  const [writeProgress, setWriteProgress] = useState<LongProgress | null>(null);
+  const writeStop = useRef<AbortController | null>(null);
 
   function markDirty() {
     setDirty(true);
@@ -266,24 +271,42 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
       return reportMd.trim();
     }
 
-    const res = await fetch("/api/report", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        transcript: body,
-        title: title.trim() || entry.title,
-        createdAt: entry.createdAt,
-        sessionDate: dateOfSession(),
-        kind: reportKind,
-      }),
-      cache: "no-store",
-    });
-    const data = await readJsonResponse<ReportResponse & { error?: string }>(
-      res,
-      "Rédaction impossible",
-    );
-    if (!res.ok) {
-      throw new Error(data.error || "Rédaction impossible.");
+    const ask = {
+      transcript: body,
+      title: title.trim() || entry.title,
+      createdAt: entry.createdAt,
+      sessionDate: dateOfSession(),
+      kind: reportKind,
+    };
+    let data: ReportResponse & { error?: string };
+    if (isLongReport(body, reportKind)) {
+      if (body.length > REPORT_MAX_CHARS) throw new Error(REPORT_TOO_LONG);
+      const stop = new AbortController();
+      writeStop.current = stop;
+      try {
+        data = await requestLongReport({ ...ask, onProgress: setWriteProgress, signal: stop.signal });
+      } catch (err) {
+        if (stop.signal.aborted) throw err;
+        const why = err instanceof Error ? err.message : "Rédaction impossible.";
+        throw new Error(`${why} Relancez la rédaction pour reprendre là où elle s’est arrêtée.`);
+      } finally {
+        writeStop.current = null;
+        setWriteProgress(null);
+      }
+    } else {
+      const res = await fetch("/api/report", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(ask),
+        cache: "no-store",
+      });
+      data = await readJsonResponse<ReportResponse & { error?: string }>(
+        res,
+        "Rédaction impossible",
+      );
+      if (!res.ok) {
+        throw new Error(data.error || "Rédaction impossible.");
+      }
     }
     const md =
       data.markdown?.trim() ||
@@ -330,6 +353,10 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
       );
       setExportMsg(`${tpl.label} enregistré (.md).`);
     } catch (err) {
+      if (err instanceof Error && isLongReport(transcript, reportKind)) {
+        setExportMsg(err.message);
+        return;
+      }
       const fallback = emptyReportMarkdown({
         kind: reportKind,
         title: title.trim() || entry.title,
@@ -373,6 +400,10 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         "Document final (.docx) prêt — ouvrez-le pour le lire (Word, Pages, etc.).",
       );
     } catch (err) {
+      if (err instanceof Error && isLongReport(transcript, reportKind)) {
+        setExportMsg(err.message);
+        return;
+      }
       window.alert(
         err instanceof Error ? err.message : "Export Word impossible.",
       );
@@ -524,6 +555,10 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
           </p>
         )}
       </div>
+
+      {writeProgress ? (
+        <ReportProgress progress={writeProgress} onCancel={() => writeStop.current?.abort()} />
+      ) : null}
 
       {exportMsg ? (
         <p className="status-line" role="status">

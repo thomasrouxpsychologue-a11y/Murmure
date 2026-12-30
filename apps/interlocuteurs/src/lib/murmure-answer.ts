@@ -22,6 +22,8 @@ const PRELOAD_WAIT_MS = 6_000;
 const MAX_FILE_CHARS = Math.round(BRIDGE_MAX_TEXT * 1.25);
 /** French text takes at most about two bytes a character. */
 const MAX_FILE_BYTES = MAX_FILE_CHARS * 2;
+/** Beyond this, timed turns would not fit beside the text, so they are not even read. */
+const MAX_SEGMENT_CHARS = 700_000;
 
 const isLocal = (host: string) => host === "localhost" || host === "127.0.0.1";
 
@@ -108,7 +110,7 @@ export async function answerMurmure(req: BridgeRequest): Promise<string> {
     if (req.fileId) {
       const { file, content } = await loadMarkdownFile(req.fileId, check, MAX_FILE_BYTES);
       if (file.size > MAX_FILE_BYTES || content.length > MAX_FILE_CHARS) answer = { ...base, error: "too_large", contents: [] };
-      else answer = { ...base, contents: [{ file, content, segments: await segmentsOf(req.fileId) }] };
+      else answer = { ...base, contents: [{ file, content, segments: content.length > MAX_SEGMENT_CHARS ? undefined : await segmentsOf(req.fileId) }] };
     } else {
       const page = await listMarkdownFiles(req.offset, check);
       const wanted = preloadable(page.files);

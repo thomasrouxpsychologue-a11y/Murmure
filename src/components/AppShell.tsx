@@ -11,6 +11,9 @@ import { DocPreview } from "./DocPreview";
 import { EditableNotes } from "./NotesView";
 import { resolveNotes } from "../lib/notes-format";
 import { ReportKindPicker } from "./ReportKindPicker";
+import { ReportProgress } from "./ReportProgress";
+import { isLongReport, REPORT_MAX_CHARS, REPORT_TOO_LONG, type LongProgress } from "../lib/long-report";
+import { requestLongReport } from "../lib/long-report-client";
 import { withIdbTimeout } from "../lib/idb-timeout";
 import {
   defaultTitle,
@@ -106,6 +109,9 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [reportKind, setReportKind] = useState<ReportKind>(DEFAULT_REPORT_KIND);
   const [writeBusy, setWriteBusy] = useState(false);
+  const [writeProgress, setWriteProgress] = useState<LongProgress | null>(null);
+  const [writeError, setWriteError] = useState<string | null>(null);
+  const writeStop = useRef<AbortController | null>(null);
   const [handoffHint, setHandoffHint] = useState<string | null>(null);
 
   const [, startTransition] = useTransition();
@@ -355,6 +361,14 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
     setImportPhase({ kind: "done", fileName: entry.title });
   }
 
+  function backToPlan() {
+    if (!draft) return;
+    setWriteError(null);
+    setCompletedNotice(null);
+    setStatusMsg(null);
+    setImportPhase({ kind: "plan", fileName: draft.fileName, transcript: draft.transcript });
+  }
+
   /** Step 3 → 4 : plan chosen, ChatGPT writes, show docx preview. */
   async function runPlanAndShowDocx() {
     if (!draft?.transcript.trim()) return;
@@ -370,6 +384,39 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
 
     let markdown = "";
     const date = sessionDate({ markdown: draft.diarizationMd, transcript: draft.transcript });
+    if (isLongReport(draft.transcript, reportKind)) {
+      const stop = new AbortController();
+      writeStop.current = stop;
+      setWriteError(null);
+      try {
+        const rData = await requestLongReport({
+          transcript: draft.transcript,
+          title: draft.title,
+          createdAt: new Date().toISOString(),
+          sessionDate: date,
+          kind: reportKind,
+          onProgress: setWriteProgress,
+          signal: stop.signal,
+        });
+        setDraft({ ...draft, reportKind, reportMd: rData.markdown });
+        setImportPhase({ kind: "docx", fileName: draft.fileName, planLabel: tpl.shortLabel, writing: false });
+        announceStepDone("Étape terminée : document prêt — affichez / relisez.");
+      } catch (err) {
+        if (stop.signal.aborted) {
+          backToPlan();
+        } else {
+          setWriteError(err instanceof Error ? err.message : "Rédaction impossible.");
+          setImportPhase({ kind: "docx", fileName: draft.fileName, planLabel: tpl.shortLabel, failed: true });
+          setCompletedNotice(null);
+          setStatusMsg(null);
+        }
+      } finally {
+        writeStop.current = null;
+        setWriteProgress(null);
+        setWriteBusy(false);
+      }
+      return;
+    }
     try {
       const rRes = await withBackgroundRetries(
         async () => {
@@ -575,6 +622,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
     importPhase.kind === "error" ||
     importPhase.kind === "done";
   const tpl = getReportTemplate(reportKind);
+  const tooLong = (draft?.transcript.trim().length ?? 0) > REPORT_MAX_CHARS;
 
   return (
     <div className={`shell shell-${surface}`}>
@@ -729,10 +777,15 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                     disabled={writeBusy}
                     legend="Modèle de compte rendu"
                   />
+                  {tooLong ? (
+                    <p className="form-error" role="alert">
+                      {REPORT_TOO_LONG}
+                    </p>
+                  ) : null}
                   <button
                     type="button"
                     className="solid-btn"
-                    disabled={writeBusy}
+                    disabled={writeBusy || tooLong}
                     onClick={() => void runPlanAndShowDocx()}
                   >
                     {writeBusy ? "Rédaction…" : `Rédiger « ${tpl.shortLabel} » → document`}
@@ -744,8 +797,25 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
             {importPhase.kind === "docx" && draft ? (
               <section className="pipeline-panel" aria-label="4. Affichage docx">
                 <p className="pipeline-step-label">4 — Affichage du document</p>
-                {importPhase.writing || !draft.reportMd ? (
-                  <p className="lede">Rédaction ChatGPT en cours…</p>
+                {writeError ? (
+                  <>
+                    <p className="form-error" role="alert">
+                      {writeError} Les parties déjà lues sont gardées tant que cette page reste ouverte.
+                    </p>
+                    <button type="button" className="solid-btn" onClick={() => void runPlanAndShowDocx()}>
+                      Réessayer
+                    </button>
+                    <button type="button" className="ghost-btn" onClick={backToPlan}>
+                      ← Revenir au choix du plan
+                    </button>
+                  </>
+                ) : importPhase.writing || !draft.reportMd ? (
+                  <>
+                    <p className="lede">Rédaction ChatGPT en cours…</p>
+                    {writeProgress ? (
+                      <ReportProgress progress={writeProgress} onCancel={() => writeStop.current?.abort()} />
+                    ) : null}
+                  </>
                 ) : (
                   <>
                     <DocPreview markdown={draft.reportMd} />

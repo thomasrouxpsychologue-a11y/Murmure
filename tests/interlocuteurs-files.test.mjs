@@ -4,6 +4,7 @@ import { test } from "node:test";
 import * as theirs from "../apps/interlocuteurs/src/lib/murmure-bridge.ts";
 import { fileDiarization, fileTranscript, isBridgeFile } from "../src/lib/interlocuteurs-file.ts";
 import * as ours from "../src/lib/murmure-bridge.ts";
+import { REPORT_MAX_CHARS } from "../src/lib/long-report.ts";
 import { parseNotes, resolveNotes } from "../src/lib/notes-format.ts";
 import { emptyReportMarkdown, ensureReportSections, sessionDate, withSessionDate } from "../src/lib/report-templates.ts";
 
@@ -117,6 +118,7 @@ test("a report without a date gets the session date", () => {
 });
 
 test("the size limit matches what Murmure summarizes", () => {
-  const route = readFileSync(new URL("../src/app/api/report/route.ts", import.meta.url), "utf8");
-  assert.equal(Number(route.match(/transcript\.length > ([\d_]+)/)[1].replace(/_/g, "")), ours.BRIDGE_MAX_TEXT);
+  assert.equal(REPORT_MAX_CHARS, ours.BRIDGE_MAX_TEXT);
+  const client = readFileSync(new URL("../src/lib/interlocuteurs-client.ts", import.meta.url), "utf8");
+  assert.ok(client.includes(REPORT_MAX_CHARS.toLocaleString("en-US").replace(/,/g, " ")));
 });

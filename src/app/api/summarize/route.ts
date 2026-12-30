@@ -30,6 +30,14 @@ export async function POST(request: Request) {
     );
   }
 
+  // One request reads the whole text; longer ones go through the stepped report.
+  if (transcript.length > 100_000) {
+    return NextResponse.json(
+      { error: "Texte trop long pour un résumé en une fois (100 000 caractères au plus)." },
+      { status: 413 },
+    );
+  }
+
   if (!hasOpenAiKey()) {
     return NextResponse.json(
       {

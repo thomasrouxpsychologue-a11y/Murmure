@@ -9,6 +9,7 @@ import {
   withSessionDate,
   type ReportKind,
 } from "../../../lib/report-templates";
+import { DIRECT_MAX_CHARS, REPORT_MAX_CHARS, REPORT_TOO_LONG } from "../../../lib/long-report";
 import {
   chatReportMarkdown,
   hasOpenAiKey,
@@ -69,15 +70,8 @@ export async function POST(request: Request) {
     );
   }
 
-  // BRIDGE_MAX_TEXT in murmure-bridge.ts repeats this limit.
-  if (transcript.length > 400_000) {
-    return NextResponse.json(
-      {
-        error:
-          "Texte trop volumineux (413). Découpez la diarisation ou exportez une version plus courte.",
-      },
-      { status: 413 },
-    );
+  if (transcript.length > REPORT_MAX_CHARS) {
+    return NextResponse.json({ error: REPORT_TOO_LONG }, { status: 413 });
   }
 
   if (!hasOpenAiKey()) {
@@ -97,6 +91,14 @@ export async function POST(request: Request) {
           "Mode démo : squelette Markdown sans IA. Ajoutez OPENAI_API_KEY pour remplir les parties.",
       },
       { headers: { "cache-control": "private, no-store" } },
+    );
+  }
+
+  // Longer texts are written in steps by the browser; only an outdated page sends them here.
+  if (transcript.length > DIRECT_MAX_CHARS[kind]) {
+    return NextResponse.json(
+      { error: "Ce texte long se rédige en plusieurs étapes. Rechargez la page, puis relancez la rédaction." },
+      { status: 413 },
     );
   }
 

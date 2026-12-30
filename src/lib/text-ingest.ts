@@ -126,11 +126,11 @@ export async function ingestTextFile(file: File): Promise<IngestedText> {
   if (!file.size) {
     throw new Error("Fichier vide.");
   }
-  // Soft guard: text-only posts should stay well under gateway limits (413).
-  const MAX = 4 * 1024 * 1024;
+  // A handoff JSON holds the text three times; 16 MiB is the largest entry Interlocuteurs keeps.
+  const MAX = 16 * 1024 * 1024;
   if (file.size > MAX) {
     throw new Error(
-      "Fichier texte trop volumineux (max ~4 Mo). Exportez une diarisation plus courte depuis Interlocuteurs.",
+      "Fichier texte trop volumineux (max ~16 Mo). Exportez une diarisation plus courte depuis Interlocuteurs.",
     );
   }
 
