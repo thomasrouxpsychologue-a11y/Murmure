@@ -3,6 +3,7 @@
  * directly; when the browser cannot read it, short clips come from the server.
  */
 
+import { isAppleWebKit } from "./audio-file";
 import type { CutSession } from "./cut-client";
 import { PREVIEW_SECONDS } from "./cut-plan";
 
@@ -35,6 +36,7 @@ export class CutPlayer {
   private raf = 0;
   private unlocked = false;
   private dead = false;
+  private expect: { at: number; since: number } | null = null;
   state: PlayerState = { playing: false, loading: false, error: null };
 
   constructor(
@@ -47,14 +49,16 @@ export class CutPlayer {
     this.el.preload = "metadata";
     this.el.setAttribute("playsinline", "");
     const mime = session.info.playMime;
-    this.remote = !mime || !this.el.canPlayType(mime);
+    // WebKit may accept Ogg and WebM yet ignore seeks in them.
+    const unsure = isAppleWebKit() && /ogg|webm/.test(mime);
+    this.remote = !mime || unsure || !this.el.canPlayType(mime);
     this.el.addEventListener("error", () => {
       if (this.dead || !this.url) return;
       if (!this.remote) this.fallBack();
       else if (this.clipReady) this.fail("Lecture impossible sur cet appareil.");
     });
     this.el.addEventListener("loadedmetadata", () => {
-      if (!this.remote && this.pos > 0) this.el.currentTime = this.pos / 1000;
+      if (!this.remote && this.pos > 0) this.seekLocal();
     });
     this.el.addEventListener("ended", () => this.ended());
     this.el.addEventListener("pause", () => {
@@ -83,7 +87,31 @@ export class CutPlayer {
     const was = this.state.playing;
     this.remote = true;
     this.clipReady = false;
+    this.expect = null;
+    this.el.pause();
     if (was) void this.loadClip(this.pos);
+  }
+
+  private seekLocal() {
+    this.el.currentTime = this.pos / 1000;
+    this.expect = this.pos > 1500 ? { at: this.pos, since: Date.now() } : null;
+  }
+
+  /** True when the browser dropped a seek and plays from somewhere else. */
+  private seekLost(): boolean {
+    if (!this.expect) return false;
+    const waited = Date.now() - this.expect.since;
+    const off = this.el.currentTime * 1000 - this.expect.at;
+    if (off > -1500 && off < waited + 1500) {
+      this.expect = null;
+      return false;
+    }
+    if (waited > 2000 && !this.el.seeking) {
+      this.pos = this.expect.at;
+      this.expect = null;
+      this.fallBack();
+    }
+    return true;
   }
 
   private fail(error: string) {
@@ -104,7 +132,8 @@ export class CutPlayer {
 
   private tick = () => {
     if (!this.state.playing || this.dead) return;
-    if (!this.state.loading) {
+    const lost = !this.remote && this.el.readyState > 0 && this.seekLost();
+    if (!lost && !this.state.loading) {
       this.pos = Math.min(this.duration, this.read());
       if (this.stopAt !== null && this.pos >= this.stopAt) {
         this.pos = this.stopAt;
@@ -179,7 +208,7 @@ export class CutPlayer {
     cancelAnimationFrame(this.raf);
     this.raf = requestAnimationFrame(this.tick);
     if (!this.remote) {
-      if (this.el.readyState > 0) this.el.currentTime = this.pos / 1000;
+      if (this.el.readyState > 0) this.seekLocal();
       this.start();
       return;
     }
@@ -204,7 +233,7 @@ export class CutPlayer {
   }
 
   pause() {
-    if (this.state.playing && !this.state.loading) this.pos = Math.min(this.duration, this.read());
+    if (this.state.playing && !this.state.loading && !this.expect) this.pos = Math.min(this.duration, this.read());
     this.halt();
     if (!this.dead) this.onTime(this.pos);
   }
@@ -214,7 +243,7 @@ export class CutPlayer {
     this.stopAt = null;
     this.onTime(this.pos);
     if (!this.remote) {
-      if (this.el.readyState > 0) this.el.currentTime = this.pos / 1000;
+      if (this.el.readyState > 0) this.seekLocal();
       return;
     }
     if (this.clipReady && this.pos >= this.clipStart && this.pos < this.clipStart + CLIP_MS - 500) {

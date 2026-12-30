@@ -154,3 +154,5 @@ select.cut-input {
   background-repeat: no-repeat; background-position: right 0.75rem center;
 }
 input.cut-input { -webkit-appearance: none; appearance: none; }
+.cut-top-status { display: grid; gap: 0.6rem; margin-bottom: 1rem; }
+.cut-piece-status { display: grid; gap: 0.6rem; flex-basis: 100%; min-width: 0; }

@@ -115,6 +115,9 @@ export function CutApp() {
   const [error, setError] = useState<string | null>(null);
   const [authLost, setAuthLost] = useState(false);
   const [hint, setHint] = useState<string | null>(null);
+  // Feedback shows next to the control that caused it.
+  const [hintAt, setHintAt] = useState<"wave" | "forms" | "list">("wave");
+  const [statusAt, setStatusAt] = useState<"top" | "all" | number>("all");
   const [format, setFormat] = useState<CutFormat>("original");
   const [surface, setSurface] = useState<ImportSurface>("desktop");
   const [typed, setTyped] = useState("");
@@ -224,6 +227,7 @@ export function CutApp() {
   }
 
   function open(picked: File) {
+    setStatusAt("top");
     void task("Lecture du fichier…", async (progress, signal) => {
       const file = await attachSniffedMetaToPickedFile(picked);
       const check = await validatePlaudAudioFile(file);
@@ -328,6 +332,7 @@ export function CutApp() {
     const key = `${pieceKey(p, format)}-${p.index}`;
     const have = readyRef.current[key];
     if (have) return save(have);
+    setStatusAt(p.index);
     void task(`Morceau ${p.index + 1}…`, async (progress, signal) => {
       const out = await loaded!.session.cut(p.startMs, p.endMs, format, (m, s) => progress(`Morceau ${p.index + 1} · ${m}`, s), signal);
       if (out.note) setNote(out.note);
@@ -340,6 +345,7 @@ export function CutApp() {
     if (pieces.length === 1) return exportOne(pieces[0]!);
     const have = readyRef.current[allKey];
     if (have) return save(have);
+    setStatusAt("all");
     void task("Préparation des morceaux…", async (progress, signal) => {
       // Earlier exports are dropped to spare memory on phones.
       forget();
@@ -363,6 +369,7 @@ export function CutApp() {
 
   function importOne(p: Piece) {
     playerRef.current?.pause();
+    setStatusAt(p.index);
     void task(`Préparation du morceau ${p.index + 1}…`, async (progress, signal) => {
       const out = await loaded!.session.cut(p.startMs, p.endMs, "import", (m, s) => progress(`Morceau ${p.index + 1} · ${m}`, s), signal);
       const title = `${fileBase(loaded!.session.name).replace(/[\\/]/g, " ")} – morceau ${p.index + 1}`;
@@ -389,6 +396,7 @@ export function CutApp() {
     </>
   );
 
+  const warning = hint ? <p className="cut-warn" role="alert">{hint}</p> : null;
   const info = loaded?.session.info;
   const locked = Boolean(busy);
   const zoomed = view.span < duration - 1;
@@ -452,9 +460,10 @@ export function CutApp() {
               </div>
               {picker("Autre fichier", false)}
             </header>
+            {statusAt === "top" && (busy || error) ? <div className="cut-top-status">{status}</div> : null}
             {loaded.note ? <p className="cut-note">{loaded.note}</p> : null}
 
-            <section className="cut-card cut-editor" aria-label="Forme d’onde">
+            <section className="cut-card cut-editor" aria-label="Forme d’onde" onPointerDownCapture={() => setHintAt("wave")} onKeyDownCapture={() => setHintAt("wave")}>
               <div className="cut-toolbar">
                 <div className="cut-seg" role="group" aria-label="Action sur la forme d’onde">
                   <button type="button" aria-pressed={mode === "cut"} onClick={() => setMode("cut")}>✂ Couper</button>
@@ -520,11 +529,16 @@ export function CutApp() {
                 <button type="button" className="cut-btn cut-here" disabled={locked} onClick={() => add(Math.round(timeMs / 10) * 10)}>✂ Couper ici</button>
               </div>
               {player.error ? <p className="cut-warn" role="alert">{player.error}</p> : null}
-              {hint ? <p className="cut-warn" role="alert">{hint}</p> : null}
+              {hintAt === "wave" ? warning : null}
             </section>
 
             <div className="cut-columns">
-              <section className="cut-card" aria-labelledby="cut-points">
+              <section
+                  className="cut-card"
+                  aria-labelledby="cut-points"
+                  onSubmitCapture={() => setHintAt("forms")}
+                  onBlurCapture={(e) => e.target.classList.contains("cut-time") && setHintAt("list")}
+                >
                 <h2 id="cut-points">Points de coupe</h2>
                 <form className="cut-form" onSubmit={submit(() => {
                   const v = parseTime(typed);
@@ -554,6 +568,7 @@ export function CutApp() {
                     <button className="cut-btn" disabled={locked}>Appliquer</button>
                   </div>
                 </form>
+                {hintAt === "forms" ? warning : null}
 
                 {cuts.length ? (
                   <>
@@ -568,6 +583,7 @@ export function CutApp() {
                         </li>
                       ))}
                     </ol>
+                    {hintAt === "list" ? warning : null}
                     <button type="button" className="cut-link" disabled={locked} onClick={() => replace({ cuts: [] })}>Effacer toutes les coupes</button>
                   </>
                 ) : (
@@ -605,7 +621,7 @@ export function CutApp() {
                   </button>
                   {all ? <a className="cut-link" href={all.url} download={all.name}>Télécharger {all.name} ({sizeLabel(all.size)})</a> : null}
                 </div>
-                {status}
+                {statusAt === "all" ? status : null}
                 {note ? <p className="cut-note">{note}</p> : null}
                 <ol className="cut-pieces">
                   {pieces.map((p) => {
@@ -635,6 +651,7 @@ export function CutApp() {
                           )}
                           <button type="button" className="cut-btn" disabled={locked} onClick={() => importOne(p)}>Importer ce morceau</button>
                         </div>
+                        {statusAt === p.index && (busy || error) ? <div className="cut-piece-status">{status}</div> : null}
                       </li>
                     );
                   })}

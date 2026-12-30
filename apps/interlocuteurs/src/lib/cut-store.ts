@@ -126,7 +126,7 @@ export async function stageCutSlice(viewer: string, id: string, index: number, t
   let s = await load(k);
   if (!s) {
     await sweepStaleStages();
-    const open = await sql<{ upload_id: string }>(`select upload_id from audio_stage_uploads where sub = $1 order by created_at desc`, [k.sub]);
+    const open = await sql<{ upload_id: string }>(`select upload_id from audio_stage_uploads where sub = $1 and upload_id <> $2 order by created_at desc`, [k.sub, k.id]);
     for (const r of open.slice(MAX_SESSIONS - 1)) await drop({ sub: k.sub, id: r.upload_id });
     await sql(
       `insert into audio_stage_uploads (sub, upload_id, chunk_total, filename, kind) values ($1, $2, $3, $4, 'cut')
