@@ -4,6 +4,7 @@
  */
 
 import { sql } from "./db";
+import { withHistoryRoom } from "./stage-budget";
 import type { DiarizationResult, DiarizationSegment, DiarizationSpeaker } from "./diarization-types";
 import { DiarizeError } from "./diarize-error";
 import {
@@ -68,7 +69,7 @@ function parseSegment(v: unknown): DiarizationSegment {
     speakerId: text(v.speakerId, 200),
     start: num(v.start),
     end: num(v.end),
-    text: text(v.text, 200_000),
+    text: text(v.text, 2_000_000),
   };
   if (v.confidence !== undefined) seg.confidence = num(v.confidence);
   if (typeof v.shortTurn === "boolean") seg.shortTurn = v.shortTurn;
@@ -80,7 +81,7 @@ export function parseHistoryEntry(id: string, raw: unknown): HistoryEntry {
   if (!isRecord(raw) || !isRecord(raw.result)) throw invalid();
   const r = raw.result;
   if (!Array.isArray(r.speakers) || !Array.isArray(r.segments)) throw invalid();
-  if (r.speakers.length > 20_000 || r.segments.length > 200_000) throw invalid();
+  if (r.speakers.length > 20_000 || r.segments.length > 500_000) throw invalid();
   const createdAt = text(r.createdAt, 64);
   if (Number.isNaN(Date.parse(createdAt))) throw invalid();
   const result: DiarizationResult = {
@@ -183,7 +184,11 @@ const SAVE_FILE = `, file as (
          )
          select ${SUMMARY_COLUMNS} from saved`;
 
-async function commit(sub: string, entry: HistoryEntry, transferId: string, create: boolean): Promise<HistorySummary> {
+function commit(sub: string, entry: HistoryEntry, transferId: string, create: boolean): Promise<HistorySummary> {
+  return withHistoryRoom(() => commitOnce(sub, entry, transferId, create));
+}
+
+async function commitOnce(sub: string, entry: HistoryEntry, transferId: string, create: boolean): Promise<HistorySummary> {
   const { result } = entry;
   const values = [
     sub,
@@ -277,10 +282,12 @@ export async function writeHistoryChunk(opts: {
       new Date(Date.now() - UPLOAD_TTL_MS).toISOString(),
     ]);
   }
-  await sql(
-    `insert into diarization_history_uploads (sub, transfer_id, chunk_index, bytes) values ($1, $2, $3, $4)
-     on conflict (sub, transfer_id, chunk_index) do update set bytes = excluded.bytes`,
-    [sub, transferId, index, asBuffer(bytes)],
+  await withHistoryRoom(() =>
+    sql(
+      `insert into diarization_history_uploads (sub, transfer_id, chunk_index, bytes) values ($1, $2, $3, $4)
+       on conflict (sub, transfer_id, chunk_index) do update set bytes = excluded.bytes`,
+      [sub, transferId, index, asBuffer(bytes)],
+    ),
   );
   if (index < total - 1) return null;
 
@@ -305,6 +312,10 @@ export async function writeHistoryChunk(opts: {
 
 export async function deleteHistory(sub: string, id: string): Promise<void> {
   await sql(`delete from diarization_history where sub = $1 and id = $2`, [checkSub(sub), checkId(id)]);
+}
+
+export async function hasHistory(sub: string, id: string): Promise<boolean> {
+  return (await sql(`select 1 from diarization_history where sub = $1 and id = $2`, [checkSub(sub), checkId(id)])).length > 0;
 }
 
 /* ---------- Markdown files ---------- */

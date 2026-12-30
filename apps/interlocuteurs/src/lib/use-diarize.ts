@@ -1,8 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseVocabulary, type ImportOptions } from "./import-options";
 import type { PeopleChoice } from "./people-memory";
+import { dropSlices, reopenSpool } from "./slice-store";
+import { pendingImport, pendingImports, type PendingImport } from "./import-store";
+import { holdScreenAwake } from "./page-lifecycle";
+import { hasPendingPiece } from "./cut-handoff";
 import {
   apiFetch,
   AUTH_SESSION_MESSAGE,
@@ -11,10 +15,15 @@ import {
   reopenPrivateAppSession,
 } from "./api-fetch";
 import { attachSniffedMetaToPickedFile, displayTitleFromFileName } from "./audio-file";
-import { GATEWAY_MAX_BYTES, UPLOAD_MAX_BYTES } from "./client-audio-chunk";
+import { GATEWAY_MAX_BYTES, sizeCap, UPLOAD_MAX_BYTES } from "./client-audio-chunk";
 import {
+  canResume,
   diarizePartsParallel,
+  diarizeServerMp3Parts,
   ensureGatewayParts,
+  findImport,
+  matchSlices,
+  releaseImport,
   type GatewayParts,
 } from "./diarize-chunks";
 import { resultMeta } from "./history-types";
@@ -73,6 +82,54 @@ type RunDiarizeFn = (
   },
 ) => Promise<void>;
 
+/** An import that stopped and can carry on. */
+export type PausedImport = { uploadId: string; title: string; needsFile: boolean; elsewhere: boolean };
+
+type Finished = Awaited<ReturnType<typeof diarizeServerMp3Parts>>;
+
+const READY = "Narration prête — ouvrez Murmure pour le résumé.";
+const PAUSED = "Import en pause — la progression est gardée. Il reprendra au retour sur la page ou de la connexion.";
+
+const lockName = (uploadId: string) => `interlocuteurs-import-${uploadId}`;
+/** Imports this tab drives. */
+const driven = new Set<string>();
+
+/** Only one tab drives a given import. False when another one does. */
+async function alone(uploadId: string, run: () => Promise<void>): Promise<boolean> {
+  if (typeof navigator === "undefined" || !navigator.locks) {
+    await run();
+    return true;
+  }
+  return navigator.locks.request(lockName(uploadId), { ifAvailable: true }, async (lock) => {
+    if (!lock) return false;
+    driven.add(uploadId);
+    try {
+      await run();
+    } finally {
+      driven.delete(uploadId);
+    }
+    return true;
+  });
+}
+
+/** Hold the lock of an import until the returned function is called. */
+function claim(uploadId: string): Promise<() => Promise<void>> {
+  return new Promise((resolve) => {
+    const held = alone(uploadId, () => new Promise<void>((free) => resolve(() => (free(), held.then(() => undefined)))));
+    held.catch(() => resolve(async () => undefined));
+  });
+}
+
+async function heldElsewhere(uploadId: string): Promise<boolean> {
+  if (driven.has(uploadId)) return false;
+  try {
+    const q = await navigator.locks?.query();
+    return Boolean(q?.held?.some((l) => l.name === lockName(uploadId)));
+  } catch {
+    return false;
+  }
+}
+
 const FAILURE_TAG = /\s\[[^\]]+ · [^\]]+\]$/;
 
 /** Name the failing step and its status unless the error already does. */
@@ -82,6 +139,7 @@ function withStep(message: string, step: string, status: string): string {
 
 function formatPickSize(bytes: number): string {
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} Ko`;
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} Go`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
 }
 
@@ -110,8 +168,22 @@ export function useDiarize(
   const busyRef = useRef(false);
   const runDiarizeRef = useRef<RunDiarizeFn | null>(null);
   const statusFailureRef = useRef("réseau");
+  const [resumeNote, setResumeNote] = useState<string | null>(null);
+  const [paused, setPaused] = useState<PausedImport[]>([]);
+  /** Slices of interrupted imports, while this page still has them. */
+  const slicesRef = useRef(new Map<string, File[]>());
+  const needsFileRef = useRef(new Set<string>());
+  const unsavedRef = useRef(new Set<string>());
+  const resumeRef = useRef<((uploadId?: string, auto?: boolean) => Promise<void>) | null>(null);
 
-  busyRef.current = busy;
+  const listPaused = useCallback(async () => {
+    const jobs = pendingImports().filter((j) => !unsavedRef.current.has(j.uploadId));
+    setPaused(
+      await Promise.all(
+        jobs.map(async (j) => ({ uploadId: j.uploadId, title: j.title, needsFile: needsFileRef.current.has(j.uploadId), elsewhere: await heldElsewhere(j.uploadId) })),
+      ),
+    );
+  }, []);
 
   const applyStatus = useCallback(
     (d: ApiStatus) => {
@@ -186,7 +258,7 @@ export function useDiarize(
   useEffect(() => {
     if (typeof window === "undefined") return;
 
-    const onResume = () => {
+    const onResume = (e: Event) => {
       if (document.visibilityState === "hidden") return;
       void (async () => {
         let status: ApiStatus | null = null;
@@ -196,6 +268,9 @@ export function useDiarize(
           return;
         }
         if (!status || retryingRef.current || busyRef.current) return;
+        // Focus alone also fires when a file picker closes.
+        if (e.type !== "focus" && !awaitingRef.current) await resumeRef.current?.(undefined, true);
+        if (busyRef.current) return;
         const pending = pendingRetryRef.current;
         const run = runDiarizeRef.current;
         if (!pending || !run) return;
@@ -213,7 +288,9 @@ export function useDiarize(
     document.addEventListener("visibilitychange", onResume);
     window.addEventListener("focus", onResume);
     window.addEventListener("pageshow", onResume);
+    window.addEventListener("online", onResume);
     return () => {
+      window.removeEventListener("online", onResume);
       document.removeEventListener("visibilitychange", onResume);
       window.removeEventListener("focus", onResume);
       window.removeEventListener("pageshow", onResume);
@@ -232,25 +309,188 @@ export function useDiarize(
     [lockOpenAi],
   );
 
+  const start = useCallback(() => {
+    busyRef.current = true;
+    setBusy(true);
+    setRemainingMs(null);
+    setResumeNote(null);
+  }, []);
+
+  const finish = useCallback(() => {
+    busyRef.current = false;
+    setRemainingMs(null);
+    setResumeNote(null);
+    setBusy(false);
+    void listPaused();
+  }, [listPaused]);
+
+  const callbacks = useMemo(
+    () => ({
+      onProgress: setStatusMsg,
+      onRemaining: setRemainingMs,
+      onResume: (detail: string) => setResumeNote((prev) => (detail ? `Reprise de l’import · ${detail}` : (prev ?? "Reprise de l’import"))),
+      keepUntilSaved: true,
+    }),
+    [],
+  );
+
+  /** The import stays on the server until its result is in the history. */
+  const save = useCallback(
+    async ({ result, markdown, precision, uploadId, uploadParts }: Finished) => {
+      pendingRetryRef.current = null;
+      slicesRef.current.delete(uploadId);
+      setAuthSessionLost(false);
+      setResumeNote(null);
+      setStatusMsg("Enregistrement dans l’historique…");
+      unsavedRef.current.add(uploadId);
+      await createResult({ result, markdown: markdown.trim() || "", precision, uploadParts }, uploadId, () => {
+        unsavedRef.current.delete(uploadId);
+        releaseImport(uploadId);
+      });
+      setStatusMsg(READY);
+    },
+    [createResult],
+  );
+
+  const pause = useCallback((err: unknown) => {
+    if (isAuthSessionError(err)) {
+      setAuthSessionLost(true);
+      setStatusMsg(withStep(err instanceof Error ? err.message : AUTH_SESSION_MESSAGE, "import", "session"));
+      return;
+    }
+    const message = err instanceof Error ? err.message : "";
+    const tag = message.match(FAILURE_TAG)?.[0] ?? "";
+    setStatusMsg(canResume(err) === "manual" ? message : `${PAUSED}${tag}`);
+  }, []);
+
+  /** Carry on with an unfinished import, whose lock this tab holds. */
+  const carryOn = useCallback(
+    async (job: PendingImport, auto: boolean, picked?: File[]) => {
+      const id = job.uploadId;
+      needsFileRef.current.delete(id);
+      let unlock: (() => void) | null = null;
+      try {
+        unlock = holdScreenAwake();
+        const { point, saved: stored } = await findImport(job);
+        if (stored) {
+          releaseImport(id);
+          if (await openResult(id)) setStatusMsg(READY);
+          return;
+        }
+        let parts: File[] = picked ?? [];
+        if (!picked && !point?.state?.uploaded) {
+          const kept = slicesRef.current.get(id) ?? (job.spool ? await reopenSpool(job.spool, job.size, job.sliceBytes) : null);
+          if (!kept || kept.length !== job.chunkTotal) {
+            if (!point) {
+              releaseImport(id);
+              setStatusMsg(auto ? null : "Cet import a expiré. Réimportez le fichier.");
+              return;
+            }
+            needsFileRef.current.add(id);
+            setStatusMsg("Envoi interrompu — choisissez le même fichier pour continuer.");
+            return;
+          }
+          parts = kept;
+        }
+        slicesRef.current.set(id, parts);
+        clearResult();
+        const out = await diarizeServerMp3Parts({
+          ...callbacks,
+          parts,
+          title: job.title,
+          engine: lockOpenAi ? "openai" : job.engine,
+          resume: point ?? { job, state: null, progress: null, done: [], next: null },
+        });
+        void dropSlices(parts);
+        await save(out);
+      } catch (err) {
+        if (canResume(err)) return pause(err);
+        releaseImport(id);
+        slicesRef.current.delete(id);
+        setStatusMsg(withStep(err instanceof Error ? err.message : "Reprise impossible.", "reprise", "erreur locale"));
+      } finally {
+        unlock?.();
+      }
+    },
+    [callbacks, clearResult, lockOpenAi, openResult, pause, save],
+  );
+
+  const resumeImport = useCallback(
+    async (uploadId?: string, auto = false) => {
+      if (busyRef.current) return;
+      let job = uploadId ? pendingImport(uploadId) : null;
+      if (!uploadId) {
+        for (const j of pendingImports()) {
+          if (unsavedRef.current.has(j.uploadId) || (auto && (j.held || needsFileRef.current.has(j.uploadId)))) continue;
+          if (await heldElsewhere(j.uploadId)) continue;
+          job = j;
+          break;
+        }
+      }
+      if (!job || busyRef.current) return void listPaused();
+      const chosen = job;
+      start();
+      setResumeNote("Reprise de l’import");
+      setStatusMsg("Recherche de la progression enregistrée…");
+      try {
+        if (!(await alone(chosen.uploadId, () => carryOn(chosen, auto)))) setStatusMsg("Cet import est en cours dans un autre onglet.");
+      } finally {
+        finish();
+      }
+    },
+    [carryOn, finish, listPaused, start],
+  );
+  resumeRef.current = resumeImport;
+
+  const abandonImport = useCallback(
+    (uploadId: string) => {
+      releaseImport(uploadId);
+      const parts = slicesRef.current.get(uploadId);
+      if (parts) void dropSlices(parts);
+      slicesRef.current.delete(uploadId);
+      needsFileRef.current.delete(uploadId);
+      setStatusMsg("Import abandonné.");
+      void listPaused();
+    },
+    [listPaused],
+  );
+
+  /** The unfinished import this file belongs to, if any. */
+  const sameAsPending = useCallback(async (parts: File[]) => {
+    for (const job of pendingImports()) {
+      if (unsavedRef.current.has(job.uploadId) || (await heldElsewhere(job.uploadId))) continue;
+      const same = await matchSlices(job, parts).catch(() => null);
+      if (same) return { job, parts: same };
+    }
+    return null;
+  }, []);
+
+  const continueWith = useCallback(
+    async (job: PendingImport, parts: File[]) => {
+      start();
+      setResumeNote("Reprise de l’import");
+      setStatusMsg("Même fichier reconnu — reprise de l’import…");
+      try {
+        if (!(await alone(job.uploadId, () => carryOn(job, false, parts)))) setStatusMsg("Cet import est en cours dans un autre onglet.");
+      } finally {
+        finish();
+      }
+    },
+    [carryOn, finish, start],
+  );
+
   const runDiarize = useCallback<RunDiarizeFn>(
     async (file, optsRun) => {
-      setBusy(true);
-      setRemainingMs(null);
+      start();
       if (!optsRun?.gatewayPrepared) {
         setStatusMsg(null);
       }
       clearResult();
 
       let gateway: GatewayParts | null = optsRun?.gatewayPrepared ?? null;
-      let wakeLock: { release: () => Promise<void> } | null = null;
+      const awake = holdScreenAwake();
       let step = "vérification";
       try {
-        try {
-          const wl = (navigator as Navigator & { wakeLock?: { request: (t: "screen") => Promise<{ release: () => Promise<void> }> } }).wakeLock;
-          wakeLock = (await wl?.request("screen")) ?? null;
-        } catch {
-          /* optional */
-        }
         setStatusMsg("Vérification de la session Cursor…");
         const liveStatus = await refreshStatus();
         if (liveStatus) statusFailureRef.current = "HTTP 200 indisponible";
@@ -278,7 +518,7 @@ export function useDiarize(
         step = "lecture";
         if (!file.size) throw new Error("Fichier audio vide.");
         if (file.size > UPLOAD_MAX_BYTES) {
-          throw new Error(`Fichier trop volumineux (max ${Math.round(UPLOAD_MAX_BYTES / (1024 * 1024))} Mo).`);
+          throw new Error(`Fichier trop volumineux (max ${sizeCap(UPLOAD_MAX_BYTES)}).`);
         }
 
         const picked = gateway ? file : await attachSniffedMetaToPickedFile(file);
@@ -311,25 +551,31 @@ export function useDiarize(
         }
 
         step = "import";
-        const { result: built, markdown: md, precision } = await diarizePartsParallel({
-          gateway,
-          title: entryTitle,
-          engine: effectiveEngine,
-          onProgress: setStatusMsg,
-          options: optsRun?.options ?? { vocabulary: parseVocabulary(vocabulary) },
-          onRemaining: setRemainingMs,
-        });
-
         pendingRetryRef.current = null;
-        setAuthSessionLost(false);
-        setStatusMsg("Enregistrement dans l’historique…");
-        await createResult({
-          result: built,
-          markdown: md.trim() || "",
-          precision,
-          uploadParts: parts.length,
-        });
-        setStatusMsg("Narration prête — ouvrez Murmure pour le résumé.");
+        const attempt = { id: "", parts, free: async () => undefined as void };
+        try {
+          await save(
+            await diarizePartsParallel({
+              ...callbacks,
+              onStart: async (id, sent) => {
+                await attempt.free();
+                attempt.id = id;
+                attempt.parts = sent;
+                attempt.free = await claim(id);
+              },
+              gateway,
+              title: entryTitle,
+              engine: effectiveEngine,
+              options: optsRun?.options ?? { vocabulary: parseVocabulary(vocabulary) },
+            }),
+          );
+        } catch (err) {
+          if (!canResume(err)) throw err;
+          slicesRef.current.set(attempt.id, attempt.parts);
+          pause(err);
+        } finally {
+          await attempt.free();
+        }
       } catch (err) {
         if (isAuthSessionError(err)) {
           setAuthSessionLost(true);
@@ -356,21 +602,46 @@ export function useDiarize(
           setStatusMsg(msg);
         }
       } finally {
-        void wakeLock?.release().catch(() => undefined);
-        setRemainingMs(null);
-        setBusy(false);
+        awake();
+        finish();
       }
     },
-    [engine, lockOpenAi, refreshStatus, clearResult, createResult, vocabulary],
+    [engine, lockOpenAi, refreshStatus, clearResult, vocabulary, start, finish, save, pause, callbacks],
   );
 
   runDiarizeRef.current = runDiarize;
 
+  // An import left unfinished, e.g. when the tab was closed or reloaded, carries on.
+  const ready = Boolean(apiStatus && (lockOpenAi ? apiStatus.openaiReady : apiStatus.openaiReady || apiStatus.precisionReady));
+  const checkedRef = useRef(false);
+  useEffect(() => {
+    if (!ready || checkedRef.current) return;
+    checkedRef.current = true;
+    if (hasPendingPiece() || busyRef.current) void listPaused();
+    else void resumeImport(undefined, true);
+  }, [ready, resumeImport, listPaused]);
+
+  // An import another tab drives becomes available here once that tab lets go.
+  const elsewhere = paused.filter((p) => p.elsewhere).map((p) => p.uploadId).join(" ");
+  useEffect(() => {
+    if (!elsewhere || !navigator.locks) return;
+    const stop = new AbortController();
+    for (const id of elsewhere.split(" ")) {
+      navigator.locks
+        .request(lockName(id), { signal: stop.signal }, () => undefined)
+        .then(() => {
+          if (!stop.signal.aborted) void listPaused();
+        })
+        .catch(() => undefined);
+    }
+    return () => stop.abort();
+  }, [elsewhere, listPaused]);
+
   const beginImport = useCallback((message: string) => {
-    setBusy(true);
+    start();
     setStatusMsg(message);
     clearResult();
-  }, [clearResult]);
+  }, [clearResult, start]);
 
   const importPickedFile = useCallback(
     async (file: File, clearInput: () => void) => {
@@ -379,7 +650,7 @@ export function useDiarize(
       );
       try {
         if (file.size > UPLOAD_MAX_BYTES) {
-          throw new Error(`Fichier trop volumineux (max ${Math.round(UPLOAD_MAX_BYTES / (1024 * 1024))} Mo).`);
+          throw new Error(`Fichier trop volumineux (max ${sizeCap(UPLOAD_MAX_BYTES)}).`);
         }
         const meta = await attachSniffedMetaToPickedFile(file);
         const check = await validatePlaudAudioFile(meta);
@@ -389,11 +660,17 @@ export function useDiarize(
           setStatusMsg(`Découpage · morceau ${p.index}/${p.total}…`);
         });
         clearInput();
+        const earlier = await sameAsPending(gateway.parts);
+        if (earlier) {
+          void continueWith(earlier.job, earlier.parts);
+          return;
+        }
         // The slices are in memory; diarization waits for the people step.
         pendingRetryRef.current = null;
         awaitingRef.current = { file: meta, gateway };
         setAwaiting({ name: meta.name, size: formatPickSize(meta.size) });
         setStatusMsg(null);
+        busyRef.current = false;
         setBusy(false);
       } catch (err) {
         clearInput();
@@ -402,6 +679,7 @@ export function useDiarize(
         const msg = /failed to fetch|load failed|networkerror/i.test(raw)
           ? "Connexion interrompue pendant la préparation. Gardez l’écran allumé et réessayez."
           : raw;
+        busyRef.current = false;
         setBusy(false);
         if (isAuthSessionError(err)) {
           setAuthSessionLost(true);
@@ -409,7 +687,7 @@ export function useDiarize(
         setStatusMsg(withStep(msg, "lecture", "erreur locale"));
       }
     },
-    [beginImport],
+    [beginImport, sameAsPending, continueWith],
   );
 
   /** Start the waiting import; without a choice the people step is skipped. */
@@ -432,6 +710,7 @@ export function useDiarize(
   );
 
   const cancelImport = useCallback(() => {
+    if (awaitingRef.current) void dropSlices(awaitingRef.current.gateway.parts);
     awaitingRef.current = null;
     setAwaiting(null);
   }, []);
@@ -447,6 +726,7 @@ export function useDiarize(
   );
 
   const reportError = useCallback((message: string) => {
+    busyRef.current = false;
     setBusy(false);
     if (isAuthSessionError(new Error(message))) {
       setAuthSessionLost(true);
@@ -463,6 +743,10 @@ export function useDiarize(
     busy,
     statusMsg,
     remainingMs,
+    resumeNote,
+    paused,
+    resumeImport,
+    abandonImport,
     saved,
     title: saved.entry?.result.title ?? "Diarisation",
     result: saved.entry?.result ?? null,

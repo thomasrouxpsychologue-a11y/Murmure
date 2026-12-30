@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import { SESSION_AUDIO_SECONDS } from "../lib/audio-limits";
 import { resultToTurns } from "../lib/diarization-build";
 import type { DiarizationResult } from "../lib/diarization-types";
 import {
@@ -39,6 +40,9 @@ type Props = {
   onRetrySave?: () => void;
 };
 
+/** Turns of a recording of many hours shown at a time. */
+const TURNS_PAGE = 300;
+
 export function DiarizeResultPanel({
   title,
   meta,
@@ -62,7 +66,11 @@ export function DiarizeResultPanel({
   const [copyBusy, setCopyBusy] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
 
-  const turns = resultToTurns(result);
+  const [shown, setShown] = useState({ of: "", count: TURNS_PAGE });
+
+  const turns = useMemo(() => resultToTurns(result), [result]);
+  const paged = result.durationSec > SESSION_AUDIO_SECONDS;
+  const count = !paged ? turns.length : shown.of === result.createdAt ? shown.count : TURNS_PAGE;
   const indexOf = new Map(result.speakers.map((s, i) => [s.id, i]));
 
   async function onCopyNarration() {
@@ -172,7 +180,7 @@ export function DiarizeResultPanel({
         {turns.length === 0 ? (
           <p className="status-line">Aucun tour de parole détecté.</p>
         ) : (
-          turns.map((turn, i) => {
+          (paged ? turns.slice(0, count) : turns).map((turn, i) => {
             const idx = indexOf.get(turn.speakerId) ?? i;
             return (
               <article key={`turn-${i}`} className="narration-turn">
@@ -187,6 +195,16 @@ export function DiarizeResultPanel({
             );
           })
         )}
+        {count < turns.length ? (
+          <div className="cta-row">
+            <button type="button" className="ghost-btn" onClick={() => setShown({ of: result.createdAt, count: count + TURNS_PAGE })}>
+              Afficher la suite ({turns.length - count} tours restants)
+            </button>
+            <button type="button" className="ghost-btn" onClick={() => setShown({ of: result.createdAt, count: turns.length })}>
+              Tout afficher
+            </button>
+          </div>
+        ) : null}
       </div>
 
       {transcriptFirst ? <SpeakerEditor speakers={result.speakers} people={result.people} onRename={onRename} /> : null}

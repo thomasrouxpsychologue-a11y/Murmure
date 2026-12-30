@@ -8,6 +8,7 @@ import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
 import type { useDiarize } from "../lib/use-diarize";
 import { DiarizationHistory } from "./DiarizationHistory";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
+import { PausedImports } from "./PausedImports";
 import "./desktop.css";
 import "./ipad.css";
 
@@ -32,7 +33,7 @@ function progressOf(message: string | null): { step: number; share: number | nul
   }
   if (/^(Conversion|Repérage des voix)/.test(message)) return { step: 1, share: null };
   if (message.startsWith("Diarisation")) return { step: 2, share };
-  if (/^(Partie|Précision indisponible|OpenAI répond lentement)/.test(message)) return { step: 2, share: null };
+  if (/^(Partie|Récupération de la progression|Assemblage des voix|Précision indisponible|OpenAI répond lentement)/.test(message)) return { step: 2, share: null };
   if (message.startsWith("Enregistrement")) return { step: 3, share: null };
   return null;
 }
@@ -183,6 +184,7 @@ export function DesktopLayout({ d, canImport, step, ipad = false }: Props) {
                   {d.statusMsg}
                 </p>
               ) : null}
+              <PausedImports d={d} canImport={canImport} />
               {d.authSessionLost ? (
                 <div className="auth-reconnect" role="alert">
                   <p className="auth-reconnect-copy">

@@ -3,7 +3,7 @@ import { requireIdentity } from "../../../../cursor/identity";
 import { canSplitWindow } from "../../../lib/adaptive-parts";
 import { CHUNK_OVERLAP_SECONDS, PCM_BYTES_PER_SEC, PCM_RATE } from "../../../lib/audio-limits";
 import type { RawDiarizedSegment } from "../../../lib/diarization-types";
-import { DiarizeError, isQuotaError } from "../../../lib/diarize-error";
+import { DiarizeError, isQuotaError, isStorageFull } from "../../../lib/diarize-error";
 import {
   hasOpenAiKey,
   rateLimit,
@@ -13,6 +13,7 @@ import {
   type DiarizedSegment,
   type SpeakerReference,
 } from "../../../lib/openai";
+import { hasHistory } from "../../../lib/history-store";
 import { parseSpeakerCount, parseVocabulary } from "../../../lib/import-options";
 import type { Voice } from "../../../lib/link-speakers";
 import { hasPrecisionBackend, precisionDiarizeAudio } from "../../../lib/precision-client";
@@ -24,6 +25,9 @@ import {
   claimSpeakerRef,
   clearStagedAudio,
   findPreparedJob,
+  finishedParts,
+  importProgress,
+  freeAfterFull,
   pcmToFile,
   readCachedResult,
   readPartPcm,
@@ -45,7 +49,9 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 /** Route-level mirrors of the pipeline caps. */
-const MAX_AUDIO_PARTS = 2048;
+const MAX_AUDIO_PARTS = 4096;
+/** Slices of an MP3 or AAC file sent a stretch at a time. */
+const MAX_STREAM_PARTS = 20480;
 const MAX_STAGE_PART_BYTES = 512 * 1024;
 const MAX_SUB_SPLIT = 4;
 /** Below this, too little of the budget is left to start transcribing. */
@@ -395,10 +401,42 @@ async function handleRefs(form: FormData, viewerSub: string, uploadId: string, b
   return reply(true, stored);
 }
 
+/** Where an interrupted import stands, then its finished parts page by page. */
+async function handleResume(form: FormData, viewerSub: string, uploadId: string) {
+  const page = async (after: string) => {
+    const { parts, next } = await finishedParts(viewerSub, uploadId, after);
+    const done = parts.flatMap(({ key, payload }) => {
+      const m = key.match(/^(openai|precision):w:(\d+):(\d+|end):([01])$/);
+      if (!m) return [];
+      return [{ engine: m[1], fromMs: Number(m[2]), ...(m[3] === "end" ? {} : { toMs: Number(m[3]) }), ...(m[4] === "1" ? { exactFrom: true } : {}), part: JSON.parse(payload) as PartPayload }];
+    });
+    return { done, next };
+  };
+  const after = str(form, "after").slice(0, 100);
+  const state = await importProgress(viewerSub, uploadId);
+  if (after) {
+    if (!state) throw new DiarizeError("Préparation audio expirée. Réimportez le fichier.", 410, false, "expired");
+    return json({ ok: true, phase: "resume", ...(await page(after)) });
+  }
+  if (await hasHistory(viewerSub, uploadId)) return json({ ok: true, phase: "resume", found: false, saved: true });
+  if (!state) return json({ ok: true, phase: "resume", found: false });
+  const { job, ...rest } = state;
+  const ready = job && !("prepared" in job);
+  return json({
+    ok: true,
+    phase: "resume",
+    found: true,
+    state: rest,
+    progress: job ? (ready ? { ok: true, prepared: true, ...job } : { ok: true, ...job }) : null,
+    ...(ready ? await page("") : { done: [], next: null }),
+  });
+}
+
 /**
  * Voice diarization in short, idempotent requests:
  * phase=stage stores one slice, phase=run advances preparation by one bounded step,
- * phase=part runs one OpenAI call, phase=done frees the import.
+ * phase=part runs one OpenAI call, phase=resume tells where an interrupted
+ * import stands, phase=done frees the import.
  */
 export async function POST(request: Request) {
   const budget = startBudget();
@@ -442,7 +480,7 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
     const uploadId = str(form, "uploadId");
     const engine = str(form, "engine").toLowerCase() === "precision" ? "precision" : "openai";
 
-    if (!["stage", "run", "refs", "part", "done"].includes(phase)) {
+    if (!["stage", "run", "refs", "part", "resume", "done"].includes(phase)) {
       return jsonError("Version de l’app périmée. Rechargez la page puis réimportez le fichier.", 400);
     }
     if (!uploadId) return jsonError("uploadId manquant pour l’envoi audio fragmenté.", 400);
@@ -452,6 +490,18 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
       return json({ ok: true, phase: "done" });
     }
 
+    if (phase === "resume") {
+      if (!rateLimit(`diarize-resume:${viewerSub}`, 600)) {
+        return jsonError("Trop de reprises d’import d’un coup. Nouvel essai dans un instant.", 429, { retryable: true });
+      }
+      try {
+        return await handleResume(form, viewerSub, uploadId);
+      } catch (err) {
+        await freeAfterFull(viewerSub, uploadId, err);
+        return failure(err, "phase=resume");
+      }
+    }
+
     if (phase === "refs") {
       if (!rateLimit(`diarize-refs:${viewerSub}`, 20)) {
         return jsonError("Trop d’imports audio d’un coup. Nouvel essai dans un instant.", 429, { retryable: true });
@@ -459,6 +509,7 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
       try {
         return await handleRefs(form, viewerSub, uploadId, budget);
       } catch (err) {
+        await freeAfterFull(viewerSub, uploadId, err);
         return failure(err, "phase=refs");
       }
     }
@@ -470,20 +521,17 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
       try {
         return await handlePart(form, viewerSub, uploadId, engine, budget);
       } catch (err) {
+        await freeAfterFull(viewerSub, uploadId, err);
         return failure(err, "phase=part");
       }
     }
 
     const safeTotal = int(form, "chunkTotal", 1);
     const safeIndex = int(form, "chunkIndex", 0);
-    if (
-      !(safeTotal >= 1) ||
-      safeTotal > MAX_AUDIO_PARTS ||
-      safeTotal > STAGE_MAX_PARTS ||
-      !(safeIndex >= 0) ||
-      safeIndex >= safeTotal
-    ) {
-      return jsonError(`Trop de morceaux audio (max ${MAX_AUDIO_PARTS}) ou index invalide.`, 400);
+    const stream = str(form, "streamSize") ? { size: int(form, "streamSize", 0), slice: int(form, "streamSlice", 0) } : undefined;
+    const most = stream ? MAX_STREAM_PARTS : Math.min(MAX_AUDIO_PARTS, STAGE_MAX_PARTS);
+    if (!(safeTotal >= 1) || safeTotal > most || !(safeIndex >= 0) || safeIndex >= safeTotal) {
+      return jsonError(`Trop de morceaux audio (max ${most}) ou index invalide.`, 400);
     }
     if (!rateLimit(`diarize-stage:${viewerSub}`, 1500)) {
       return jsonError("Trop d’envois audio en peu de temps. Nouvel essai dans un instant.", 429, { retryable: true });
@@ -517,6 +565,7 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
           bytes: new Uint8Array(await blob.arrayBuffer()),
           filename: originalName || undefined,
           mime: originalMime || undefined,
+          stream,
         });
       }
       if (phase === "stage") {
@@ -525,11 +574,12 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
 
       const step = int(form, "prepareStep", 0);
       if (!(step >= 0)) return jsonError("Étape de préparation invalide.", 400);
-      const job = await prepareStep({ sub: viewerSub, uploadId, step, filename: originalName || undefined });
+      const job = await prepareStep({ sub: viewerSub, uploadId, step, filename: originalName || undefined, canWait: str(form, "wait") === "1" });
       if ("prepared" in job) return json({ ok: true, phase: "run", uploadId, ...job });
       return json({ ok: true, prepared: true, phase: "run", ...job });
     } catch (err) {
-      if (err instanceof DiarizeError && !err.retryable && !err.code?.startsWith("missing:")) {
+      if (isStorageFull(err)) await freeAfterFull(viewerSub, uploadId, err);
+      else if (err instanceof DiarizeError && !err.retryable && !err.code?.startsWith("missing:")) {
         await clearStagedAudio(viewerSub, uploadId);
       }
       return failure(err, `phase=${phase}`);

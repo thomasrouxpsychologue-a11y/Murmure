@@ -205,6 +205,36 @@ export class Lanes {
   }
 }
 
+/** A call an earlier run of the same import finished. */
+export type FinishedWindow<T extends WindowOutcome = WindowOutcome> = { w: PartWindow; r: T };
+
+/**
+ * What earlier calls covered and what is left. Of calls that overlap, the
+ * one reaching furthest is kept.
+ */
+export function resumePlan<T extends WindowOutcome>(done: FinishedWindow<T>[], durationMs: number) {
+  const endOf = ({ w, r }: FinishedWindow<T>) => (r.resumeMs != null && r.resumeMs > w.fromMs ? r.resumeMs : (w.toMs ?? durationMs));
+  const cut = ({ w, r }: FinishedWindow<T>) => r.resumeMs != null && r.resumeMs > w.fromMs;
+  const sorted = [...done].sort((a, b) => a.w.fromMs - b.w.fromMs || endOf(b) - endOf(a));
+  const kept: FinishedWindow<T>[] = [];
+  const gaps: PartWindow[] = [];
+  let at = 0;
+  let exact = false;
+  let covered = 0;
+  const gap = (toMs?: number): PartWindow => ({ fromMs: at, ...(toMs != null ? { toMs } : {}), ...(exact ? { exactFrom: true } : {}) });
+  for (const d of sorted) {
+    const end = endOf(d);
+    if (d.w.fromMs < at) continue;
+    if (d.w.fromMs > at) gaps.push(gap(d.w.fromMs));
+    kept.push(d);
+    covered += (end - d.w.fromMs) / 1000;
+    at = end;
+    exact = cut(d);
+    if (!exact && d.w.toMs == null) return { kept, gaps, rest: null, covered };
+  }
+  return { kept, gaps, rest: at < durationMs ? gap() : null, covered };
+}
+
 /**
  * Cover the recording with calls through `send`. The first `seed` answers
  * come one at a time, for when later calls depend on voices found by earlier
@@ -218,6 +248,8 @@ export async function runWindows<T extends WindowOutcome>(opts: {
   /** Gap between the starts of two calls. */
   staggerMs?: number;
   pacing?: PartPacing;
+  /** Calls finished by an earlier run; only the rest is sent. */
+  done?: FinishedWindow<T>[];
   send: (w: PartWindow) => Promise<T>;
   onResult: (w: PartWindow, r: T) => void;
   onSplit?: (w: PartWindow) => void;
@@ -238,6 +270,16 @@ export async function runWindows<T extends WindowOutcome>(opts: {
   let covered = 0;
   let failure: { err: unknown } | null = null;
   let lastStart = -Infinity;
+  if (opts.done?.length) {
+    const plan = resumePlan(opts.done, durationMs);
+    retry.push(...plan.gaps);
+    cursor = plan.rest;
+    covered = plan.covered;
+    answered = plan.kept.length;
+    for (const { r } of plan.kept.slice(-MEMORY)) {
+      if (r.diarizeMs && r.diarizeMs > 0) pacing.measured(r.lengthSec, r.diarizeMs, r.budgetMs ? r.budgetMs / 1000 : undefined);
+    }
+  }
 
   const carve = (): PartWindow => {
     const rest = cursor!;

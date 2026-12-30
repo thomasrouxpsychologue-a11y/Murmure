@@ -46,7 +46,7 @@ export function SpeakerEditor({ speakers, people, onRename }: Props) {
                 type="text"
                 value={spk.label}
                 onChange={(e) => onRename(spk.id, e.target.value)}
-                maxLength={60}
+                maxLength={200}
               />
             </label>
             {free.length && /^Locuteur( \d+)?$/.test(spk.label) ? (

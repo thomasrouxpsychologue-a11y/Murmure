@@ -153,7 +153,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-30f");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-30g");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -326,8 +326,60 @@ async function main() {
     assert.equal(wpart.status, 200);
     assert.ok(wpart.json.lengthSec > SEGMENT_SECONDS - 5 && wpart.json.lengthSec <= SEGMENT_SECONDS + 0.01);
     await call({ ...wb, phase: "done" });
-    assert.ok(2 * 3600 * 8_100 < STAGE_TOTAL_BYTES, "2 h of compact WAV fits");
+    const { MAX_AUDIO_SECONDS, STAGE_SLICE_LIMIT, MIN_UPLOAD_BYTES } = await import("../src/lib/audio-limits");
+    assert.ok(MAX_AUDIO_SECONDS * 8_200 < STAGE_TOTAL_BYTES && 4 * 3600 * 16_000 < STAGE_TOTAL_BYTES, "the longest recording fits as prepared audio, and 4 h at 128 kbit/s");
+    assert.ok(STAGE_SLICE_LIMIT * MIN_UPLOAD_BYTES >= STAGE_TOTAL_BYTES);
     console.log("ok long WAV uploaded as ADPCM and read in place");
+
+    // Recordings beyond two hours, in more than 1024 slices.
+    {
+      const { adpcmBytesFor, adpcmWavHeader } = await import("../src/lib/adpcm");
+      const samples = 3 * 3600 * 16000;
+      const each = 80 * 1024;
+      const body = Buffer.alloc(each, 0x11);
+      const head = Buffer.from(body);
+      head.set(adpcmWavHeader(samples));
+      const hb = { uploadId: `hours_${Date.now()}`, engine: "openai", originalName: "audio.wav", chunkTotal: Math.ceil((adpcmBytesFor(samples) + 60) / each) };
+      assert.ok(hb.chunkTotal > 1024);
+      await stageAudioChunk({ sub: "user:dev", uploadId: hb.uploadId, chunkIndex: 0, chunkTotal: hb.chunkTotal, bytes: head });
+      await sql(
+        `insert into audio_stage_parts (sub, upload_id, chunk_index, bytes)
+         select 'user_dev', $1, i, $2::bytea from generate_series(1, $3::int - 1) as i`,
+        [hb.uploadId, body, hb.chunkTotal],
+      );
+      const hrun = await call({ ...hb, phase: "run", chunkIndex: 0 });
+      assert.equal(hrun.json.prepared, true, JSON.stringify(hrun.json));
+      assert.ok(Math.abs(hrun.json.durationSec - 3 * 3600) < 0.1);
+      const meta = await sql<{ meta_json: string }>(`select meta_json from audio_stage_uploads where upload_id = $1`, [hb.uploadId]);
+      assert.ok(meta[0]!.meta_json.length < 1000, "layout stays small");
+      const hpart = await call({ ...hb, phase: "part", chunkIndex: hrun.json.partCount - 2, fromMs: 10_000_000, toMs: 10_020_000 });
+      assert.equal(hpart.status, 200, JSON.stringify(hpart.json));
+      assert.ok(Math.abs(hpart.json.offsetSec - 9999) <= 1.1);
+      await call({ ...hb, phase: "done" });
+      console.log("ok 3 h recording prepared and read near its end");
+    }
+
+    // Large uploads are decoded in place, across several preparation steps.
+    {
+      const { setWholeCopyLimit } = await import("../src/lib/staged-source");
+      setWholeCopyLimit(0);
+      try {
+        for (const [name, args] of [["p.mp3", ["-b:a", "32k"]], ["p.aac", ["-c:a", "aac", "-b:a", "32k"]], ["p.m4a", ["-c:a", "aac", "-b:a", "32k"]], ["p.ogg", ["-c:a", "libvorbis"]]] as const) {
+          const data = make(name, [...args], 700);
+          const pp = await prepareClientWhisperParts(new File([data], name), name);
+          const pb = { uploadId: `place_${Date.now()}`, engine: "openai", originalName: name, chunkTotal: pp.parts.length };
+          for (let i = 0; i < pp.parts.length; i++) await call({ ...pb, phase: "stage", chunkIndex: i }, pp.parts[i]);
+          let r = await call({ ...pb, phase: "run", chunkIndex: 0 });
+          while (r.status === 200 && !r.json.prepared) r = await call({ ...pb, phase: "run", chunkIndex: 0, prepareStep: r.json.prepareStep });
+          assert.equal(r.status, 200, JSON.stringify(r.json));
+          assert.ok(Math.abs(r.json.durationSec - 700) < 1, `${name} ${r.json.durationSec}`);
+          await call({ ...pb, phase: "done" });
+        }
+      } finally {
+        setWholeCopyLimit(undefined);
+      }
+      console.log("ok large uploads decoded in place");
+    }
 
     // Missing slice is reported and repairable; failures map to retryable JSON.
     const bytes = make("m.mp3", ["-b:a", "128k"], 40);
@@ -645,6 +697,8 @@ async function main() {
   }
 
   await (await import("./audit-decoupe-server")).auditDecoupeServer();
+  await (await import("./audit-storage-server")).auditStorageServer();
+  await (await import("./audit-resume-server")).auditResumeServer();
 
   // A published host without a database fails fast and says why.
   const savedUrl = process.env.DATABASE_URL;

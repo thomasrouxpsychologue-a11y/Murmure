@@ -7,9 +7,9 @@ import type { DiarizationResult } from "./diarization-types";
 export const HISTORY_WRITE_BYTES = CLIENT_UPLOAD_BYTES;
 /** One read response carries this many bytes, base64-encoded. */
 export const HISTORY_READ_BYTES = 128 * 1024;
-/** Largest stored entry (2 h of speech is about 1 MiB). */
-export const HISTORY_MAX_BYTES = 16 * 1024 * 1024;
-export const HISTORY_MAX_CHUNKS = 512;
+/** Largest stored entry (an hour of speech is about 0.5 MiB). */
+export const HISTORY_MAX_BYTES = 32 * 1024 * 1024;
+export const HISTORY_MAX_CHUNKS = 1024;
 export const HISTORY_PAGE_SIZE = 50;
 
 export type HistoryEntry = {

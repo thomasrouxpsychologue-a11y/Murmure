@@ -412,6 +412,8 @@
   color: var(--warn);
 }
 
+.desk .resume-note,
+.desk .paused-import,
 .desk .auth-reconnect {
   margin: 0;
 }

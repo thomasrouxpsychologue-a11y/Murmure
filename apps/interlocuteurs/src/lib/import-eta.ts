@@ -67,13 +67,15 @@ export class ImportEta {
   private started = false;
 
   private slicesDone = 0;
+  private skipped = 0;
+  private preparedFrom = 0;
   private prepareMs = 0;
   private prepareSteps = 0;
   private preparedSec = 0;
   private audioSec: number;
   private parts: number;
   seedParts = 0;
-  private flow: { coveredSec: number; busyMs: number; calls: number; at: number } | null = null;
+  private flow: { coveredSec: number; busyMs: number; calls: number; at: number; before: number } | null = null;
 
   constructor(
     private readonly slices: number,
@@ -92,9 +94,15 @@ export class ImportEta {
     this.slicesDone += 1;
   }
 
-  startPrepare(now = Date.now()) {
+  /** Slices an earlier run sent. */
+  slicesSkipped(n: number) {
+    this.skipped = n;
+  }
+
+  startPrepare(now = Date.now(), fromSec = 0) {
     this.phase = "prepare";
     this.phaseStart = now;
+    this.preparedFrom = fromSec;
   }
 
   prepareStepDone(preparedSec: number, now = Date.now()) {
@@ -115,15 +123,15 @@ export class ImportEta {
   }
 
   /** Progress of calls whose length varies: audio covered so far and time spent by all calls. */
-  covered(coveredSec: number, busyMs: number, calls: number, now = Date.now()) {
-    this.flow = { coveredSec, busyMs, calls, at: now };
+  covered(coveredSec: number, busyMs: number, calls: number, now = Date.now(), before = 0) {
+    this.flow = { coveredSec, busyMs, calls, at: now, before };
   }
 
   private flowMs(now: number): number {
     const f = this.flow!;
     const left = Math.max(0, this.audioSec - f.coveredSec);
     if (left < 0.05 || f.coveredSec <= 0) return 0;
-    const work = (f.busyMs / f.coveredSec) * left;
+    const work = (f.busyMs / Math.max(0.05, f.coveredSec - f.before)) * left;
     const perCall = f.busyMs / f.calls;
     const lanes = Math.max(1, Math.min(this.partParallel, Math.ceil(work / perCall)));
     const alone = f.calls < this.seedParts ? Math.min(work, perCall) : 0;
@@ -145,13 +153,13 @@ export class ImportEta {
     if (this.phase === "transcribe") return this.transcribeMs(now);
     if (this.phase === "prepare") {
       const left = this.prepareSteps
-        ? (this.prepareMs / Math.max(1, this.preparedSec)) * Math.max(0, this.audioSec - this.preparedSec)
+        ? (this.prepareMs / Math.max(1, this.preparedSec - this.preparedFrom)) * Math.max(0, this.audioSec - this.preparedSec)
         : TYPICAL_PREPARE_MS;
       return left + this.transcribeMs(now);
     }
     const spent = now - this.phaseStart;
     const perSlice = spent / Math.max(1, this.slicesDone);
-    const left = this.slices - this.slicesDone;
+    const left = Math.max(0, this.slices - this.skipped - this.slicesDone);
     // The first slice goes alone; later ones share the parallel lanes.
     const upload = this.slicesDone === 1 ? (left * perSlice) / this.uploadParallel : left * perSlice;
     return upload + TYPICAL_PREPARE_MS + this.transcribeMs(now);

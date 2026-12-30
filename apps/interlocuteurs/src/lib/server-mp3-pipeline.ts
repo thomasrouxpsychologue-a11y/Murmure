@@ -31,13 +31,20 @@ import {
   PREPARE_MAX_STEPS,
   PREPARE_STEP_SECONDS,
   SEGMENT_SECONDS,
+  SESSION_AUDIO_SECONDS,
+  sizeCap,
   STAGE_SLICE_LIMIT,
   STAGE_TOTAL_BYTES,
+  STREAM_AHEAD_BYTES,
+  STREAM_HELD_BYTES,
+  STREAM_MAX_BYTES,
+  STREAM_SLICE_LIMIT,
 } from "./audio-limits";
 import { sql } from "./db";
-import { DiarizeError } from "./diarize-error";
+import { DiarizeError, isDatabaseFull, isStorageFull } from "./diarize-error";
 import {
   decodeFileWindow,
+  decodeFrames,
   decodeToPcm16k,
   hasFfmpeg,
   inputExtension,
@@ -45,17 +52,27 @@ import {
   tooLong,
   type PcmSink,
 } from "./ffmpeg-normalize";
+import { extendPartialIndex, frameAt, openFrameIndex, seekPoint, trimFrameIndex, type FrameIndex } from "./frame-index";
 import type { SpeakerReference } from "./openai";
 import { quietestCut } from "./silence";
+import { claimStaging, ensureStaging, freeOnDatabaseFull, stagingFreed } from "./stage-budget";
+import { dropStagedSource, readsInPlace, withStagedSource } from "./staged-source";
 import { canReduceWav, parseWavInfo, Pcm16kReducer, wrapPcm16k } from "./wav-split";
 
-/** Hard caps for staged audio, per viewer. */
-export const STAGE_MAX_TOTAL_BYTES = STAGE_TOTAL_BYTES; // 128 Mo
+/** Hard caps for staged audio, per import. All imports together share STAGING_BUDGET_BYTES. */
+export const STAGE_MAX_TOTAL_BYTES = STAGE_TOTAL_BYTES; // 256 Mo
 export const STAGE_MAX_PARTS = STAGE_SLICE_LIMIT;
 export const STAGE_MAX_PART_BYTES = GATEWAY_MAX_BYTES; // 512 KiB
-/** Idle time after which an import is dropped; every request refreshes it. */
-export const STAGE_TTL_MS = 20 * 60 * 1000;
-export const STAGE_MAX_UPLOADS_PER_VIEWER = 2;
+/** Idle time after which a cutting session is dropped; every request refreshes it. */
+export const STAGE_TTL_MS = 60 * 60 * 1000;
+/** Idle time after which an import is dropped. Until then it can be resumed, unless its space is needed. */
+export const IMPORT_TTL_MS = 12 * 60 * 60 * 1000;
+/**
+ * Imports one viewer may have open. A two-hour session holds about 60 MiB
+ * (55 MiB of prepared audio and its transcribed parts), so eight fill
+ * STAGING_BUDGET_BYTES. Longer imports meet that budget sooner.
+ */
+export const STAGE_MAX_UPLOADS_PER_VIEWER = 8;
 
 /** Prepared ADPCM rows share the parts table above the upload slice range. */
 const PREPARED_BASE = 100_000;
@@ -135,14 +152,42 @@ async function deleteUpload(sub: string, uploadId: string): Promise<void> {
      delete from audio_stage_uploads where sub = $1 and upload_id = $2`,
     [sub, uploadId],
   );
+  stagingFreed();
+}
+
+/** Run a step that writes temporary audio; when storage is full, free this import and fail. */
+async function guarded<T>(sub: string, uploadId: string, work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (err) {
+    if (isStorageFull(err)) await freeAfterFull(sub, uploadId, err);
+    throw err;
+  }
+}
+
+export async function freeAfterFull(sub: string, uploadId: string, err: unknown): Promise<void> {
+  if (!isStorageFull(err)) return;
+  let safeSub: string;
+  let id: string;
+  try {
+    safeSub = safeSubDir(sub);
+    id = assertUploadId(uploadId);
+  } catch {
+    return;
+  }
+  await dropLocalSource(`${safeSub}/${id}`);
+  if (isDatabaseFull(err)) await freeOnDatabaseFull(safeSub, id);
+  else await deleteUpload(safeSub, id).catch(() => undefined);
 }
 
 /** Cleanup of idle imports. */
 export async function sweepStaleStages(): Promise<void> {
   const cutoff = new Date(Date.now() - STAGE_TTL_MS).toISOString();
+  const importCutoff = new Date(Date.now() - IMPORT_TTL_MS).toISOString();
   const stale = await sql<{ sub: string; upload_id: string }>(
-    `select sub, upload_id from audio_stage_uploads where created_at < $1::timestamptz limit 50`,
-    [cutoff],
+    `select sub, upload_id from audio_stage_uploads
+     where created_at < $2::timestamptz or (sub like 'cut:%' and created_at < $1::timestamptz) limit 50`,
+    [cutoff, importCutoff],
   );
   for (const r of stale) await deleteUpload(r.sub, r.upload_id);
 }
@@ -168,7 +213,7 @@ async function evictOldestUploads(sub: string): Promise<void> {
   }
 }
 
-export async function stageAudioChunk(opts: {
+type StageChunk = {
   sub: string;
   uploadId: string;
   chunkIndex: number;
@@ -176,7 +221,15 @@ export async function stageAudioChunk(opts: {
   bytes: Uint8Array;
   filename?: string;
   mime?: string;
-}): Promise<{ staged: number; total: number; bytesSoFar: number }> {
+  /** Size of a file sent a stretch at a time, in slices of `sliceBytes`. */
+  stream?: { size: number; slice: number };
+};
+
+export function stageAudioChunk(opts: StageChunk): Promise<{ staged: number; total: number; bytesSoFar: number }> {
+  return guarded(opts.sub, opts.uploadId, () => storeChunk(opts));
+}
+
+async function storeChunk(opts: StageChunk): Promise<{ staged: number; total: number; bytesSoFar: number }> {
   const sub = safeSubDir(opts.sub);
   const uploadId = assertUploadId(opts.uploadId);
   const { chunkIndex, chunkTotal, bytes } = opts;
@@ -185,11 +238,11 @@ export async function stageAudioChunk(opts: {
     !Number.isInteger(chunkIndex) ||
     !Number.isInteger(chunkTotal) ||
     chunkTotal < 1 ||
-    chunkTotal > STAGE_MAX_PARTS ||
+    chunkTotal > (opts.stream ? STREAM_SLICE_LIMIT : STAGE_MAX_PARTS) ||
     chunkIndex < 0 ||
     chunkIndex >= chunkTotal
   ) {
-    throw new DiarizeError(`Index de morceau audio invalide (max ${STAGE_MAX_PARTS} parties).`, 400);
+    throw new DiarizeError(`Index de morceau audio invalide (max ${opts.stream ? STREAM_SLICE_LIMIT : STAGE_MAX_PARTS} parties).`, 400);
   }
   if (!bytes.length) throw new DiarizeError("Morceau audio vide.", 400);
   if (bytes.length > STAGE_MAX_PART_BYTES) {
@@ -199,18 +252,49 @@ export async function stageAudioChunk(opts: {
     );
   }
 
+  const asked = opts.stream;
+  if (asked) {
+    if (asked.size > STREAM_MAX_BYTES) throw new DiarizeError(`Fichier trop volumineux (max ${sizeCap(STREAM_MAX_BYTES)}).`, 422);
+    if (!(asked.size > 0 && asked.slice >= MIN_STREAM_SLICE && asked.slice <= STAGE_MAX_PART_BYTES) || Math.ceil(asked.size / asked.slice) !== chunkTotal) {
+      throw new DiarizeError("Découpage du fichier audio incohérent — réimportez.", 400);
+    }
+  }
+
   let meta = await loadUpload(sub, uploadId);
   if (!meta) {
     await sweepStaleStages();
     await evictOldestUploads(sub);
+    // Refuse a file that cannot fit before it is sent.
+    const whole = chunkIndex < chunkTotal - 1 ? Math.min(STAGE_MAX_TOTAL_BYTES, chunkTotal * bytes.length) : bytes.length;
+    await ensureStaging(sub, uploadId, asked ? Math.min(STREAM_AHEAD_BYTES, asked.size) : whole);
     await sql(
-      `insert into audio_stage_uploads (sub, upload_id, chunk_total, filename, mime, kind)
-       values ($1, $2, $3, $4, $5, 'upload')
+      `insert into audio_stage_uploads (sub, upload_id, chunk_total, filename, mime, kind, meta_json)
+       values ($1, $2, $3, $4, $5, 'upload', $6)
        on conflict (sub, upload_id) do nothing`,
-      [sub, uploadId, chunkTotal, text(opts.filename, 200), text(opts.mime, 100)],
+      [sub, uploadId, chunkTotal, text(opts.filename, 200), text(opts.mime, 100), asked ? JSON.stringify({ stream: { size: asked.size, slice: asked.slice, from: 0 } }) : null],
     );
     meta = await loadUpload(sub, uploadId);
     if (!meta) throw new DiarizeError("Staging audio indisponible.", 503, true);
+  }
+  const stream = meta.kind === "upload" || meta.kind === "preparing" ? streamOf(meta) : null;
+  if (stream) {
+    if (meta.total !== chunkTotal) throw new DiarizeError("Nombre de morceaux audio incohérent — réimportez.", 400);
+    if (bytes.length !== Math.min(stream.slice, stream.size - chunkIndex * stream.slice)) {
+      throw new DiarizeError("Morceau audio de taille inattendue — réimportez.", 400);
+    }
+    // A late retry of a slice already converted.
+    if (chunkIndex < stream.from) return { staged: chunkIndex + 1, total: chunkTotal, bytesSoFar: 0 };
+    if ((chunkIndex - stream.from) * stream.slice >= STREAM_HELD_BYTES) {
+      throw new DiarizeError("Envoi trop en avance sur la conversion audio. Réimportez le fichier.", 409);
+    }
+    await claimStaging(sub, uploadId, bytes.length);
+    await sql(
+      `insert into audio_stage_parts (sub, upload_id, chunk_index, bytes)
+       values ($1, $2, $3, $4)
+       on conflict (sub, upload_id, chunk_index) do update set bytes = excluded.bytes`,
+      [sub, uploadId, chunkIndex, buf(bytes)],
+    );
+    return { staged: chunkIndex + 1, total: chunkTotal, bytesSoFar: 0 };
   }
   if (meta.kind === "wav" || meta.kind === "preparing") {
     // A late retry after prepare started: the upload is already complete.
@@ -219,29 +303,35 @@ export async function stageAudioChunk(opts: {
   if (meta.total !== chunkTotal) {
     throw new DiarizeError("Nombre de morceaux audio incohérent — réimportez.", 400);
   }
+  if (chunkTotal > STAGE_MAX_PARTS) throw new DiarizeError(`Index de morceau audio invalide (max ${STAGE_MAX_PARTS} parties).`, 400);
 
-  const stats = await sql<{ n: number | string; total: number | string }>(
-    `select count(*)::int as n, coalesce(sum(octet_length(bytes)), 0)::bigint as total
-     from audio_stage_parts
-     where sub = $1 and upload_id = $2 and chunk_index < $3 and chunk_index <> $4`,
-    [sub, uploadId, PREPARED_BASE, chunkIndex],
-  );
+  // With few enough slices even the largest ones stay under the cap.
+  const stats =
+    chunkTotal * STAGE_MAX_PART_BYTES <= STAGE_MAX_TOTAL_BYTES
+      ? []
+      : await sql<{ total: number | string }>(
+          `select coalesce(sum(octet_length(bytes)), 0)::bigint as total
+           from audio_stage_parts
+           where sub = $1 and upload_id = $2 and chunk_index < $3 and chunk_index <> $4`,
+          [sub, uploadId, PREPARED_BASE, chunkIndex],
+        );
   const bytesSoFar = Number(stats[0]?.total ?? 0) + bytes.length;
   if (bytesSoFar > STAGE_MAX_TOTAL_BYTES) {
     await deleteUpload(sub, uploadId);
     throw new DiarizeError(
-      `Quota disque staging dépassé : fichier trop volumineux (max ${Math.round(STAGE_MAX_TOTAL_BYTES / (1024 * 1024))} Mo).`,
+      `Quota disque staging dépassé : fichier trop volumineux (max ${sizeCap(STAGE_MAX_TOTAL_BYTES)}).`,
       422,
     );
   }
 
+  await claimStaging(sub, uploadId, bytes.length);
   await sql(
     `insert into audio_stage_parts (sub, upload_id, chunk_index, bytes)
      values ($1, $2, $3, $4)
      on conflict (sub, upload_id, chunk_index) do update set bytes = excluded.bytes`,
     [sub, uploadId, chunkIndex, buf(bytes)],
   );
-  return { staged: Number(stats[0]?.n ?? 0) + 1, total: chunkTotal, bytesSoFar };
+  return { staged: chunkIndex + 1, total: chunkTotal, bytesSoFar };
 }
 
 function expired(message = "Upload audio incomplet ou expiré. Réimportez le fichier (garder l’écran allumé).") {
@@ -269,7 +359,7 @@ async function openSource(sub: string, uploadId: string, meta: StageMeta): Promi
     size += Number(row.len);
   }
   if (size > STAGE_MAX_TOTAL_BYTES || meta.total > STAGE_MAX_PARTS) {
-    throw new DiarizeError(`Fichier audio hors limites (max ${STAGE_MAX_TOTAL_BYTES / (1024 * 1024)} Mo).`, 422);
+    throw new DiarizeError(`Fichier audio hors limites (max ${sizeCap(STAGE_MAX_TOTAL_BYTES)}).`, 422);
   }
   return { sub, id: uploadId, offsets, size };
 }
@@ -285,12 +375,22 @@ async function readSlices(sub: string, id: string, first: number, last: number):
   return rows.map((r) => buf(asBytes(r.bytes)));
 }
 
+function sliceIndex(offsets: number[], byte: number): number {
+  let lo = 0;
+  let hi = Math.max(0, offsets.length - 1);
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (offsets[mid]! <= byte) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
 /** Read [start, end) of the uploaded file, loading only the slices it covers. */
 async function readSourceRange(src: Source, start: number, end: number): Promise<Buffer> {
   const stop = Math.min(end, src.size);
   if (stop <= start) return Buffer.alloc(0);
-  let first = 0;
-  while (first + 1 < src.offsets.length && src.offsets[first + 1]! <= start) first++;
+  const first = sliceIndex(src.offsets, start);
   let last = first;
   while (last + 1 < src.offsets.length && src.offsets[last + 1]! < stop) last++;
   const joined = Buffer.concat(await readSlices(src.sub, src.id, first, last));
@@ -323,6 +423,7 @@ const localSources = ((globalThis as { localSources?: Map<string, LocalSource> }
 const LOCAL_SOURCE_TTL_MS = 2 * 60 * 1000;
 
 async function dropLocalSource(key: string) {
+  await dropStagedSource(key);
   const entry = localSources.get(key);
   if (!entry || entry.busy) return;
   localSources.delete(key);
@@ -383,7 +484,30 @@ export type PreparedWavJob = {
   durationSec: number;
 };
 
-export type PrepareProgress = { prepared: false; prepareStep: number; preparedSec: number };
+/**
+ * `wait`: the file is still being opened on the server; ask for the same step again.
+ * `need`: send the slices from this one on, then ask again. `whole`: send all of them.
+ */
+export type PrepareProgress = { prepared: false; prepareStep: number; preparedSec: number; wait?: boolean; need?: number; whole?: boolean };
+
+/** A file sent a stretch at a time. Slices before `from` are converted and erased. */
+type Stream = { size: number; slice: number; from: number; index?: FrameIndex };
+
+const MIN_STREAM_SLICE = 16 * 1024;
+/** Lead-in decoded before the wanted moment, and audio read after it. */
+const STREAM_LEAD_SEC = 2;
+const STREAM_TAIL_SEC = 3;
+/** Bytes needed to recognize a stream. */
+const STREAM_HEAD_BYTES = 4 * 1024 * 1024;
+
+function streamOf(meta: StageMeta): Stream | null {
+  if (!meta.metaJson?.includes('"stream"')) return null;
+  try {
+    return (JSON.parse(meta.metaJson) as { stream?: Stream }).stream ?? null;
+  } catch {
+    return null;
+  }
+}
 
 type Layout = {
   codec: "pcm" | "adpcm";
@@ -391,6 +515,8 @@ type Layout = {
   storage: "source" | "rows";
   dataStart: number;
   offsets?: number[];
+  /** Instead of `offsets`, when every slice but the last has this size. */
+  slice?: number;
   size?: number;
   samples: number;
   step: number;
@@ -399,6 +525,7 @@ type Layout = {
   normalized: boolean;
   /** Cut points (samples) placed in pauses; absent on layouts planned evenly. */
   cuts?: number[];
+  stream?: Stream;
 };
 
 /** About 30 s of ADPCM per SQL row. */
@@ -442,6 +569,8 @@ function partsOf(l: Layout): { start: number; end: number }[] {
 async function planCuts(sub: string, id: string, l: Layout): Promise<Layout> {
   const even = planParts(l.samples);
   if (even.length < 2) return l;
+  // Over many hours this would outlast one request; each call still finds its own pause.
+  if (l.samples > (SESSION_AUDIO_SECONDS + MAX_AUDIO_TOLERANCE_SECONDS) * PCM_RATE) return l;
   const count = even.length;
   const maxStep = PART_SAMPLES - OVERLAP_SAMPLES;
   const windows = even.slice(1).map((p) => {
@@ -470,6 +599,10 @@ async function planCuts(sub: string, id: string, l: Layout): Promise<Layout> {
 function parseLayout(meta: StageMeta): Layout | null {
   try {
     const l = JSON.parse(meta.metaJson || "{}") as Layout;
+    if (l.slice && l.size) {
+      const slice = l.slice;
+      l.offsets = Array.from({ length: Math.ceil(l.size / slice) }, (_, i) => i * slice);
+    }
     return l.storage && l.codec ? l : null;
   } catch {
     return null;
@@ -515,7 +648,7 @@ async function saveLayout(sub: string, id: string, prev: StageMeta, kind: string
     `update audio_stage_uploads set kind = $3, meta_json = $4, created_at = now()
      where sub = $1 and upload_id = $2 and coalesce(meta_json, '') = $5
      returning upload_id`,
-    [sub, id, kind, JSON.stringify(l), prev.metaJson || ""],
+    [sub, id, kind, JSON.stringify(l.slice ? { ...l, offsets: undefined } : l), prev.metaJson || ""],
   );
   return rows.length > 0;
 }
@@ -557,6 +690,13 @@ async function reduceWavWindow(src: Source, startSample: number, count: number, 
 
 async function decodeWindow(src: Source, ext: string, name: string, startSample: number, count: number, sink: PcmSink) {
   if (!(await hasFfmpeg())) return reduceWavWindow(src, startSample, count, sink);
+  if (readsInPlace(src.size)) {
+    const from = startSample / PCM_RATE;
+    return withStagedSource({ sub: src.sub, id: src.id, ext, layout: async () => src }, async (input) => {
+      await input.prepare(from);
+      return decodeFileWindow(input.path, from, count / PCM_RATE, sink);
+    });
+  }
   let started = false;
   try {
     return await withLocalSource(src, ext, (path) => {
@@ -586,7 +726,12 @@ async function decodeWindow(src: Source, ext: string, name: string, startSample:
 }
 
 /** Transcode one bounded step into ADPCM rows. */
-async function transcodeStep(src: Source, l: Layout, name: string): Promise<Layout> {
+async function transcodeStep(
+  src: Source,
+  l: Layout,
+  name: string,
+  decode: (startSample: number, count: number, sink: PcmSink) => Promise<number> = (a, n, sink) => decodeWindow(src, l.ext, name, a, n, sink),
+): Promise<Layout> {
   // Layouts written before stepRows existed used 20-minute steps.
   const stepRows = l.stepRows ?? 39;
   const stepSamples = stepRows * ROW_SAMPLES;
@@ -600,6 +745,7 @@ async function transcodeStep(src: Source, l: Layout, name: string): Promise<Layo
   const flush = async () => {
     if (!batch.length) return;
     const values: unknown[] = [src.sub, src.id];
+    await claimStaging(src.sub, src.id, batch.reduce((n, [, b]) => n + b.length, 0));
     const tuples = batch.map(([i, b]) => {
       values.push(PREPARED_BASE + i, b);
       return `($1, $2, $${values.length - 1}, $${values.length})`;
@@ -630,7 +776,7 @@ async function transcodeStep(src: Source, l: Layout, name: string): Promise<Layo
   const lookahead = PCM_RATE;
   let seen = 0;
   const extra: Buffer[] = [];
-  await decodeWindow(src, l.ext, name, startSample, stepSamples + lookahead, async (c) => {
+  await decode(startSample, stepSamples + lookahead, async (c) => {
     const room = Math.max(0, stepSamples * 2 - seen);
     seen += c.length;
     if (room > 0) await store(encoder.push(c.subarray(0, Math.min(room, c.length))));
@@ -654,16 +800,145 @@ async function transcodeStep(src: Source, l: Layout, name: string): Promise<Layo
   return { ...l, samples, step: l.step + 1 };
 }
 
+/** The slices of a streamed file held without a gap from the first one still needed. */
+async function heldStream(sub: string, id: string, total: number, s: Stream) {
+  const rows = await sql<{ chunk_index: number }>(
+    `select chunk_index from audio_stage_parts
+     where sub = $1 and upload_id = $2 and chunk_index >= $3 and chunk_index < $4 order by chunk_index asc`,
+    [sub, id, s.from, PREPARED_BASE],
+  );
+  let next = s.from;
+  for (const r of rows) {
+    if (Number(r.chunk_index) !== next) break;
+    next++;
+  }
+  const have = next >= total ? s.size : next * s.slice;
+  const cache = new Map<number, Buffer>();
+  const batch = Math.max(1, Math.floor((2 * 1024 * 1024) / s.slice));
+  const read = async (start: number, end: number): Promise<Buffer> => {
+    const stop = Math.min(end, have);
+    if (stop <= start) return Buffer.alloc(0);
+    const first = Math.floor(start / s.slice);
+    const last = Math.floor((stop - 1) / s.slice);
+    for (let i = first; i <= last; i++) {
+      if (cache.has(i)) continue;
+      let j = i;
+      while (j + 1 < next && (j < last || j - i < batch - 1) && !cache.has(j + 1)) j++;
+      (await readSlices(sub, id, i, j)).forEach((b, k) => cache.set(i + k, b));
+    }
+    const parts: Buffer[] = [];
+    for (let i = first; i <= last; i++) parts.push(cache.get(i)!);
+    const base = first * s.slice;
+    return Buffer.concat(parts).subarray(start - base, stop - base);
+  };
+  const forget = (before: number) => {
+    for (const i of cache.keys()) if (i < before) cache.delete(i);
+  };
+  return { next, have, read, forget };
+}
+
+const unstreamable = () =>
+  new DiarizeError(`Ce fichier ne peut pas être lu par morceaux au-delà de ${sizeCap(STAGE_MAX_TOTAL_BYTES)}. Exportez-le en MP3 ou découpez-le en fichiers plus courts.`, 422);
+
+async function advanceStream(sub: string, id: string, meta: StageMeta, s: Stream, name: string): Promise<PreparedWavJob | PrepareProgress> {
+  const held = await heldStream(sub, id, meta.total, s);
+  let layout = parseLayout(meta);
+  const ask = (l: Layout | null): PrepareProgress => ({ prepared: false, prepareStep: l?.step ?? 0, preparedSec: (l?.samples ?? 0) / PCM_RATE, need: held.next });
+  if (!layout) {
+    if (held.have < Math.min(s.size, STREAM_HEAD_BYTES)) return ask(null);
+    const index = (await hasFfmpeg()) ? await openFrameIndex(held.read, s.size) : null;
+    // A large tag (cover art) may push the first frames further in.
+    const early = held.have < s.size && held.have < STREAM_HELD_BYTES / 2;
+    if (early && (!index || index.at + 2 * 1024 * 1024 > held.have)) return ask(null);
+    if (!index || (held.have < s.size && index.at + 2 * 1024 * 1024 > held.have)) {
+      if (s.size > STAGE_MAX_TOTAL_BYTES || meta.total > STAGE_MAX_PARTS) throw unstreamable();
+      // Small enough to be held whole, as any other format.
+      await sql(`update audio_stage_uploads set meta_json = null where sub = $1 and upload_id = $2 and kind = 'upload'`, [sub, id]);
+      return { ...ask(null), whole: true };
+    }
+    layout = { codec: "adpcm", storage: "rows", dataStart: 0, samples: 0, step: 0, stepRows: STEP_ROWS, ext: index.kind, normalized: true, stream: { ...s, index } };
+  }
+  const stream = layout.stream!;
+  const idx = stream.index!;
+  const src: Source = { sub, id, offsets: [], size: s.size };
+  const stepRows = layout.stepRows ?? STEP_ROWS;
+  const stepSec = (stepRows * ROW_SAMPLES) / PCM_RATE;
+  const started = Date.now();
+  let next = layout;
+  let short = false;
+
+  for (let n = 0; n < PREPARE_MAX_STEPS && next.step >= 0; n++) {
+    const spent = Date.now() - started;
+    if (n > 0 && spent + spent / n > PREPARE_BUDGET_MS) break;
+    const from = next.step * stepSec;
+    const end = from + stepSec + 1 + STREAM_TAIL_SEC;
+    if (!(await extendPartialIndex(held.read, s.size, held.have, idx, end))) {
+      if ((held.next - stream.from) * stream.slice >= STREAM_HELD_BYTES - stream.slice) throw unstreamable();
+      short = true;
+      break;
+    }
+    if (idx.broken) throw unstreamable();
+    const p = seekPoint(idx, from - STREAM_LEAD_SEC);
+    const a = p ? p.at : 0;
+    let b = await frameAt(held.read, held.have, idx, end);
+    const last = idx.done && b >= idx.at;
+    if (last) b = s.size;
+    const bytes = await held.read(a, b);
+    await ensureStaging(sub, id, stepRows * ROW_BYTES);
+    next = await transcodeStep(src, next, name, async (startSample, count, sink) => {
+      const made = await decodeFrames(bytes, idx.kind, startSample / PCM_RATE - (p?.sec ?? 0), count / PCM_RATE, sink);
+      // Running out of audio in the middle of the file must not cut the recording short.
+      if (!last && made < (count - PCM_RATE / 2) * 2) {
+        throw new DiarizeError("Ce fichier audio est endommagé et ne peut pas être converti en entier. Exportez-le à nouveau depuis Plaud.", 422);
+      }
+      return made;
+    });
+    if (next.step >= 0) {
+      trimFrameIndex(idx, next.step * stepSec - STREAM_LEAD_SEC);
+      const keep = seekPoint(idx, next.step * stepSec - STREAM_LEAD_SEC);
+      stream.from = keep ? Math.floor(keep.at / stream.slice) : 0;
+      held.forget(stream.from);
+    }
+  }
+
+  if (next.step >= 0) {
+    if (!(await saveLayout(sub, id, meta, "preparing", next))) return currentProgress(sub, id);
+    if (stream.from > 0) {
+      await sql(`delete from audio_stage_parts where sub = $1 and upload_id = $2 and chunk_index < $3`, [sub, id, stream.from]);
+      stagingFreed();
+    }
+    return short ? ask(next) : { prepared: false, prepareStep: next.step, preparedSec: next.samples / PCM_RATE };
+  }
+  delete next.stream;
+  next = await planCuts(sub, id, next);
+  const job = jobOf(id, next);
+  if (!(await saveLayout(sub, id, meta, "wav", next))) return currentProgress(sub, id);
+  await sql(`delete from audio_stage_parts where sub = $1 and upload_id = $2 and chunk_index < $3`, [sub, id, PREPARED_BASE]);
+  stagingFreed();
+  return job;
+}
+
 /**
  * Advance preparation by one bounded step. Idempotent per `prepareStep`:
  * a retry of a step that already finished returns the current state.
  */
-export async function prepareStep(opts: {
+type PrepareAsk = {
   sub: string;
   uploadId: string;
   step: number;
   filename?: string;
-}): Promise<PreparedWavJob | PrepareProgress> {
+  /** The client can ask again for the same step while a large file is being opened. */
+  canWait?: boolean;
+};
+
+/** Longest time one request spends opening a large file before handing over to the next. */
+const OPEN_MS = 8_000;
+
+export function prepareStep(opts: PrepareAsk): Promise<PreparedWavJob | PrepareProgress> {
+  return guarded(opts.sub, opts.uploadId, () => advance(opts));
+}
+
+async function advance(opts: PrepareAsk): Promise<PreparedWavJob | PrepareProgress> {
   const sub = safeSubDir(opts.sub);
   const id = assertUploadId(opts.uploadId);
   const meta = await loadUpload(sub, id);
@@ -671,6 +946,19 @@ export async function prepareStep(opts: {
   const known = progressOf(id, meta);
   if (known && (!("prepared" in known) || known.prepareStep !== opts.step)) return known;
   if (!known && (meta.kind === "wav" || meta.kind === "preparing")) throw expired();
+  const stream = meta.kind === "wav" ? null : streamOf(meta);
+  if (stream) {
+    try {
+      return await advanceStream(sub, id, meta, stream, meta.name || opts.filename || "audio.bin");
+    } catch (err) {
+      // The same step, asked twice, may have finished meanwhile and erased its slices.
+      if (err instanceof DiarizeError && err.code === "expired") {
+        const now = await loadUpload(sub, id);
+        if (now && now.metaJson !== meta.metaJson) return currentProgress(sub, id);
+      }
+      throw err;
+    }
+  }
 
   const src = await openSource(sub, id, meta);
   const name = meta.name || opts.filename || "audio.bin";
@@ -694,6 +982,8 @@ export async function prepareStep(opts: {
     if (direct) {
       if (direct.samples > MAX_SAMPLES) throw tooLong();
       if (!direct.samples) throw new DiarizeError("Aucune partie audio après conversion.", 422);
+      const slice = src.offsets[1] ?? 0;
+      if (src.offsets.length > 1024 && src.offsets.every((o, i) => o === i * slice) && src.size <= slice * src.offsets.length) direct.slice = slice;
       direct.offsets = src.offsets;
       direct.size = src.size;
       direct = await planCuts(sub, id, direct);
@@ -704,11 +994,19 @@ export async function prepareStep(opts: {
   }
 
   const started = Date.now();
+  const stepBytes = (layout.stepRows ?? 39) * ROW_BYTES;
+  if (opts.canWait && readsInPlace(src.size) && (await hasFfmpeg())) {
+    const from = (layout.step * (layout.stepRows ?? 39) * ROW_SAMPLES) / PCM_RATE;
+    const ready = await withStagedSource({ sub, id, ext: layout.ext, layout: async () => src }, (input) => input.prepare(from, started + OPEN_MS));
+    if (!ready) return { prepared: false, prepareStep: layout.step, preparedSec: layout.samples / PCM_RATE, wait: true };
+  }
+  await ensureStaging(sub, id, stepBytes);
   let next = await transcodeStep(src, layout, name);
   // Chain steps while the next one is expected to end within the budget.
   for (let n = 1; n < PREPARE_MAX_STEPS && next.step >= 0; n++) {
     const spent = Date.now() - started;
     if (spent + spent / n > PREPARE_BUDGET_MS) break;
+    await ensureStaging(sub, id, stepBytes);
     next = await transcodeStep(src, next, name);
   }
   if (next.step >= 0) {
@@ -720,6 +1018,7 @@ export async function prepareStep(opts: {
   if (!(await saveLayout(sub, id, meta, "wav", next))) return currentProgress(sub, id);
   await dropLocalSource(`${sub}/${id}`);
   await sql(`delete from audio_stage_parts where sub = $1 and upload_id = $2 and chunk_index < $3`, [sub, id, PREPARED_BASE]);
+  stagingFreed();
   return job;
 }
 
@@ -742,7 +1041,8 @@ const toSample = (ms: number) => Math.round((ms * PCM_RATE) / 1000);
 /** Where a cut asked for at `ms` lands. The same `ms` always gives the same sample. */
 async function windowCut(sub: string, id: string, l: Layout, ms: number): Promise<number> {
   const at = toSample(ms);
-  const planned = partsOf(l)
+  // Without planned pauses, every cut looks for one now.
+  const planned = (l.cuts?.length ? partsOf(l) : [])
     .slice(1)
     .map((p) => p.start + HALF_OVERLAP)
     .find((c) => Math.round((c * 1000) / PCM_RATE) === ms);
@@ -817,11 +1117,7 @@ async function readRange(safeSub: string, id: string, l: Layout, start: number, 
 /** Several sample ranges in a few queries. */
 async function readRanges(sub: string, id: string, l: Layout, ranges: { from: number; to: number }[]): Promise<Uint8Array[]> {
   const offsets = l.offsets ?? [];
-  const sliceAt = (byte: number) => {
-    let i = 0;
-    while (i + 1 < offsets.length && offsets[i + 1]! <= byte) i++;
-    return i;
-  };
+  const sliceAt = (byte: number) => sliceIndex(offsets, byte);
   const spans = ranges.map(({ from, to }) => {
     if (l.codec === "pcm") {
       const a = l.dataStart + from * 2;
@@ -942,4 +1238,59 @@ export async function claimSpeakerRef(sub: string, uploadId: string, slot: numbe
     [safeSubDir(sub), assertUploadId(uploadId), name, buf(pcm)],
   );
   return rows[0]?.name ?? null;
+}
+
+export type ImportProgress = {
+  chunkTotal: number;
+  /** Slices held while more are needed, as flat [from, to) pairs. */
+  staged: number[];
+  /** Every slice the import needs has arrived. */
+  uploaded: boolean;
+  /** The file is sent a stretch at a time. */
+  streamed: boolean;
+  job: PreparedWavJob | PrepareProgress | null;
+};
+
+/** Where an unfinished import stands, or null when it is gone. */
+export async function importProgress(sub: string, uploadId: string): Promise<ImportProgress | null> {
+  const meta = await assertStageOwner(sub, uploadId);
+  if (!meta) return null;
+  const job = progressOf(uploadId, meta);
+  const stream = meta.kind === "wav" ? null : streamOf(meta);
+  if (job && !stream) return { chunkTotal: meta.total, staged: [], uploaded: true, streamed: false, job };
+  const rows = await sql<{ chunk_index: number }>(
+    `select chunk_index from audio_stage_parts where sub = $1 and upload_id = $2 and chunk_index >= $3 and chunk_index < $4 order by chunk_index asc`,
+    [meta.sub, uploadId, stream?.from ?? 0, PREPARED_BASE],
+  );
+  const staged: number[] = [];
+  const add = (i: number) => {
+    if (staged[staged.length - 1] === i) staged[staged.length - 1] = i + 1;
+    else staged.push(i, i + 1);
+  };
+  if (stream?.from) staged.push(0, stream.from);
+  for (const r of rows) add(Number(r.chunk_index));
+  const uploaded = staged.length === 2 && staged[0] === 0 && staged[1] === meta.total;
+  return { chunkTotal: meta.total, staged, uploaded, streamed: Boolean(stream), job };
+}
+
+/** Most bytes of finished parts one response carries. */
+const RESULTS_PAGE_BYTES = 256 * 1024;
+
+/** Finished parts of an import after the key `after`, a page at a time. */
+export async function finishedParts(sub: string, uploadId: string, after: string): Promise<{ parts: { key: string; payload: string }[]; next: string | null }> {
+  const rows = await sql<{ result_key: string; payload: string }>(
+    `select result_key, payload from audio_stage_results
+     where sub = $1 and upload_id = $2 and result_key > $3 and (result_key like 'openai:w:%' or result_key like 'precision:w:%')
+     order by result_key asc limit 65`,
+    [safeSubDir(sub), assertUploadId(uploadId), after],
+  );
+  const parts: { key: string; payload: string }[] = [];
+  let bytes = 0;
+  for (const r of rows.slice(0, 64)) {
+    const n = Buffer.byteLength(r.payload);
+    if (parts.length && bytes + n > RESULTS_PAGE_BYTES) break;
+    parts.push({ key: r.result_key, payload: r.payload });
+    bytes += n;
+  }
+  return { parts, next: parts.length < rows.length ? parts[parts.length - 1]!.key : null };
 }

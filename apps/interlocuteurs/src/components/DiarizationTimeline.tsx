@@ -1,22 +1,45 @@
 "use client";
 
+import { useMemo, useState } from "react";
+import { SESSION_AUDIO_SECONDS } from "../lib/audio-limits";
 import { formatClockSec } from "../lib/export-diarization";
-import type { DiarizationResult } from "../lib/diarization-types";
+import type { DiarizationResult, DiarizationSegment } from "../lib/diarization-types";
 import { speakerColor } from "./SpeakerEditor";
 
 type Props = {
   result: DiarizationResult;
 };
 
+const SEGMENTS_PAGE = 300;
+const BARS = 600;
+
+/** Over many hours, neighbouring segments of one speaker share a bar. */
+function thinBars(segments: DiarizationSegment[], duration: number): DiarizationSegment[] {
+  const cell = duration / BARS;
+  const bars: DiarizationSegment[] = [];
+  for (const s of segments) {
+    const last = bars[bars.length - 1];
+    if (last && Math.floor(last.start / cell) === Math.floor(s.start / cell)) {
+      last.end = Math.max(last.end, s.end);
+      last.overlap = last.overlap || s.overlap;
+    } else bars.push({ ...s });
+  }
+  return bars;
+}
+
 export function DiarizationTimeline({ result }: Props) {
   const duration = Math.max(result.durationSec, 0.1);
   const indexOf = new Map(result.speakers.map((s, i) => [s.id, i]));
   const labelOf = new Map(result.speakers.map((s) => [s.id, s.label]));
+  const long = result.durationSec > SESSION_AUDIO_SECONDS;
+  const [count, setCount] = useState(SEGMENTS_PAGE);
+  const bars = useMemo(() => (long ? thinBars(result.segments, duration) : result.segments), [long, result.segments, duration]);
+  const listed = long ? result.segments.slice(0, count) : result.segments;
 
   return (
     <div className="timeline" aria-label="Frise temporelle">
       <div className="timeline-track" role="img" aria-label="Segments par locuteur">
-        {result.segments.map((seg) => {
+        {bars.map((seg) => {
           const idx = indexOf.get(seg.speakerId) ?? 0;
           const left = (seg.start / duration) * 100;
           const width = Math.max(((seg.end - seg.start) / duration) * 100, 0.35);
@@ -41,7 +64,7 @@ export function DiarizationTimeline({ result }: Props) {
       </div>
 
       <ol className="segment-list">
-        {result.segments.map((seg) => {
+        {listed.map((seg) => {
           const idx = indexOf.get(seg.speakerId) ?? 0;
           const label = labelOf.get(seg.speakerId) ?? "Locuteur";
           return (
@@ -79,6 +102,11 @@ export function DiarizationTimeline({ result }: Props) {
           );
         })}
       </ol>
+      {listed.length < result.segments.length ? (
+        <button type="button" className="ghost-btn" onClick={() => setCount((c) => c + SEGMENTS_PAGE)}>
+          Afficher la suite ({result.segments.length - listed.length} segments restants)
+        </button>
+      ) : null}
     </div>
   );
 }

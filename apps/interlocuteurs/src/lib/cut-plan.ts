@@ -2,18 +2,28 @@
 
 /** Shortest piece between two cut points. */
 export const MIN_PIECE_MS = 500;
-/** Most pieces one file may be split into. */
-export const MAX_PIECES = 200;
+/** Most pieces one file may be split into. Each piece is its own server request. */
+export const MAX_PIECES = 2000;
+/** Rows of a long list shown at a time. */
+export const LIST_PAGE = 200;
 /** Audio bytes carried by one download response: the size of an upload slice. */
 export const CUT_READ_BYTES = 192 * 1024;
 /** Smallest download response after the gateway refused larger ones. */
 export const CUT_MIN_READ_BYTES = 48 * 1024;
-/** Largest exported piece. */
-export const CUT_MAX_OUTPUT_BYTES = 160 * 1024 * 1024;
-/** Exported audio a phone or tablet holds in memory at once. */
-export const CUT_MOBILE_EXPORT_BYTES = 128 * 1024 * 1024;
-/** Exported audio a computer holds in memory at once. */
-export const CUT_DESKTOP_EXPORT_BYTES = 320 * 1024 * 1024;
+/**
+ * Largest exported piece, well inside the 4 GiB that WAV and ZIP headers can
+ * describe. Large pieces pass through the database a stretch at a time.
+ */
+export const CUT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024 * 1024;
+/** Most of one exported piece held in the database at once. */
+export const CUT_HELD_BYTES = 160 * 1024 * 1024;
+/**
+ * Exported audio a phone or tablet holds in memory at once. iOS closes a tab
+ * that uses too much, and a download may briefly hold the export twice.
+ */
+export const CUT_MOBILE_EXPORT_BYTES = 256 * 1024 * 1024;
+/** Exported audio a computer holds at once; desktop browsers keep large blobs on disk. */
+export const CUT_DESKTOP_EXPORT_BYTES = 2 * 1024 * 1024 * 1024;
 /** Seconds of audio in one server-made listening clip (about 180 KiB). */
 export const PREVIEW_SECONDS = 36;
 
@@ -121,12 +131,12 @@ export function parseTime(raw: string): number | null {
   return Number.isFinite(sec) ? Math.round(sec * 1000) : null;
 }
 
-const TICKS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+const TICKS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 14400, 21600, 28800];
 
 /** Spacing of time-axis labels, in milliseconds. */
 export function tickStep(spanMs: number, widthPx: number, minPx = 80): number {
   const want = (spanMs / 1000) * (minPx / Math.max(1, widthPx));
-  return Math.round((TICKS.find((t) => t >= want) ?? 3600) * 1000);
+  return Math.round((TICKS.find((t) => t >= want) ?? 28800) * 1000);
 }
 
 export function fileBase(name: string): string {
@@ -183,4 +193,8 @@ export type CutProgress = {
   note?: string;
   /** No progress in this reply: ask again for the same step. */
   wait?: boolean;
+  /** The server is indexing a long file and made progress. */
+  indexing?: boolean;
+  /** Bytes ready to fetch while the piece is still being cut; fetched bytes are then freed. */
+  ready?: number;
 };

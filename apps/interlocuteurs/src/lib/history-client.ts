@@ -47,8 +47,10 @@ async function request<T>(url: string, init: RequestInit = {}, maxAttempts = 4):
       return body;
     } catch (err) {
       const retry = err instanceof HistoryError ? err.retryable : isTransientNetworkError(err);
-      if (!retry || attempt >= maxAttempts) throw err;
-      await backoff(attempt, err instanceof HistoryError && err.status === 429 ? 3_000 : 700);
+      const limited = err instanceof HistoryError && err.status === 429;
+      // Rate limits reset per minute, so wait those out longer.
+      if (!retry || attempt >= (limited ? Math.max(maxAttempts, 10) : maxAttempts)) throw err;
+      await backoff(attempt, limited ? 3_000 : 700);
     }
   }
 }

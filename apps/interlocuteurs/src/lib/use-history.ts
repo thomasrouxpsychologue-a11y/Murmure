@@ -19,6 +19,7 @@ type Pending = {
   timer: ReturnType<typeof setTimeout> | null;
   running: Promise<void> | null;
   deleted: boolean;
+  onStored?: () => void;
 };
 
 type Listener = (id: string, state: SaveState, summary?: HistorySummary, error?: string) => void;
@@ -53,6 +54,8 @@ function flush(id: string, keepalive = false): Promise<void> {
         emit(id, "saving");
         const summary = await saveHistoryEntry(p.entry, !p.exists, keepalive);
         p.exists = true;
+        p.onStored?.();
+        p.onStored = undefined;
         if (!p.dirty && !p.deleted) emit(id, "saved", summary);
       }
       if (p.deleted) pending.delete(id);
@@ -74,13 +77,14 @@ function flush(id: string, keepalive = false): Promise<void> {
   return p.running;
 }
 
-function queue(entry: HistoryEntry, exists: boolean, delay: number): Promise<void> {
+function queue(entry: HistoryEntry, exists: boolean, delay: number, onStored?: () => void): Promise<void> {
   let p = pending.get(entry.id);
   if (!p) {
     p = { entry, exists, dirty: true, timer: null, running: null, deleted: false };
     pending.set(entry.id, p);
   }
   p.entry = entry;
+  if (onStored) p.onStored = onStored;
   p.dirty = true;
   if (p.timer) clearTimeout(p.timer);
   p.timer = null;
@@ -97,8 +101,9 @@ function flushAll(keepalive = false) {
 if (typeof window !== "undefined") {
   window.addEventListener("pagehide", () => flushAll(true));
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") flushAll(true);
+    flushAll(document.visibilityState === "hidden");
   });
+  window.addEventListener("online", () => flushAll());
 }
 
 /** The stored Markdown file of an entry, once its pending edits are saved. */
@@ -147,10 +152,10 @@ export function useSavedResult() {
   const clear = useCallback(() => show(null, "idle"), [show]);
 
   const create = useCallback(
-    async (data: Omit<HistoryEntry, "id">) => {
-      const next = { ...data, id: newHistoryId() };
+    async (data: Omit<HistoryEntry, "id">, id = newHistoryId(), onStored?: () => void) => {
+      const next = { ...data, id };
       show(next, "saving");
-      await queue(next, false, 0);
+      await queue(next, false, 0, onStored);
     },
     [show],
   );
@@ -271,6 +276,7 @@ export function useHistoryList() {
   const remove = useCallback(async (id: string) => {
     const p = pending.get(id);
     if (p) {
+      p.onStored?.();
       p.deleted = true;
       if (p.timer) clearTimeout(p.timer);
       await p.running;

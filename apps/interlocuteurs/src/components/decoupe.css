@@ -156,3 +156,5 @@ select.cut-input {
 input.cut-input { -webkit-appearance: none; appearance: none; }
 .cut-top-status { display: grid; gap: 0.6rem; margin-bottom: 1rem; }
 .cut-piece-status { display: grid; gap: 0.6rem; flex-basis: 100%; min-width: 0; }
+
+.cut-pager { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 10px 0; }
