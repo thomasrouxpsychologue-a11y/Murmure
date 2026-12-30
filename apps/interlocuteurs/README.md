@@ -14,7 +14,7 @@
 ## Personnes présentes
 
 - Après le choix du fichier, une étape facultative demande les noms des personnes présentes et/ou leur nombre (1 à 10). « Passer cette étape » lance l’import sans aucune indication.
-- Le nombre limite les références de voix et contraint le regroupement des voix entre les parties. Deux noms ou plus valent ce nombre ; un nom seul ne le fixe pas.
+- Le nombre limite les références de voix et contraint le regroupement des voix entre les parties ; une voix restée sans empreinte reprend alors celle des fenêtres d’analyse qui la couvrent. Deux noms ou plus valent ce nombre ; un nom seul ne le fixe pas.
 - Les noms rejoignent le vocabulaire de transcription. Une voix reçoit un nom quand les paroles le montrent : présentation, interpellation suivie d’une réponse, ou élimination quand tout le monde est listé. Sinon elle reste « Locuteur N » et les noms libres sont proposés dans le résultat.
 - L’option « Noms donnés dans l’ordre de prise de parole » attribue les noms dans cet ordre.
 - La dernière liste est gardée sur l’appareil et peut être reprise ou oubliée.

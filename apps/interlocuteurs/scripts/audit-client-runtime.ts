@@ -271,6 +271,17 @@ async function main() {
   ]);
   assert.equal(flat(assembled), "un deux trois quatre cinq ?");
   assert.equal(flat(assemblePieces(pieces)), flat(stitchPieces(linkSpeakers(pieces))), "untimed parts keep the plain join");
+  // One print per part is missing: with a requested count, the windows keep the second voice apart.
+  const part = (offset: number, tag: string): Piece => ({
+    offset,
+    length: 12,
+    raw: [{ speaker: `${tag}:A`, text: "un", start: 0, end: 6 }, { speaker: `${tag}:B`, text: "deux", start: 6, end: 12 }],
+    voices: { [`${tag}:A`]: { vec: va } },
+    windows: [win(1, va), win(7, vb)],
+  });
+  const partial = [part(0, "0_0"), part(20, "0_20000")];
+  assert.deepEqual(assemblePieces(partial, 2).map((s) => s.speaker), ["S1", "S2", "S1", "S2"]);
+  assert.equal(flat(assemblePieces(partial)), flat(stitchPieces(linkSpeakers(partial))));
   console.log("ok word timing, voice check and boundary review");
 
   const turns = resultToTurns(buildDiarizationResult({ title: "t", method: "m", raw: [

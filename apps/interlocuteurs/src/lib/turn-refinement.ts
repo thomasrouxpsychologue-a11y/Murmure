@@ -258,9 +258,42 @@ function timesOf(s: RawDiarizedSegment): { words: string[]; times: number[] } | 
   return words.length && s.wordTimes.length === words.length * 2 ? { words, times: s.wordTimes } : null;
 }
 
+/**
+ * A busy server may leave some voices without a print. The short windows it
+ * did compute over such a voice stand in for it.
+ */
+function fillVoices(p: Piece): Piece {
+  if (!p.windows?.length) return p;
+  const voices = { ...p.voices };
+  const cover = (w: VoiceWindow, label: string, own: boolean) =>
+    p.raw.reduce((n, s) => {
+      if (((s.speaker || "A") === label) !== own || s.start == null || s.end == null) return n;
+      return n + Math.max(0, Math.min(s.end, w.t + w.d) - Math.max(s.start, w.t));
+    }, 0);
+  let filled = false;
+  for (const label of new Set(p.raw.map((s) => s.speaker || "A"))) {
+    if (voices[label]?.vec?.length) continue;
+    let sum: Float64Array | null = null;
+    for (const w of p.windows) {
+      if (cover(w, label, true) < w.d * 0.6 || cover(w, label, false) > w.d * 0.2) continue;
+      const v = unpackVoice(w.v);
+      if (!v.length || (sum && sum.length !== v.length)) continue;
+      sum ??= new Float64Array(v.length);
+      for (let i = 0; i < v.length; i++) sum[i]! += v[i]!;
+    }
+    if (sum) {
+      voices[label] = { vec: Array.from(unit(sum)) };
+      filled = true;
+    }
+  }
+  return filled ? { ...p, voices } : p;
+}
+
 /** Link speakers across parts, join the parts and refine who said each word. */
 export function assemblePieces(input: Piece[], speakerCount?: number): RawDiarizedSegment[] {
-  const pieces = [...input].sort((a, b) => a.offset - b.offset);
+  const sorted = [...input].sort((a, b) => a.offset - b.offset);
+  // Only a requested count says how many voices to keep apart.
+  const pieces = speakerCount && speakerCount > 1 ? sorted.map(fillVoices) : sorted;
   const linked = linkSpeakers(pieces, speakerCount);
   if (!pieces.some((p) => p.raw.some((s) => timesOf(s)))) return stitchPieces(linked);
 
