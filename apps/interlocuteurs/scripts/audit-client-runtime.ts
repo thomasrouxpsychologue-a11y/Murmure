@@ -701,6 +701,115 @@ async function main() {
     console.log("ok raised limits, lazy slices and assembly of many hours");
   }
 
+  // An interrupted import carries on where it stopped.
+  {
+    const dc = await import("../src/lib/diarize-chunks");
+    const store = await import("../src/lib/import-store");
+    const { resumePlan } = await import("../src/lib/adaptive-parts");
+    const limits = await import("../src/lib/audio-limits");
+    assert.ok(limits.MAX_AUDIO_SECONDS >= 8 * 3600 && limits.STREAM_MAX_BYTES >= 8 * 3600 * 32_000);
+
+    const plan = resumePlan(
+      [
+        { w: { fromMs: 0, toMs: 20_000 }, r: { lengthSec: 21 } },
+        { w: { fromMs: 40_000, toMs: 60_000 }, r: { lengthSec: 12, resumeMs: 49_000 } },
+        { w: { fromMs: 40_000, toMs: 45_000 }, r: { lengthSec: 7 } },
+      ],
+      100_000,
+    );
+    assert.equal(plan.kept.length, 2);
+    assert.deepEqual(plan.gaps, [{ fromMs: 20_000, toMs: 40_000 }]);
+    assert.deepEqual(plan.rest, { fromMs: 49_000, exactFrom: true });
+    assert.equal(plan.covered, 29);
+
+    type Done = { engine: string; fromMs: number; toMs?: number; part: unknown };
+    const cache: Done[] = [];
+    const staged = new Set<number>();
+    let fail: "none" | "quota" | "gone" = "quota";
+    let asked = 0;
+    let released = 0;
+    const ready = { ok: true, prepared: true, partCount: 5, durationSec: 200, partStartsSec: [0, 40, 80, 120, 160] };
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = init!.body as FormData;
+      const phase = String(form.get("phase"));
+      if (phase === "stage") staged.add(Number(form.get("chunkIndex")));
+      if (phase === "done") released++;
+      if (phase === "run") return Response.json(ready);
+      if (phase === "refs") return Response.json({ ok: true, ready: true });
+      if (phase === "resume") {
+        if (form.get("after")) return Response.json({ ok: true, done: cache.slice(1), next: null });
+        return Response.json({ ok: true, found: true, state: { chunkTotal: 3, staged: [], uploaded: true, streamed: false }, progress: ready, done: cache.slice(0, 1), next: "k" });
+      }
+      if (phase !== "part") return Response.json({ ok: true });
+      asked++;
+      const fromMs = Number(form.get("fromMs"));
+      const toMs = form.get("toMs") ? Number(form.get("toMs")) : undefined;
+      if (fail === "gone") return Response.json({ error: "Expiré.", retryable: false, code: "expired" }, { status: 410 });
+      if (fail === "quota" && cache.length >= 3) return Response.json({ error: "Crédits épuisés.", retryable: false, code: "quota" }, { status: 500 });
+      assert.ok(!cache.some((c) => fromMs >= c.fromMs && fromMs < (c.toMs ?? 200_000)), "nothing is transcribed twice");
+      const part = { ok: true, offsetSec: fromMs / 1000, lengthSec: ((toMs ?? 200_000) - fromMs) / 1000, diarizeMs: 5_000, budgetMs: 23_000, raw: [{ speaker: "S1", text: `mot${fromMs}.`, start: 3, end: 4 }] };
+      cache.push({ engine: "openai", fromMs, ...(toMs ? { toMs } : {}), part });
+      return Response.json(part);
+    }) as typeof fetch;
+    const parts = [0, 1, 2].map((i) => new File([new Uint8Array(1000).fill(i)], "a"));
+    const gateway = { parts, chunked: true, method: "server-mp3" as const, uploadName: "a.mp3", uploadMime: "audio/mpeg" };
+    const err = await dc.diarizePartsParallel({ gateway, title: "Séance", engine: "openai", options: { speakerCount: 2 }, keepUntilSaved: true }).catch((e) => e);
+    assert.equal(dc.canResume(err), "manual");
+    assert.equal(released, 0, "progress is kept");
+    const [job] = store.pendingImports();
+    assert.ok(job && job.held && job.title === "Séance" && job.options.speakerCount === 2);
+    assert.equal(await dc.matchSlices(job, parts), parts);
+    assert.equal(await dc.matchSlices(job, parts.map(() => new File([new Uint8Array(1000)], "b"))), null);
+    const before = cache.length;
+    fail = "none";
+    asked = 0;
+    staged.clear();
+    const notes: string[] = [];
+    const { point } = await dc.findImport(job);
+    const out = await dc.diarizeServerMp3Parts({ parts: [], title: "", engine: "openai", resume: point!, keepUntilSaved: true, onResume: (n) => notes.push(n) });
+    assert.equal(asked, cache.length - before);
+    assert.equal(staged.size, 0);
+    assert.ok(notes.some((n) => /déjà transcrites/.test(n)));
+    assert.equal(out.result.title, "Séance");
+    assert.equal(out.result.createdAt, job.createdAt);
+    assert.equal(out.uploadParts, 3);
+    assert.ok(out.markdown.includes("mot0."));
+    assert.equal(released, 0, "kept until the result is saved");
+    dc.releaseImport(out.uploadId);
+    assert.equal(released, 1);
+    assert.equal(store.pendingImports().length, 0);
+    fail = "gone";
+    const gone = await dc.diarizePartsParallel({ gateway, title: "t", engine: "openai", keepUntilSaved: true }).catch((e) => e);
+    assert.equal(dc.canResume(gone), null);
+    assert.equal(store.pendingImports().length, 0);
+
+    // A very large MP3 is sent as the server converts it.
+    const slice = 1024 * 1024;
+    const blob = new Blob([new Uint8Array(slice)]);
+    const many = Array.from({ length: 80 }, () => new File([blob], "a"));
+    const got = new Set<number>();
+    let most = 0;
+    let stepNo = 0;
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = init!.body as FormData;
+      const phase = String(form.get("phase"));
+      if (phase === "stage" || phase === "run") assert.equal(form.get("streamSize"), String(80 * slice));
+      if (phase === "stage") got.add(Number(form.get("chunkIndex")));
+      if (phase === "run") {
+        if (!stepNo) most = got.size;
+        if (got.size < 80) return Response.json({ ok: true, prepared: false, prepareStep: stepNo++, preparedSec: stepNo * 300, need: got.size });
+        return Response.json({ ok: true, prepared: true, partCount: 1, partStartsSec: [0], durationSec: 20 });
+      }
+      if (phase === "part") return Response.json({ ok: true, offsetSec: 0, lengthSec: 20, raw: [{ speaker: "S1", text: "Bonjour.", start: 1, end: 2 }] });
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+    await dc.diarizeServerMp3Parts({ parts: many, title: "t", engine: "openai", streamed: true });
+    assert.equal(most, limits.STREAM_AHEAD_BYTES / slice);
+    assert.equal(got.size, 80);
+    globalThis.fetch = realFetch;
+    console.log("ok interrupted imports resume and very large files are sent in stretches");
+  }
+
   {
     const cut = await import("../src/lib/cut-plan");
     const { CutSession } = await import("../src/lib/cut-client");

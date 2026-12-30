@@ -9,12 +9,12 @@
 const DB = "interlocuteurs-slices";
 const STORE = "blocks";
 const BLOCK_BYTES = 4 * 1024 * 1024;
-const STALE_MS = 12 * 3600 * 1000;
+const STALE_MS = 24 * 3600 * 1000;
 /** Safari sometimes leaves a storage request unanswered. */
 const TX_MS = 15_000;
 
 type Reader = (from: number, to: number) => Promise<ArrayBuffer>;
-type Source = { size: number; read: Reader; blob?: Blob; drop?: () => Promise<void> };
+type Source = { size: number; read: Reader; blob?: Blob; drop?: () => Promise<void>; spool?: string };
 
 const sources = new WeakMap<File, { source: Source; from: number; to: number }>();
 
@@ -71,6 +71,11 @@ export async function dropSlices(parts: File[]): Promise<void> {
   await (parts[0] && sources.get(parts[0]))?.source.drop?.().catch(() => undefined);
 }
 
+/** Name of the device copy behind these slices, to find it again after a reload. */
+export function spoolOf(parts: File[]): string | undefined {
+  return (parts[0] && sources.get(parts[0]))?.source.spool;
+}
+
 /* ---------- Device storage ---------- */
 
 function within<T>(work: Promise<T>, ms = TX_MS): Promise<T> {
@@ -111,15 +116,10 @@ export type Spool = {
 /** The copy this page made last. A page prepares one import at a time. */
 let latest: (() => Promise<void>) | null = null;
 
-/** Open a temporary copy on the device. Rejects when there is no room for `size` bytes. */
-export async function openSpool(size: number): Promise<Spool> {
-  await latest?.().catch(() => undefined);
-  const est = await within(Promise.resolve(navigator.storage?.estimate?.()), 3_000).catch(() => undefined);
-  if (est?.quota && est.quota - (est.usage ?? 0) < size) throw new Error("storage full");
-  let db = await openDb();
-  const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const range = (k: string) => IDBKeyRange.bound([k, 0], [k, Infinity]);
+const range = (k: string) => IDBKeyRange.bound([k, 0], [k, Infinity]);
 
+function connect(first: IDBDatabase) {
+  let db = first;
   const tx = async <T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T> | void): Promise<T> => {
     const run = () =>
       within(
@@ -140,27 +140,14 @@ export async function openSpool(size: number): Promise<Spool> {
       return run();
     }
   };
+  return { tx, close: () => db.close() };
+}
 
-  const keys = await tx<IDBValidKey[]>("readonly", (s) => s.getAllKeys());
-  for (const k of new Set(keys.map((key) => String((key as IDBValidKey[])[0])))) {
-    if (Date.now() - parseInt(k, 10) > STALE_MS) await tx("readwrite", (s) => void s.delete(range(k)));
-  }
-
-  let count = 0;
-  let total = 0;
-  let cur = new Uint8Array(BLOCK_BYTES);
-  let fill = 0;
+function reader(c: ReturnType<typeof connect>, id: string) {
   let cached: { i: number; bytes: ArrayBuffer } | null = null;
-  const flush = async () => {
-    if (!fill) return;
-    const bytes = cur.buffer.slice(0, fill) as ArrayBuffer;
-    await tx("readwrite", (s) => s.put(bytes, [id, count]));
-    count++;
-    fill = 0;
-  };
   const block = async (i: number) => {
     if (cached?.i === i) return cached.bytes;
-    const bytes = await tx<ArrayBuffer | undefined>("readonly", (s) => s.get([id, i]));
+    const bytes = await c.tx<ArrayBuffer | undefined>("readonly", (s) => s.get([id, i]));
     if (!bytes) throw lost();
     cached = { i, bytes };
     return bytes;
@@ -169,9 +156,9 @@ export async function openSpool(size: number): Promise<Spool> {
     if (latest === drop) latest = null;
     cached = null;
     try {
-      await tx("readwrite", (s) => void s.delete(range(id)));
+      await c.tx("readwrite", (s) => void s.delete(range(id)));
     } finally {
-      db.close();
+      c.close();
     }
   };
   const read: Reader = async (from, to) => {
@@ -187,7 +174,83 @@ export async function openSpool(size: number): Promise<Spool> {
     }
     return out.buffer;
   };
-  latest = drop;
+  return { block, drop, read };
+}
+
+/** Copies that unfinished imports still need. */
+let inUse: () => string[] = () => [];
+export function protectSpools(ids: () => string[]) {
+  inUse = ids;
+}
+
+/** The slices of a copy made before the page was reloaded, or null when it is gone. */
+export async function reopenSpool(id: string, size: number, budget: number): Promise<File[] | null> {
+  try {
+    const c = connect(await openDb());
+    const r = reader(c, id);
+    try {
+      await r.read(Math.max(0, size - 1), size);
+    } catch {
+      c.close();
+      return null;
+    }
+    return lazySlices({ size, read: r.read, drop: r.drop, spool: id }, budget);
+  } catch {
+    return null;
+  }
+}
+
+export async function dropSpool(id: string): Promise<void> {
+  try {
+    const c = connect(await openDb());
+    await reader(c, id).drop();
+  } catch {
+    /* removed later as stale */
+  }
+}
+
+/** Copy slices held in memory or read from the picked file to the device, so a reload finds them. */
+export async function keepOnDevice(parts: File[]): Promise<string | undefined> {
+  const known = spoolOf(parts);
+  if (known) return known;
+  let spool: Spool | null = null;
+  try {
+    spool = await openSpool(parts.reduce((n, p) => n + p.size, 0), true);
+    for (const p of parts) await spool.write(new Uint8Array(await p.arrayBuffer()));
+    return spoolOf(await spool.slices(parts[0]!.size));
+  } catch {
+    await spool?.drop().catch(() => undefined);
+    return undefined;
+  }
+}
+
+/** Open a temporary copy on the device. Rejects when there is no room for `size` bytes. */
+export async function openSpool(size: number, aside = false): Promise<Spool> {
+  if (!aside) await latest?.().catch(() => undefined);
+  const est = await within(Promise.resolve(navigator.storage?.estimate?.()), 3_000).catch(() => undefined);
+  if (est?.quota && est.quota - (est.usage ?? 0) < size) throw new Error("storage full");
+  const c = connect(await openDb());
+  const tx = c.tx;
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+  const keys = await tx<IDBValidKey[]>("readonly", (s) => s.getAllKeys());
+  for (const k of new Set(keys.map((key) => String((key as IDBValidKey[])[0])))) {
+    if (Date.now() - parseInt(k, 10) > STALE_MS) await tx("readwrite", (s) => void s.delete(range(k)));
+  }
+
+  let count = 0;
+  let total = 0;
+  let cur = new Uint8Array(BLOCK_BYTES);
+  let fill = 0;
+  const flush = async () => {
+    if (!fill) return;
+    const bytes = cur.buffer.slice(0, fill) as ArrayBuffer;
+    await tx("readwrite", (s) => s.put(bytes, [id, count]));
+    count++;
+    fill = 0;
+  };
+  const { block, drop, read } = reader(c, id);
+  if (!aside) latest = async () => (inUse().includes(id) ? undefined : drop());
   return {
     write: async (bytes) => {
       for (let p = 0; p < bytes.length; ) {
@@ -208,7 +271,7 @@ export async function openSpool(size: number): Promise<Spool> {
     slices: async (budget) => {
       await flush();
       cur = new Uint8Array(0);
-      return lazySlices({ size: total, read, drop }, budget);
+      return lazySlices({ size: total, read, drop, spool: id }, budget);
     },
     drop,
   };

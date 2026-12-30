@@ -153,7 +153,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-30e");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-30g");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -666,6 +666,7 @@ async function main() {
 
   await (await import("./audit-decoupe-server")).auditDecoupeServer();
   await (await import("./audit-storage-server")).auditStorageServer();
+  await (await import("./audit-resume-server")).auditResumeServer();
 
   // A published host without a database fails fast and says why.
   const savedUrl = process.env.DATABASE_URL;

@@ -279,6 +279,35 @@ export async function decodeFileWindow(
   return runFfmpeg(bin, [...input, ...output], null, sink);
 }
 
+/**
+ * Decode `lengthSec` seconds of a stretch of raw MP3 or AAC frames, `skipSec`
+ * after its start. The lead-in is trimmed after decoding, which leaves no gap.
+ */
+export async function decodeFrames(bytes: Uint8Array, kind: "mp3" | "aac", skipSec: number, lengthSec: number, sink: PcmSink): Promise<number> {
+  const bin = await resolveFfmpegBin();
+  if (!bin) {
+    throw new DiarizeError("ffmpeg indisponible sur le serveur — impossible de convertir cet audio. Exportez en WAV depuis Plaud.", 503, false);
+  }
+  const output = [...OUTPUT_ARGS];
+  output[output.indexOf("-t") + 1] = lengthSec.toFixed(4);
+  const seek = skipSec > 0 ? ["-ss", skipSec.toFixed(4)] : [];
+  let dir: string | null = null;
+  try {
+    let path = "";
+    try {
+      dir = await fs.mkdtemp(join(tmpdir(), "interlocuteurs-norm-"));
+      path = join(dir, `input.${kind}`);
+      await fs.writeFile(path, bytes);
+    } catch {
+      path = "";
+    }
+    if (path) return await runFfmpeg(bin, ["-protocol_whitelist", "file", "-f", kind, "-i", path, ...seek, ...output], null, sink);
+    return await runFfmpeg(bin, ["-protocol_whitelist", "pipe", "-f", kind, "-i", "pipe:0", ...seek, ...output], bytes, sink);
+  } finally {
+    if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 setLoopbackCheck(async (url, ms) => {
   const bin = await resolveFfmpegBin();
   if (!bin) return false;

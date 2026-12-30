@@ -131,12 +131,12 @@ export function parseTime(raw: string): number | null {
   return Number.isFinite(sec) ? Math.round(sec * 1000) : null;
 }
 
-const TICKS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 14400, 21600];
+const TICKS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 14400, 21600, 28800];
 
 /** Spacing of time-axis labels, in milliseconds. */
 export function tickStep(spanMs: number, widthPx: number, minPx = 80): number {
   const want = (spanMs / 1000) * (minPx / Math.max(1, widthPx));
-  return Math.round((TICKS.find((t) => t >= want) ?? 21600) * 1000);
+  return Math.round((TICKS.find((t) => t >= want) ?? 28800) * 1000);
 }
 
 export function fileBase(name: string): string {

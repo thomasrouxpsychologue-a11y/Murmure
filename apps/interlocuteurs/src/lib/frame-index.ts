@@ -22,7 +22,9 @@ export type FrameIndex = {
   broken?: boolean;
 };
 
-export type ReadRange = (start: number, end: number) => Promise<Buffer>;
+export type ReadRange = (start: number, end: number) => Promise<Uint8Array>;
+
+const latin1 = (b: Uint8Array, from: number, to: number) => String.fromCharCode(...b.subarray(from, to));
 
 type Frame = { len: number; samples: number; rate: number };
 
@@ -31,7 +33,7 @@ const V1 = [[], [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416
 const V2 = [[], [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256], [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]];
 const AAC_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 
-function mp3Frame(b: Buffer, o: number): Frame | null {
+function mp3Frame(b: Uint8Array, o: number): Frame | null {
   if (o + 4 > b.length || b[o] !== 0xff || (b[o + 1]! & 0xe0) !== 0xe0) return null;
   const version = (b[o + 1]! >> 3) & 3;
   const layer = 4 - ((b[o + 1]! >> 1) & 3);
@@ -46,7 +48,7 @@ function mp3Frame(b: Buffer, o: number): Frame | null {
   return len > 4 ? { len, samples, rate } : null;
 }
 
-function adtsFrame(b: Buffer, o: number): Frame | null {
+function adtsFrame(b: Uint8Array, o: number): Frame | null {
   if (o + 7 > b.length || b[o] !== 0xff || (b[o + 1]! & 0xf6) !== 0xf0) return null;
   const rate = AAC_RATES[(b[o + 2]! >> 2) & 15];
   const len = ((b[o + 3]! & 3) << 11) | (b[o + 4]! << 3) | (b[o + 5]! >> 5);
@@ -56,14 +58,14 @@ function adtsFrame(b: Buffer, o: number): Frame | null {
 
 const frameOf = (kind: FrameKind) => (kind === "mp3" ? mp3Frame : adtsFrame);
 
-function id3Size(b: Buffer, o: number): number {
-  if (o + 10 > b.length || b.toString("latin1", o, o + 3) !== "ID3") return 0;
+function id3Size(b: Uint8Array, o: number): number {
+  if (o + 10 > b.length || latin1(b, o, o + 3) !== "ID3") return 0;
   const n = ((b[o + 6]! & 127) << 21) | ((b[o + 7]! & 127) << 14) | ((b[o + 8]! & 127) << 7) | (b[o + 9]! & 127);
   return 10 + n + (b[o + 5]! & 0x10 ? 10 : 0);
 }
 
 /** First offset from `o` where several frames of one rate follow each other. */
-function sync(kind: FrameKind, b: Buffer, o: number, rate = 0): number {
+function sync(kind: FrameKind, b: Uint8Array, o: number, rate = 0): number {
   const parse = frameOf(kind);
   for (let i = o; i + 8 < b.length; i++) {
     if (b[i] !== 0xff) continue;
@@ -100,7 +102,7 @@ export async function openFrameIndex(read: ReadRange, size: number): Promise<Fra
   else if (mp3Frame(b, 0)) kind = "mp3";
   else {
     // Only a file that opened with a tag may have junk before its first frame.
-    if (!at || /^(fLaC|OggS|RIFF|FORM)/.test(b.toString("latin1", 0, 4))) return null;
+    if (!at || /^(fLaC|OggS|RIFF|FORM)/.test(latin1(b, 0, 4))) return null;
     kind = "mp3";
   }
   const first = sync(kind, b, 0);
@@ -109,7 +111,7 @@ export async function openFrameIndex(read: ReadRange, size: number): Promise<Fra
   let start = at + first;
   let delay = 0;
   if (kind === "mp3") {
-    const head = b.toString("latin1", first, first + f.len);
+    const head = latin1(b, first, first + f.len);
     const tag = head.search(/Xing|Info|VBRI/);
     if (tag > 0 && tag < 48) {
       start += f.len;
@@ -132,7 +134,7 @@ async function walk(
 ): Promise<{ at: number; sample: number; end: "stop" | "eof" | "broken" }> {
   const parse = frameOf(idx.kind);
   let base = at;
-  let b: Buffer = Buffer.alloc(0);
+  let b: Uint8Array = new Uint8Array(0);
   for (;;) {
     if (stop(at, sample)) return { at, sample, end: "stop" };
     if (at + 8 > size) return { at, sample, end: "eof" };
@@ -153,7 +155,7 @@ async function walk(
     const skip = id3Size(b, 0);
     if (skip) {
       at += skip;
-      b = Buffer.alloc(0);
+      b = new Uint8Array(0);
       base = at;
       continue;
     }
@@ -181,6 +183,41 @@ export async function extendFrameIndex(read: ReadRange, size: number, idx: Frame
   idx.sample = r.sample;
   if (r.end === "eof") idx.done = true;
   if (r.end === "broken") idx.broken = true;
+}
+
+/**
+ * Extend the index through the first `have` bytes of a file of `size` bytes.
+ * Returns false when more of the file is needed to reach `untilSec`.
+ */
+export async function extendPartialIndex(read: ReadRange, size: number, have: number, idx: FrameIndex, untilSec: number): Promise<boolean> {
+  if (have >= size) {
+    await extendFrameIndex(read, size, idx, untilSec);
+    return true;
+  }
+  if (idx.done || idx.broken) return true;
+  const until = untilSec * idx.rate + idx.delay;
+  const gap = POINT_SEC * idx.rate;
+  let last = idx.points[idx.points.length - 2]!;
+  // Stop well before the end of what is held, so that it is never taken for the end of the stream.
+  const edge = have - 1024 * 1024;
+  const r = await walk(read, have, idx, idx.at, idx.sample, (at, sample) => {
+    if (sample - last >= gap) {
+      idx.points.push(sample, at);
+      last = sample;
+    }
+    return sample >= until || at >= edge;
+  });
+  idx.at = r.at;
+  idx.sample = r.sample;
+  if (r.end === "broken") idx.broken = true;
+  return r.sample >= until || Boolean(idx.broken);
+}
+
+/** Forget the points before the one that serves `sec`. */
+export function trimFrameIndex(idx: FrameIndex, sec: number): void {
+  const p = pointBefore(idx, sec * idx.rate + idx.delay);
+  const i = idx.points.findIndex((v, k) => k % 2 === 0 && v === p.sample);
+  if (i > 0) idx.points = idx.points.slice(i);
 }
 
 function pointBefore(idx: FrameIndex, sample: number): { sample: number; at: number } {

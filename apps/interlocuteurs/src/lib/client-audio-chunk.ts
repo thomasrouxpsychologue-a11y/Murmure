@@ -10,8 +10,10 @@ import {
   PCM_BYTES_PER_SEC,
   sizeCap,
   STAGE_TOTAL_BYTES,
+  STREAM_MAX_BYTES,
   WHOLE_COPY_BYTES,
 } from "./audio-limits";
+import { openFrameIndex } from "./frame-index";
 import { openSpool, resliceLazy, slicesOfBlob, type Spool } from "./slice-store";
 import { canReduceWav, parseWavInfo, Pcm16kReducer, wavHeader16k } from "./wav-split";
 
@@ -30,6 +32,8 @@ export type ClientChunkResult = {
   /** Name and MIME of the reassembled bytes. */
   uploadName: string;
   uploadMime: string;
+  /** A raw MP3 or AAC stream too large to be held whole on the server: sent as it is converted. */
+  streamed?: boolean;
 };
 
 function sliceBudget(partBytes: number): number {
@@ -45,12 +49,19 @@ function chunkFile(bits: BlobPart[], i: number): File {
 
 const yieldToUi = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
-function assertStagedSize(size: number) {
-  if (size > STAGE_TOTAL_BYTES) {
+function assertStagedSize(size: number, cap = STAGE_TOTAL_BYTES) {
+  if (size > cap) {
     throw new Error(
-      `Fichier trop volumineux (${Math.round(size / (1024 * 1024))} Mo, max ${sizeCap(STAGE_TOTAL_BYTES)}). Exportez en MP3 ou découpez l’enregistrement.`,
+      `Fichier trop volumineux (${Math.round(size / (1024 * 1024))} Mo, max ${sizeCap(cap)}). ${cap > STAGE_TOTAL_BYTES ? "Découpez l’enregistrement." : "Exportez en MP3 ou découpez l’enregistrement."}`,
     );
   }
+}
+
+/** Whether the server can convert this file while it arrives. */
+async function isStream(blob: Blob): Promise<boolean> {
+  const read = async (a: number, b: number) => new Uint8Array(await blob.slice(a, Math.min(b, blob.size)).arrayBuffer());
+  const index = await openFrameIndex(read, blob.size);
+  return Boolean(index && index.at < 32 * 1024 * 1024);
 }
 
 /** Storage for a large file on Safari, or null to keep it in memory. */
@@ -93,8 +104,9 @@ async function splitOpaqueForServerReassemblyFromBlob(
   blob: Blob,
   budget: number,
   onProgress?: ClientChunkProgress,
+  cap = STAGE_TOTAL_BYTES,
 ): Promise<File[]> {
-  assertStagedSize(blob.size);
+  assertStagedSize(blob.size, cap);
   if (blob.size > WHOLE_COPY_BYTES) {
     const lazy = isAppleWebKit() ? await spoolBlob(blob, budget, onProgress) : slicesOfBlob(blob, budget);
     if (lazy) {
@@ -255,9 +267,11 @@ export async function prepareClientWhisperParts(
       return { parts: reduced, chunked: reduced.length > 1, method: "server-mp3", uploadName: "audio.wav", uploadMime: "audio/wav" };
     }
   }
-  const parts = await splitOpaqueForServerReassemblyFromBlob(blob, budget, opts?.onProgress);
+  const streamed = blob.size > STAGE_TOTAL_BYTES && (sniffed === "mp3" || sniffed === "aac") && (await isStream(blob));
+  const parts = await splitOpaqueForServerReassemblyFromBlob(blob, budget, opts?.onProgress, streamed ? STREAM_MAX_BYTES : STAGE_TOTAL_BYTES);
   if (!parts.length) throw new Error("Fichier audio vide.");
   return {
+    ...(streamed ? { streamed } : {}),
     parts,
     chunked: parts.length > 1,
     method: "server-mp3",
@@ -268,5 +282,5 @@ export async function prepareClientWhisperParts(
 
 /** Re-slice already prepared parts into smaller ones after a gateway 413. */
 export async function resliceParts(parts: File[], partBytes: number): Promise<File[]> {
-  return resliceLazy(parts, sliceBudget(partBytes)) ?? splitOpaqueForServerReassemblyFromBlob(new Blob(parts), sliceBudget(partBytes));
+  return resliceLazy(parts, sliceBudget(partBytes)) ?? splitOpaqueForServerReassemblyFromBlob(new Blob(parts), sliceBudget(partBytes), undefined, STREAM_MAX_BYTES);
 }

@@ -31,6 +31,19 @@ export const STAGE_TOTAL_BYTES = 256 * 1024 * 1024;
 /** Enough slices to carry STAGE_TOTAL_BYTES at MIN_UPLOAD_BYTES. */
 export const STAGE_SLICE_LIMIT = STAGE_TOTAL_BYTES / MIN_UPLOAD_BYTES; // 4096
 /**
+ * Largest MP3 or AAC file accepted for one import. Above STAGE_TOTAL_BYTES such
+ * a file is sent a stretch at a time and each stretch is erased once converted,
+ * so the database never holds it whole. 8 h take 880 MiB at 256 kbit/s, the
+ * bitrate Plaud announces, and 1.1 GiB at 320 kbit/s, the most MP3 allows.
+ */
+export const STREAM_MAX_BYTES = 1280 * 1024 * 1024;
+/** Enough slices to carry STREAM_MAX_BYTES at MIN_UPLOAD_BYTES. */
+export const STREAM_SLICE_LIMIT = STREAM_MAX_BYTES / MIN_UPLOAD_BYTES; // 20480
+/** Bytes of such a file the browser sends ahead of the conversion. */
+export const STREAM_AHEAD_BYTES = 32 * 1024 * 1024;
+/** Most unconverted bytes of such a file the server holds. */
+export const STREAM_HELD_BYTES = 96 * 1024 * 1024;
+/**
  * Up to this size a file is copied whole: into memory in the browser and onto
  * the server's temporary disk. Larger files are read slice by slice.
  */
@@ -39,7 +52,7 @@ export const WHOLE_COPY_BYTES = 128 * 1024 * 1024;
 /** "128 Mo", "2 Go" */
 export function sizeCap(bytes: number): string {
   const gib = bytes / (1024 * 1024 * 1024);
-  return gib >= 1 ? `${String(Math.round(gib * 10) / 10).replace(".", ",")} Go` : `${Math.round(bytes / (1024 * 1024))} Mo`;
+  return gib >= 1 ? `${String(Math.round(gib * 100) / 100).replace(".", ",")} Go` : `${Math.round(bytes / (1024 * 1024))} Mo`;
 }
 
 /** Target PCM: mono, 16 kHz, 16-bit. */
@@ -56,9 +69,10 @@ export const CHUNK_OVERLAP_SECONDS = 2;
 /**
  * Longest recording accepted for one import. Its prepared audio takes about
  * 28 MiB per hour of STAGING_BUDGET_BYTES, and the open page drives the whole
- * import, about 10 min of work per hour of audio.
+ * import, about 10 min of work per hour of audio. An interrupted import
+ * carries on where it stopped.
  */
-export const MAX_AUDIO_SECONDS = 6 * 60 * 60;
+export const MAX_AUDIO_SECONDS = 8 * 60 * 60;
 /** Recordings up to this length keep the preparation and assembly tuned for sessions. */
 export const SESSION_AUDIO_SECONDS = 2 * 60 * 60;
 /** Encoders pad the end of a file; a recording of exactly the limit stays accepted. */
