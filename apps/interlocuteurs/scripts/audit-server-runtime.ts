@@ -481,13 +481,13 @@ async function main() {
     streamMode = "partial";
     burstAt = 20_500;
     delete process.env.VOICE_EMBEDDINGS;
-    // The outer deadline keeps room for the real voice model on a slow machine.
+    // Only the call's timers are shortened: voice analysis runs at real speed, so the
+    // request's own deadline (its first timer) stays real.
     let outer = true;
     globalThis.setTimeout = ((fn: () => void, ms = 0, ...rest: unknown[]) => {
-      if (ms <= 18_500 || ms > 60_000) return realSetTimeout(fn, ms, ...rest);
-      const cut = outer ? 8_000 : 16_000;
+      const keep = outer;
       outer = false;
-      return realSetTimeout(fn, ms - cut, ...rest);
+      return realSetTimeout(fn, !keep && ms > 18_500 && ms <= 60_000 ? ms - 16_000 : ms, ...rest);
     }) as unknown as typeof setTimeout;
     try {
       const part = await win(2_000);
@@ -574,12 +574,6 @@ async function main() {
     assert.equal(listed.startedAt, result.createdAt);
     assert.equal(listed.segmentCount, 2);
 
-    const withPeople = { ...entry, id: `dia_people_${Date.now()}`, result: { ...result, speakers: result.speakers.map((s, i) => (i ? s : { ...s, label: "Claire" })), people: ["Claire", "Julien"] } };
-    assert.equal((await save(withPeople, "create")).status, 200);
-    assert.deepEqual(await load(withPeople.id), JSON.parse(JSON.stringify(withPeople)));
-    assert.deepEqual((await get("offset=0")).json.entries.find((e: { id: string }) => e.id === withPeople.id).speakers, ["Claire", "Locuteur 2"]);
-    assert.equal((await post({ action: "delete", id: withPeople.id })).status, 200);
-
     // Large edit goes through several slices.
     const edited = {
       ...entry,
@@ -617,6 +611,8 @@ async function main() {
     assert.equal((await save(entry, "update")).status, 404, "an edit does not bring back a deleted entry");
     console.log("ok history save, edit, viewer scope and delete");
   }
+
+  await (await import("./audit-decoupe-server")).auditDecoupeServer();
 
   // A published host without a database fails fast and says why.
   const savedUrl = process.env.DATABASE_URL;

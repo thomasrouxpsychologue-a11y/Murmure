@@ -570,6 +570,67 @@ async function main() {
   assert.equal(formatRemaining(58_000), "environ 1 min restante");
   assert.equal(formatRemaining(150_000), "environ 3 min restantes");
   console.log("ok remaining-time estimate");
+
+  {
+    const cut = await import("../src/lib/cut-plan");
+    const { CutSession } = await import("../src/lib/cut-client");
+    const { zipFiles } = await import("../src/lib/zip-store");
+    assert.deepEqual(["90", "1:30", "1:30,5", "01:02:03", "1m30", "2 min", "45s"].map(cut.parseTime), [90_000, 90_000, 90_500, 3_723_000, 90_000, 120_000, 45_000]);
+    for (const bad of ["", "abc", "1:75", "-3", "1:"]) assert.equal(cut.parseTime(bad), null, bad);
+    assert.equal(cut.formatTime(3_723_500), "1:02:03,5");
+    assert.equal(cut.parseTime(cut.formatTime(83_400)), 83_400);
+    assert.deepEqual(cut.splitEqual(90_000, 3), { cuts: [30_000, 60_000] });
+    assert.deepEqual(cut.splitEvery(60_200, 20_000), { cuts: [20_000, 40_000] });
+    assert.ok("error" in cut.splitEqual(1000, 5) && "error" in cut.splitEvery(7_200_000, 1000) && "error" in cut.splitEvery(10_000, 10_000));
+    assert.ok(cut.cutRefusal([5000], 5200, 10_000) && cut.cutRefusal([], 200, 10_000) && !cut.cutRefusal([5000], 5200, 10_000, 0));
+    assert.equal(cut.clampCut([2000, 5000, 8000], 1, 9000, 10_000), 7500);
+    assert.deepEqual(cut.piecesOf([4000], 10_000).map((x) => [x.startMs, x.endMs]), [[0, 4000], [4000, 10_000]]);
+    assert.equal(cut.pieceName("Séance 1.mp3", 2, 5, "mp3"), "Seance_1_03.mp3");
+    assert.match(readFileSync(join(root, "src/components/LaunchChooser.tsx"), "utf8"), /href="\/decoupe"/);
+    const zip = new Uint8Array(await (await zipFiles([{ name: "a.txt", blob: new Blob(["hello"]) }])).arrayBuffer());
+    assert.equal(new DataView(zip.buffer).getUint32(14, true), 0x3610a686, "zip crc32");
+
+    // Upload slices stay at 192 KiB and an expired server copy is sent again.
+    const source = new Uint8Array(700_000).map((_, i) => i % 251);
+    const got = new Map<string, Uint8Array[]>();
+    let expire = true;
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = init!.body as FormData;
+      const id = String(form.get("uploadId"));
+      const framed = (head: unknown, body: Uint8Array) => new Response(cut.encodeFrame(head, body) as BodyInit, { headers: { "content-type": "application/octet-stream" } });
+      switch (form.get("phase")) {
+        case "stage": {
+          const b = new Uint8Array(await (form.get("audio") as Blob).arrayBuffer());
+          assert.ok(b.length <= CLIENT_UPLOAD_BYTES);
+          const list = got.get(id) ?? [];
+          list[Number(form.get("chunkIndex"))] = b;
+          got.set(id, list);
+          return Response.json({ ok: true });
+        }
+        case "analyze": return Response.json({ ok: true, done: true, info: { durationMs: 10_000, peakCount: 4 } });
+        case "peaks": return framed({ ok: true }, new Uint8Array([1, 2, 3, 4]));
+        case "cut":
+          if (expire) {
+            expire = false;
+            return Response.json({ error: "x", code: "expired", retryable: false }, { status: 410 });
+          }
+          return framed({ done: true, step: 1, share: 1, ext: "mp3", mime: "audio/mpeg", size: source.length }, source.subarray(0, cut.CUT_READ_BYTES));
+        case "read": {
+          const o = Number(form.get("offset"));
+          return framed({ ok: true }, source.subarray(o, o + Number(form.get("len"))));
+        }
+        default: return Response.json({ ok: true });
+      }
+    }) as typeof fetch;
+    const { session } = await CutSession.open(new Blob([source]), "a.mp3", () => undefined);
+    assert.deepEqual([...session.peaks], [1, 2, 3, 4]);
+    const piece = await session.cut(0, 5000, "original", () => undefined);
+    assert.ok(Buffer.from(await piece.blob.arrayBuffer()).equals(source));
+    assert.equal(got.size, 2);
+    for (const list of got.values()) assert.ok(Buffer.concat(list).equals(source));
+    globalThis.fetch = realFetch;
+    console.log("ok decoupe cut points, time parsing, slices and re-upload");
+  }
 }
 
 main().catch((err) => {

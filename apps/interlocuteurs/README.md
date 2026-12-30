@@ -9,6 +9,7 @@
 | `/` | — | Choix Téléphone / Ordinateur |
 | `/mobile` | **OpenAI seul** | Import Plaud → narration — aucun bruit sidecar |
 | `/ipad` | **OpenAI seul** | Mise en page large et tactile : deux colonnes en paysage, une en portrait |
+| `/decoupe` | ffmpeg (serveur) | Découpe d’un audio sur sa forme d’onde, sur téléphone, iPad et ordinateur |
 | `/desktop` | **pyannote (UI)** + OpenAI secours | Choix moteur + champs `DIARIZE_PRECISION_URL` / `DIARIZE_PRECISION_TOKEN` |
 
 ## Personnes présentes
@@ -33,6 +34,14 @@
 - Un échec définitif arrête les requêtes en cours et affiche l’étape et son statut, par exemple `[transcription 3/6 · HTTP 500]`.
 - Le build échoue si le binaire ffmpeg embarqué manque.
 - `phase=done` libère l’import.
+
+## Découpe
+
+- `/decoupe` affiche la forme d’onde d’un audio avec un axe temporel, un zoom, un défilement et la lecture. Les coupes se placent au toucher ou au glisser, en saisissant un temps, en N parties égales ou toutes les X secondes.
+- `/api/decoupe` reçoit le fichier en tranches de 192 Kio. ffmpeg calcule la forme d’onde et les coupes par étapes courtes ; chaque morceau revient en tranches de 192 Kio au plus. Aucun décodage Web Audio : la lecture passe par un élément `<audio>`, avec des extraits MP3 du serveur si le navigateur ne lit pas le format.
+- L’export garde le format d’origine quand c’est possible (MP3, M4A, OGG, Opus, WEBM, WAV, FLAC, AIFF, CAF, WMA), sinon MP3 ou WAV. « Tout exporter » produit une archive ZIP. Le navigateur garde au plus 128 Mio d’exports sur téléphone et tablette (320 Mio sur ordinateur) ; les conversions WAV et MP3 sont ajustées pour tenir dans cette limite.
+- « Importer ce morceau » envoie le morceau vers `/mobile`, `/ipad` ou `/desktop`, où il suit l’import habituel.
+- Mêmes limites que l’import : 2 h et 128 Mio envoyés. Un WAV PCM plus lourd (jusqu’à 1 Gio) est réduit en mono pendant l’envoi.
 
 ## Historique
 
