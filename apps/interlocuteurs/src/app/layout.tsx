@@ -28,7 +28,6 @@ export const metadata: Metadata = {
   description:
     "Diarisation seule : import Plaud (WAV, MP3, M4A, ALAC, FLAC…) → narration texte. Résumé dans Murmure.",
   applicationName: "Interlocuteurs",
-  manifest: "/manifest.webmanifest",
   appleWebApp: {
     capable: true,
     title: "Interlocuteurs",
@@ -36,8 +35,8 @@ export const metadata: Metadata = {
   },
   icons: {
     icon: [
-      { url: "/icon.png", type: "image/png" },
-      { url: "/favicon.ico", sizes: "any" },
+      { url: "/icons/icon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/favicon.ico", sizes: "16x16 32x32 48x48" },
     ],
     apple: [{ url: "/apple-icon.png", sizes: "180x180", type: "image/png" }],
   },

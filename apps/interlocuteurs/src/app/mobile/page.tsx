@@ -1,5 +1,11 @@
 import { DiarizeApp } from "../../components/DiarizeApp";
+import { ManifestLink } from "../../components/ManifestLink";
 
 export default function MobilePage() {
-  return <DiarizeApp surface="mobile" />;
+  return (
+    <>
+      <ManifestLink />
+      <DiarizeApp surface="mobile" />
+    </>
+  );
 }
