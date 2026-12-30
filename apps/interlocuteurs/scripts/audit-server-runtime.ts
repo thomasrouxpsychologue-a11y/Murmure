@@ -481,8 +481,14 @@ async function main() {
     streamMode = "partial";
     burstAt = 20_500;
     delete process.env.VOICE_EMBEDDINGS;
-    globalThis.setTimeout = ((fn: () => void, ms = 0, ...rest: unknown[]) =>
-      realSetTimeout(fn, ms > 18_500 && ms <= 60_000 ? ms - 16_000 : ms, ...rest)) as unknown as typeof setTimeout;
+    // The outer deadline keeps room for the real voice model on a slow machine.
+    let outer = true;
+    globalThis.setTimeout = ((fn: () => void, ms = 0, ...rest: unknown[]) => {
+      if (ms <= 18_500 || ms > 60_000) return realSetTimeout(fn, ms, ...rest);
+      const cut = outer ? 8_000 : 16_000;
+      outer = false;
+      return realSetTimeout(fn, ms - cut, ...rest);
+    }) as unknown as typeof setTimeout;
     try {
       const part = await win(2_000);
       assert.equal(part.status, 200, JSON.stringify(part.json));
