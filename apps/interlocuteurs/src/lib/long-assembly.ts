@@ -84,7 +84,7 @@ function lookup(out: RawDiarizedSegment[]) {
   };
 }
 
-function found(st: Stretch, k: number, out: RawDiarizedSegment[]): Found[] {
+function found(st: Stretch, k: number, out: RawDiarizedSegment[], counted: boolean): Found[] {
   const by = new Map<string, Found>();
   const first = st.pieces[0]!;
   const last = st.pieces[st.pieces.length - 1]!;
@@ -96,7 +96,25 @@ function found(st: Stretch, k: number, out: RawDiarizedSegment[]): Found[] {
   }
   const who = lookup(out);
   const windows = new Map<string, ArrayLike<number>[]>();
+  const mixed = new Set<Found>();
   for (const p of st.pieces) {
+    // With a requested count, one heard voice may have been split in two: its print then fits neither.
+    const split = new Set<string>();
+    if (counted && p.windows?.length) {
+      const into = new Map<string, Map<string, number>>();
+      for (const s of p.raw) {
+        const a = p.offset + (s.start ?? 0);
+        const b = p.offset + (s.end ?? s.start ?? 0);
+        const label = who(a, b);
+        if (!label) continue;
+        const m = into.get(s.speaker) ?? into.set(s.speaker, new Map()).get(s.speaker)!;
+        m.set(label, (m.get(label) ?? 0) + (b - a));
+      }
+      for (const [label, m] of into) {
+        const total = [...m.values()].reduce((x, y) => x + y, 0);
+        if ([...m.values()].filter((t) => t >= 2 && t >= total * 0.2).length > 1) split.add(label);
+      }
+    }
     for (const s of p.raw) {
       const a = p.offset + (s.start ?? 0);
       const b = p.offset + (s.end ?? s.start ?? 0);
@@ -104,6 +122,7 @@ function found(st: Stretch, k: number, out: RawDiarizedSegment[]): Found[] {
       if (!f) continue;
       const vec = p.voices?.[s.speaker]?.vec;
       if (vec?.length) f.prints.push(vec);
+      if (split.has(s.speaker)) mixed.add(f);
       if (isRef(s.speaker)) f.refs.set(s.speaker, (f.refs.get(s.speaker) ?? 0) + (b - a));
     }
     for (const w of p.windows ?? []) {
@@ -113,7 +132,11 @@ function found(st: Stretch, k: number, out: RawDiarizedSegment[]): Found[] {
       if (v.length) (windows.get(label) ?? windows.set(label, []).get(label)!).push(v);
     }
   }
-  for (const f of by.values()) if (f.prints.length < SHARES) f.prints.push(...(windows.get(f.label) ?? []));
+  for (const f of by.values()) {
+    const own = windows.get(f.label) ?? [];
+    if (mixed.has(f) && own.length >= SHARES) f.prints = own;
+    else if (f.prints.length < SHARES) f.prints.push(...own);
+  }
   return [...by.values()];
 }
 
@@ -201,7 +224,7 @@ export function assemblePieces(input: Piece[], speakerCount?: number): RawDiariz
   const keep = (k: number) => outs[k]!.filter((s) => mid(s) >= sts[k]!.from && mid(s) < sts[k]!.to);
   if (speakerCount === 1) return sts.flatMap((_, k) => keep(k).map((s) => ({ ...s, speaker: "S1" })));
 
-  const all = sts.flatMap((st, k) => found(st, k, outs[k]!));
+  const all = sts.flatMap((st, k) => found(st, k, outs[k]!, (speakerCount ?? 0) > 1));
   const names = linkStretches(all, sts, speakerCount);
   const map = new Map(all.map((f) => [`${f.stretch}|${f.label}`, names.get(f)!]));
   return sts.flatMap((_, k) => keep(k).map((s) => ({ ...s, speaker: map.get(`${k}|${s.speaker}`) ?? s.speaker })));

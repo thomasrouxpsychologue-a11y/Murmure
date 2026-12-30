@@ -334,7 +334,9 @@ async function handlePart(form: FormData, viewerSub: string, uploadId: string, e
   } else if (linkable && raw.length) {
     voices = await voiceEmbeddings(pcm, raw, budget.left()).catch(() => ({}));
   }
-  if (scan && raw.some((s) => s.wordTimes) && (multi || several)) {
+  // A single voice heard where several were announced may hide another one.
+  const merged = !several && (speakerCount ?? 0) > 1;
+  if (scan && raw.some((s) => s.wordTimes) && (multi || several || merged)) {
     const changes = raw.slice(1).flatMap((s, i) => (s.speaker !== raw[i]!.speaker ? [s.wordTimes?.[0] ?? s.start ?? 0] : []));
     if (pace.resumeMs == null) windows = await scan.finish(changes, Math.min(SCAN_EXTRA_MS, budget.left()));
   } else {

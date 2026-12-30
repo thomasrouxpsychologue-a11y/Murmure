@@ -12,6 +12,14 @@
 | `/decoupe` | ffmpeg (serveur) | Découpe d’un audio sur sa forme d’onde, sur téléphone, iPad et ordinateur |
 | `/desktop` | **pyannote (UI)** + OpenAI secours | Choix moteur + champs `DIARIZE_PRECISION_URL` / `DIARIZE_PRECISION_TOKEN` |
 
+## Personnes présentes
+
+- Après le choix du fichier, ou « Importer ce morceau » depuis `/decoupe`, une étape facultative demande les noms des personnes présentes et/ou leur nombre (1 à 20). « Passer cette étape » lance l’import sans aucune indication.
+- Le nombre limite les références de voix et contraint le regroupement des voix entre les parties ; une voix restée sans empreinte reprend alors celle des fenêtres d’analyse qui la couvrent. S’il manque des voix, une voix brève mais distincte peut former son propre groupe, et l’affinage final sépare une voix qui en réunit deux nettement différentes. Sans indice suffisant, aucune voix n’est inventée. Deux noms ou plus valent ce nombre ; un nom seul ne le fixe pas.
+- Les noms rejoignent le vocabulaire de transcription. Une voix reçoit un nom quand les paroles le montrent : présentation, interpellation suivie d’une réponse, ou élimination quand tout le monde est listé. Sinon elle reste « Locuteur N » et les noms libres sont proposés dans le résultat.
+- L’option « Noms donnés dans l’ordre de prise de parole » attribue les noms dans cet ordre.
+- La dernière liste est gardée sur l’appareil et peut être reprise ou oubliée.
+
 ## Pipeline anti-502
 
 - Tous les formats, téléphone et ordinateur : le fichier est envoyé en tranches de 192 Kio (`phase=stage`) stockées en SQL. Aucun décodage Web Audio.
@@ -35,7 +43,7 @@
 - `/decoupe` affiche la forme d’onde d’un audio avec un axe temporel, un zoom, un défilement et la lecture. Les coupes se placent au toucher ou au glisser, en saisissant un temps, en N parties égales ou toutes les X secondes.
 - `/api/decoupe` reçoit le fichier en tranches de 192 Kio. ffmpeg calcule la forme d’onde et les coupes par étapes courtes ; chaque morceau revient en tranches de 192 Kio au plus. Aucun décodage Web Audio : la lecture passe par un élément `<audio>`, avec des extraits MP3 du serveur si le navigateur ne lit pas le format.
 - L’export garde le format d’origine quand c’est possible (MP3, M4A, OGG, Opus, WEBM, WAV, FLAC, AIFF, CAF, WMA), sinon MP3 ou WAV. « Tout exporter » produit une archive ZIP. Le navigateur garde au plus 256 Mio d’exports sur téléphone et tablette (2 Gio sur ordinateur) ; les conversions sont ajustées pour tenir dans cette limite. Un morceau de plus de 32 Mio est récupéré pendant sa découpe, par tranches d’environ 16 Mio aussitôt effacées de la base. Un morceau de plus de 256 Mio tiré d’un gros fichier est lu directement (MP3) ou construit par fenêtres (AAC, FLAC, WAV, MP3).
-- « Importer ce morceau » envoie le morceau vers `/mobile`, `/ipad` ou `/desktop`, où il suit l’import habituel.
+- « Importer ce morceau » envoie le morceau vers `/mobile`, `/ipad` ou `/desktop`, où il suit l’import habituel, étape des personnes présentes comprise.
 - Mêmes limites que l’import : 6 h et 256 Mio envoyés. Un WAV PCM plus lourd (jusqu’à 4 Gio) est réduit en mono pendant l’envoi. Jusqu’à 2000 morceaux, affichés par pages de 200.
 
 ## Limites
@@ -47,7 +55,7 @@
 | Audio envoyé | 256 Mio (4 Gio pour un WAV PCM) | Un fichier de cette taille et 6 h d’audio préparé tiennent ensemble dans le budget ; 4 Gio est le maximum d’un en-tête WAV. |
 | Export de `/decoupe` | 2 Gio sur ordinateur, 256 Mio sur téléphone et tablette | En-têtes WAV et ZIP ; mémoire d’un onglet iOS Safari. |
 | Morceaux dans `/decoupe` | 2000 | Chaque morceau demande ses propres requêtes. |
-| Nombre de locuteurs choisi | 1 à 20 | Au-delà de 6 voix dans un même passage de 45 s, le rapprochement des voix perd en fiabilité. |
+| Personnes présentes ou nombre choisi | 1 à 20 | Au-delà de 6 voix dans un même passage de 45 s, le rapprochement des voix perd en fiabilité. |
 | Vocabulaire | 4000 caractères, 200 termes de 100 caractères | Mots-clés acceptés par le modèle de transcription. |
 | Entrée d’historique | 32 Mio, nombre d’entrées illimité | Une heure de parole pèse environ 0,5 Mio. |
 | Requête | 512 Kio et 24 s | Passerelle d’hébergement ; contournée par des tranches de 192 Kio et des étapes courtes. |
@@ -63,7 +71,7 @@
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-30d`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-30e`).
 
 | Secret | Rôle |
 |--------|------|

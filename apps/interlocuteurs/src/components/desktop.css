@@ -751,3 +751,14 @@
     font-size: 16px;
   }
 }
+
+.desk .people-add .ghost-btn {
+  min-height: 2.75rem;
+}
+
+.desk .speaker-row:has(.speaker-choices) {
+  align-content: start;
+}
+.desk .people-order .engine-option {
+  justify-self: start;
+}

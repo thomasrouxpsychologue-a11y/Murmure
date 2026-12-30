@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useEffect, useRef } from "react";
 import { hasPendingPiece, takePendingPiece } from "../lib/cut-handoff";
-import { MAX_SPEAKER_COUNT, MAX_VOCABULARY_CHARS } from "../lib/import-options";
+import { MAX_VOCABULARY_CHARS } from "../lib/import-options";
 import { formatRemaining } from "../lib/import-eta";
 import { MURMURE_LIVE_URL } from "../lib/murmure-link";
 import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
@@ -11,6 +11,7 @@ import { useDiarize } from "../lib/use-diarize";
 import { DesktopLayout } from "./DesktopLayout";
 import { DiarizationHistory } from "./DiarizationHistory";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
+import { PeopleStep } from "./PeopleStep";
 
 export type DiarizeSurface = "mobile" | "ipad" | "desktop";
 
@@ -38,7 +39,7 @@ export function DiarizeApp({ surface }: Props) {
     });
   }
 
-  // A piece sent from /decoupe goes through the same import as a picked file.
+  // A piece sent from /decoupe goes through the same import, people step included, as a picked file.
   const { apiStatus, importPickedFile } = d;
   useEffect(() => {
     if (!apiStatus || !hasPendingPiece()) return;
@@ -54,23 +55,7 @@ export function DiarizeApp({ surface }: Props) {
     !d.authSessionLost && (openAiOnly ? openaiUp : openaiUp || precisionUp);
 
   const options = (
-    <fieldset className="import-options" disabled={d.busy}>
-      <legend className="engine-legend">Options (facultatif)</legend>
-      <label className="import-option">
-        <span>Nombre de locuteurs</span>
-        <select
-          id="speaker-count"
-          value={d.speakerCount}
-          onChange={(e) => d.setSpeakerCount(e.target.value)}
-        >
-          <option value="">Automatique</option>
-          {Array.from({ length: MAX_SPEAKER_COUNT }, (_, i) => (
-            <option key={i + 1} value={String(i + 1)}>
-              {i + 1}
-            </option>
-          ))}
-        </select>
-      </label>
+    <div className="import-options">
       <label className="import-option import-option-wide">
         <span>Vocabulaire : noms et mots fréquents</span>
         <input
@@ -89,10 +74,21 @@ export function DiarizeApp({ surface }: Props) {
           }}
         />
       </label>
-    </fieldset>
+    </div>
   );
+  const step = d.awaiting ? (
+    <PeopleStep
+      file={d.awaiting}
+      disabled={!canImport}
+      extra={options}
+      autoFocus={surface === "desktop"}
+      onStart={(choice) => void d.startImport(choice)}
+      onSkip={() => void d.startImport()}
+      onCancel={d.cancelImport}
+    />
+  ) : null;
 
-  if (!isMobile) return <DesktopLayout d={d} canImport={canImport} options={options} ipad={isIpad} />;
+  if (!isMobile) return <DesktopLayout d={d} canImport={canImport} step={step} ipad={isIpad} />;
 
   return (
     <div className={`shell shell-${surface}`}>
@@ -138,47 +134,49 @@ export function DiarizeApp({ surface }: Props) {
             </p>
           </div>
 
-          <div className={`dropzone dropzone-${surface}${d.busy ? " is-busy" : ""}`}>
-            <p className="drop-title">Import Plaud (audio)</p>
-            <p className="drop-hint">
-              Choisissez un export Plaud (WAV, MP3, M4A, AAC, ALAC, FLAC, OGG, CAF, WEBM…). Sans type MIME (iOS) : détection automatique + conversion serveur.
-            </p>
-            <p className="plaud-badge" role="note">
-              Diarisation · Plaud → texte
-            </p>
+          <div className={`dropzone dropzone-${surface}${d.busy ? " is-busy" : ""}${step ? " has-step" : ""}`}>
+            {step ?? (
+              <>
+              <p className="drop-title">Import Plaud (audio)</p>
+              <p className="drop-hint">
+                Choisissez un export Plaud (WAV, MP3, M4A, AAC, ALAC, FLAC, OGG, CAF, WEBM…). Sans type MIME (iOS) : détection automatique + conversion serveur.
+              </p>
+              <p className="plaud-badge" role="note">
+                Diarisation · Plaud → texte
+              </p>
 
-            {options}
-
-            <div className="cta-row">
-              {/*
-                Label→input (not only button.click) — more reliable on iOS Safari
-                when the programmatic picker gesture is lost after async work.
-              */}
-              <label
-                className={`solid-btn file-picker-label${
-                  d.busy || d.apiStatus == null || !canImport ? " is-disabled" : ""
-                }`}
-                aria-disabled={d.busy || d.apiStatus == null || !canImport}
-              >
-                {d.busy
-                  ? "Diarisation…"
-                  : d.apiStatus == null
-                    ? "Vérification…"
-                    : !canImport
-                      ? "OpenAI indisponible"
-                      : "Importer audio Plaud"}
-                <input
-                  ref={inputRef}
-                  className="file-input"
-                  type="file"
-                  accept={PLAUD_FILE_ACCEPT}
-                  disabled={d.busy || d.apiStatus == null || !canImport}
-                  onChange={(e) => {
-                    void onFileInputChange(e.target);
-                  }}
-                />
-              </label>
-            </div>
+              <div className="cta-row">
+                {/*
+                  Label→input (not only button.click) — more reliable on iOS Safari
+                  when the programmatic picker gesture is lost after async work.
+                */}
+                <label
+                  className={`solid-btn file-picker-label${
+                    d.busy || d.apiStatus == null || !canImport ? " is-disabled" : ""
+                  }`}
+                  aria-disabled={d.busy || d.apiStatus == null || !canImport}
+                >
+                  {d.busy
+                    ? "Diarisation…"
+                    : d.apiStatus == null
+                      ? "Vérification…"
+                      : !canImport
+                        ? "OpenAI indisponible"
+                        : "Importer audio Plaud"}
+                  <input
+                    ref={inputRef}
+                    className="file-input"
+                    type="file"
+                    accept={PLAUD_FILE_ACCEPT}
+                    disabled={d.busy || d.apiStatus == null || !canImport}
+                    onChange={(e) => {
+                      void onFileInputChange(e.target);
+                    }}
+                  />
+                </label>
+              </div>
+              </>
+            )}
             {d.busy ? (
               <div className="progress-pulse" aria-hidden>
                 <span />
@@ -227,7 +225,7 @@ export function DiarizeApp({ surface }: Props) {
                 {d.apiStatus.setupHint}
               </p>
             ) : null}
-            {isMobile && openaiUp && !d.authSessionLost && d.apiStatus?.stageDbBackend !== "none" ? (
+            {isMobile && !step && openaiUp && !d.authSessionLost && d.apiStatus?.stageDbBackend !== "none" ? (
               <p className="phone-ready" role="status">
                 Prêt sur téléphone — OpenAI · import Plaud · narration texte.
               </p>

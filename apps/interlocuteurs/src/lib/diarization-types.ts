@@ -37,6 +37,8 @@ export type DiarizationResult = {
   durationSec: number;
   /** Raw segment count before any UI merge. */
   rawSegmentCount: number;
+  /** People the user listed as present before the import. */
+  people?: string[];
 };
 
 export type RawDiarizedSegment = {
