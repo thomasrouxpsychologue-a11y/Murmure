@@ -170,7 +170,7 @@ function reducedWav(file: Blob, info: WavInfo, frames: number, rate: number): Up
         }
       }
       const skip = Math.max(0, from - 44 - first * 2);
-      const at = Math.max(0, 44 - from);
+      const at = Math.min(out.length, Math.max(0, 44 - from));
       out.set(pcm.subarray(skip, skip + out.length - at), at);
       return out.buffer;
     },
