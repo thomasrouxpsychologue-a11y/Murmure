@@ -1,6 +1,6 @@
 "use client";
 
-/** Exact Murmure pipeline — no parasitic steps. */
+/** Exact Murmure pipeline — text diarization in, CR out. */
 export type PipelineStepId =
   | "file"
   | "raw"
@@ -14,13 +14,8 @@ export type ImportPhase =
   | {
       kind: "raw";
       fileName: string;
-      /** Transcription in progress */
       progress?: boolean;
-      part?: number;
-      parts?: number;
-      background?: boolean;
       note?: string;
-      /** Raw text ready to show */
       transcript?: string;
     }
   | { kind: "plan"; fileName: string; transcript: string }
@@ -40,8 +35,8 @@ type Props = {
 };
 
 const STEPS: { id: PipelineStepId; label: string }[] = [
-  { id: "file", label: "1. Fichier" },
-  { id: "raw", label: "2. Texte brut" },
+  { id: "file", label: "1. Texte" },
+  { id: "raw", label: "2. Prêt" },
   { id: "plan", label: "3. Plan" },
   { id: "docx", label: "4. Document" },
   { id: "save", label: "5. Validation" },
@@ -101,23 +96,18 @@ export function ImportFlowStatus({ phase, completedNotice }: Props) {
     case "idle":
       break;
     case "file":
-      headline = "1 — Fichier choisi";
+      headline = "1 — Diarisation texte reçue";
       detail = phase.fileName;
       break;
     case "raw":
-      if (phase.background) {
-        headline = "2 — Pause (reprise auto)";
-        detail = phase.note || "Écran verrouillé — la retranscription reprendra.";
-      } else if (phase.progress) {
-        headline =
-          phase.parts && phase.part
-            ? `2 — Retranscription ${phase.part}/${phase.parts}`
-            : "2 — Retranscription brute…";
-        detail = phase.note || "Production du texte brut (Whisper).";
-      } else {
-        headline = "2 — Texte brut prêt";
-        detail = "Étape terminée. Choisissez ensuite le plan.";
-      }
+      headline = phase.progress
+        ? "2 — Préparation du texte…"
+        : "2 — Texte prêt";
+      detail =
+        phase.note ||
+        (phase.progress
+          ? "Lecture de la diarisation…"
+          : "Étape terminée. Choisissez ensuite le plan.");
       break;
     case "plan":
       headline = "3 — Choix du plan";

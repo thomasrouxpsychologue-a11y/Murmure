@@ -1,13 +1,23 @@
 "use client";
 
 import Link from "next/link";
+import { useEffect, useState } from "react";
 import { INTERLOCUTEURS_LIVE_URL } from "../lib/sister-apps";
 
 /**
- * Root entry: choose phone vs desktop for Murmure (résumé).
+ * Root entry: choose phone, iPad or desktop for Murmure (résumé).
  * Diarization stays in Interlocuteurs.
  */
 export function LaunchChooser() {
+  // Interlocuteurs opens `/?from=interlocuteurs…`: carry that to the chosen surface.
+  const [handoff, setHandoff] = useState("");
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("from") === "interlocuteurs" && params.get("via")) {
+      setHandoff(`?${params.toString()}`);
+    }
+  }, []);
+
   return (
     <div className="shell shell-chooser">
       <div className="atmosphere" aria-hidden />
@@ -16,13 +26,20 @@ export function LaunchChooser() {
           <p className="brand">Murmure</p>
           <h1 className="headline">Résumé clinique</h1>
           <p className="lede">
-            Une seule chose : partir d’une narration (souvent depuis{" "}
+            Une seule chose : partir d’une diarisation texte (souvent depuis{" "}
             <strong>Interlocuteurs</strong>) et produire un compte rendu.
-            Téléphone et ordinateur — même parcours.
+            Téléphone, iPad et ordinateur — même parcours. Pas d’audio ici.
           </p>
 
+          {handoff ? (
+            <p className="step-complete-toast" role="status">
+              Narration Interlocuteurs prête — choisissez votre appareil pour
+              continuer.
+            </p>
+          ) : null}
+
           <div className="chooser-cards">
-            <Link href="/mobile" className="chooser-card chooser-mobile">
+            <Link href={`/mobile${handoff}`} className="chooser-card chooser-mobile">
               <span className="chooser-kicker">Téléphone</span>
               <span className="chooser-title">Résumé mobile</span>
               <span className="chooser-copy">
@@ -30,12 +47,20 @@ export function LaunchChooser() {
                 document → validation.
               </span>
             </Link>
-            <Link href="/desktop" className="chooser-card chooser-desktop">
+            <Link href={`/ipad${handoff}`} className="chooser-card chooser-ipad">
+              <span className="chooser-kicker">iPad</span>
+              <span className="chooser-title">Confort tactile</span>
+              <span className="chooser-copy">
+                Lecture confortable des notes, en portrait comme en paysage.
+                Le plan reste à côté du texte en paysage.
+              </span>
+            </Link>
+            <Link href={`/desktop${handoff}`} className="chooser-card chooser-desktop">
               <span className="chooser-kicker">Ordinateur</span>
               <span className="chooser-title">Résumé bureau</span>
               <span className="chooser-copy">
-                Même flux résumé sur grand écran. Pas de diarisation ici —
-                utilisez Interlocuteurs pour Plaud.
+                Même flux résumé sur grand écran. Import texte uniquement —
+                la diarisation Plaud se fait dans Interlocuteurs.
               </span>
             </Link>
           </div>

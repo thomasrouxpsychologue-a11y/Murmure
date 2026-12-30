@@ -30,6 +30,14 @@ export async function POST(request: Request) {
       return jsonError("Trop de requêtes. Réessayez dans une minute.", 429);
     }
 
+    const contentLength = Number(request.headers.get("content-length") || "0");
+    if (contentLength > 3_500_000) {
+      return jsonError(
+        "Texte trop volumineux (413). Raccourcissez avant diarisation texte.",
+        413,
+      );
+    }
+
     let body: { transcript?: string; title?: string; createdAt?: string };
     try {
       body = (await request.json()) as {
@@ -47,6 +55,13 @@ export async function POST(request: Request) {
 
     if (transcript.length < 20) {
       return jsonError("Texte trop court pour une diarisation.", 400);
+    }
+
+    if (transcript.length > 400_000) {
+      return jsonError(
+        "Texte trop volumineux (413). Découpez la diarisation.",
+        413,
+      );
     }
 
     if (!hasOpenAiKey()) {
