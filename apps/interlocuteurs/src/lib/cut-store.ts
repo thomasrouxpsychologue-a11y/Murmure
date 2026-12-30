@@ -23,18 +23,21 @@ import {
   planFor,
   playMime,
   probeFile,
+  samePcm,
   slowError,
   sourceLabel,
   wavHeader,
+  type Fit,
   type OutputPlan,
   type Probe,
 } from "./cut-ffmpeg";
-import { CUT_MAX_OUTPUT_BYTES, CUT_READ_BYTES, PREVIEW_SECONDS, type CutProgress, type CutSourceInfo, type CutTarget } from "./cut-plan";
+import { CUT_DESKTOP_EXPORT_BYTES, CUT_MAX_OUTPUT_BYTES, CUT_READ_BYTES, PREVIEW_SECONDS, type CutProgress, type CutSourceInfo, type CutTarget } from "./cut-plan";
 import { sql } from "./db";
 import { DiarizeError } from "./diarize-error";
 import { inputExtension } from "./ffmpeg-normalize";
 import type { RequestBudget } from "./request-budget";
 import { sweepStaleStages } from "./server-mp3-pipeline";
+import { parseWavInfo } from "./wav-split";
 
 const MAX_SESSIONS = 2;
 const PEAKS_BASE = 100_000;
@@ -43,6 +46,13 @@ const ANALYZE_STEP_SEC = 300;
 /** Further steps are chained in one request only while under this time. */
 const CHAIN_MS = 6_000;
 const RESERVE_MS = 2_500;
+/** Longest single ffmpeg run. */
+const RUN_MS = 12_000;
+/** Most output one request writes to the database. */
+const WRITE_BYTES = 24 * 1024 * 1024;
+/** After a slower copy of the source from the database, the work waits for the next request. */
+const COLD_MS = 5_000;
+const DB_LANES = 3;
 const MAX_SEC = MAX_AUDIO_SECONDS + MAX_AUDIO_TOLERANCE_SECONDS;
 
 type Key = { sub: string; id: string };
@@ -94,19 +104,36 @@ export async function touchCutSession(viewer: string, id: string): Promise<boole
   return Boolean(await load(keyOf(viewer, id)));
 }
 
+async function inLanes<T>(items: T[], fn: (item: T, i: number) => Promise<void>) {
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(DB_LANES, items.length) }, async () => {
+      while (next < items.length) {
+        const i = next++;
+        await fn(items[i]!, i);
+      }
+    }),
+  );
+}
+
 async function putRows(k: Key, rows: [number, Buffer][]) {
-  for (let i = 0; i < rows.length; i += 8) {
+  const batches: [number, Buffer][][] = [];
+  for (let i = 0; i < rows.length; i += 8) batches.push(rows.slice(i, i + 8));
+  await inLanes(batches, async (batch) => {
     const values: unknown[] = [k.sub, k.id];
-    const tuples = rows.slice(i, i + 8).map(([n, b]) => {
+    const tuples = batch.map(([n, b]) => {
       values.push(n, b);
-      return `($1, $2, $${values.length - 1}, $${values.length})`;
+      return `($${values.length - 1}::int, $${values.length}::bytea)`;
     });
+    // Rows are written only while their session exists, so an evicted session leaves nothing behind.
     await sql(
-      `insert into audio_stage_parts (sub, upload_id, chunk_index, bytes) values ${tuples.join(", ")}
+      `insert into audio_stage_parts (sub, upload_id, chunk_index, bytes)
+       select $1::text, $2::text, v.i, v.b from (values ${tuples.join(", ")}) as v(i, b)
+       where exists (select 1 from audio_stage_uploads where sub = $1 and upload_id = $2)
        on conflict (sub, upload_id, chunk_index) do update set bytes = excluded.bytes`,
       values,
     );
-  }
+  });
 }
 
 async function getRows(k: Key, first: number, last: number): Promise<Buffer[]> {
@@ -150,10 +177,20 @@ export async function stageCutSlice(viewer: string, id: string, index: number, t
   await putRows(k, [[index, buf(bytes)]]);
 }
 
-/* Per-instance copy of the uploaded file. */
-type Local = { dir: string; path: Promise<string>; used: number; busy: number };
+/* Per-instance copy of the uploaded file. A slow copy resumes in the next request. */
+type Local = {
+  dir: string;
+  file: string;
+  /** Upload slices copied so far. */
+  copied: number;
+  copying: Promise<void> | null;
+  used: number;
+  busy: number;
+  made?: { cutId: string; file: string };
+};
 const locals = ((globalThis as { cutLocals?: Map<string, Local> }).cutLocals ??= new Map());
 const LOCAL_TTL_MS = 3 * 60 * 1000;
+const COPY_MS = 8_000;
 
 async function dropLocal(key: string) {
   const e = locals.get(key);
@@ -162,7 +199,25 @@ async function dropLocal(key: string) {
   await fs.rm(e.dir, { recursive: true, force: true }).catch(() => undefined);
 }
 
-async function withSource<T>(k: Key, s: Session, fn: (path: string) => Promise<T>): Promise<T> {
+async function copySource(k: Key, s: Session, e: Local, until: number) {
+  if (!e.file) e.file = join(e.dir, `input.${inputExtension((await getRows(k, 0, 0))[0]!, s.name)}`);
+  const fh = await fs.open(e.file, e.copied ? "a" : "w");
+  try {
+    while (e.copied < s.total) {
+      const starts: number[] = [];
+      for (let i = e.copied; starts.length < DB_LANES && i < s.total; i += 16) starts.push(i);
+      const got = (await Promise.all(starts.map((a) => getRows(k, a, Math.min(s.total, a + 16) - 1)))).flat();
+      await fh.writeFile(Buffer.concat(got));
+      e.copied += got.length;
+      if (Date.now() > until) break;
+    }
+  } finally {
+    await fh.close();
+  }
+}
+
+/** Run `fn` on the local copy. With `later`, give up for now when the copy takes long. */
+async function withSource<T>(k: Key, s: Session, fn: (path: string, local: Local) => Promise<T>, later?: () => Promise<T> | T): Promise<T> {
   const key = `${k.sub}/${k.id}`;
   for (const [other, e] of locals) {
     if (other !== key && (Date.now() - e.used > LOCAL_TTL_MS || locals.size > 2)) await dropLocal(other);
@@ -170,39 +225,30 @@ async function withSource<T>(k: Key, s: Session, fn: (path: string) => Promise<T
   let e = locals.get(key);
   if (!e) {
     const dir = await fs.mkdtemp(join(tmpdir(), "interlocuteurs-cut-"));
-    const path = (async () => {
-      const [head] = await getRows(k, 0, 0);
-      const file = join(dir, `input.${inputExtension(head!, s.name)}`);
-      const fh = await fs.open(file, "w");
-      try {
-        await fh.writeFile(head!);
-        for (let i = 1; i < s.total; i += 16) await fh.writeFile(Buffer.concat(await getRows(k, i, Math.min(s.total, i + 16) - 1)));
-      } finally {
-        await fh.close();
-      }
-      return file;
-    })();
-    const raced = locals.get(key);
-    if (raced) {
-      path.catch(() => undefined).finally(() => fs.rm(dir, { recursive: true, force: true }).catch(() => undefined));
-      e = raced;
-    } else {
-      e = { dir, path, used: Date.now(), busy: 0 };
+    e = locals.get(key);
+    if (e) await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    else {
+      e = { dir, file: "", copied: 0, copying: null, used: Date.now(), busy: 0 };
       locals.set(key, e);
     }
   }
   const entry = e;
+  const asked = Date.now();
   entry.busy++;
   try {
-    let path: string;
-    try {
-      path = await entry.path;
-    } catch (err) {
-      if (locals.get(key) === entry) locals.delete(key);
-      await fs.rm(entry.dir, { recursive: true, force: true }).catch(() => undefined);
-      throw err;
+    while (entry.copied < s.total) {
+      if (later && Date.now() - asked > COPY_MS) return await later();
+      entry.copying ??= copySource(k, s, entry, later ? asked + COPY_MS : Infinity).finally(() => (entry.copying = null));
+      try {
+        await entry.copying;
+      } catch (err) {
+        if (locals.get(key) === entry) locals.delete(key);
+        await fs.rm(entry.dir, { recursive: true, force: true }).catch(() => undefined);
+        throw err;
+      }
     }
-    return await fn(path);
+    if (later && Date.now() - asked > COLD_MS) return await later();
+    return await fn(entry.file, entry);
   } finally {
     entry.busy--;
     const used = (entry.used = Date.now());
@@ -213,6 +259,8 @@ async function withSource<T>(k: Key, s: Session, fn: (path: string) => Promise<T
 }
 
 const workLeft = (b: RequestBudget) => b.left() - RESERVE_MS;
+const runLeft = (b: RequestBudget) => Math.min(RUN_MS, workLeft(b));
+const readLen = (len: number) => Math.max(1024, Math.min(CUT_READ_BYTES, len || CUT_READ_BYTES));
 
 /* ---------- Analysis ---------- */
 
@@ -224,10 +272,14 @@ type Analysis = {
   peakCount: number;
   /** Exact length of a WAV reduced in the browser. */
   exactSamples?: number;
+  /** Where the samples of a PCM WAV sit, when every upload slice but the last has one size. */
+  pcm?: { start: number; slice: number; end: number };
   done: boolean;
 };
 
-export type AnalyzeReply = { done: false; step: number; analyzedSec: number; guessSec: number | null } | { done: true; info: CutSourceInfo };
+export type AnalyzeReply =
+  | { done: false; step: number; analyzedSec: number; guessSec: number | null; wait?: boolean }
+  | { done: true; info: CutSourceInfo };
 
 function infoOf(a: Analysis, name: string): CutSourceInfo {
   const sec = a.samples / PEAK_RATE;
@@ -253,12 +305,14 @@ function peaksRate(guess: number | null): number {
   return [100, 50, 40, 25].find((r) => r * g <= 180_000) ?? 25;
 }
 
-export async function analyzeCutSource(viewer: string, id: string, step: number, budget: RequestBudget): Promise<AnalyzeReply> {
+export async function analyzeCutSource(viewer: string, id: string, step: number, budget: RequestBudget, force = false): Promise<AnalyzeReply> {
   const k = keyOf(viewer, id);
   const s = await load(k);
   if (!s) throw expired();
   let a: Analysis | null = s.metaJson ? (JSON.parse(s.metaJson) as Analysis) : null;
   if (a && (a.done || a.step !== step)) return replyOf(a, s.name);
+  let slice = 0;
+  let bytes = 0;
   if (!a) {
     const rows = await sql<{ chunk_index: number; len: number }>(
       `select chunk_index, octet_length(bytes) as len from audio_stage_parts where sub = $1 and upload_id = $2 and chunk_index < $3 order by chunk_index`,
@@ -267,10 +321,13 @@ export async function analyzeCutSource(viewer: string, id: string, step: number,
     for (let i = 0; i < s.total; i++) {
       if (Number(rows[i]?.chunk_index) !== i) throw new DiarizeError(`Morceau audio manquant (${i + 1}/${s.total}).`, 409, false, `missing:${i}`);
     }
-    if (rows.reduce((n, r) => n + Number(r.len), 0) > STAGE_TOTAL_BYTES) throw tooBig();
+    bytes = rows.reduce((n, r) => n + Number(r.len), 0);
+    if (bytes > STAGE_TOTAL_BYTES) throw tooBig();
+    const first = Number(rows[0]!.len);
+    if (rows.slice(0, -1).every((r) => Number(r.len) === first) && Number(rows[rows.length - 1]!.len) <= first) slice = first;
   }
 
-  const next = await withSource(k, s, async (path) => {
+  const next = await withSource<Analysis | null>(k, s, async (path) => {
     if (!a) {
       const probe = await probeFile(path, Math.min(10_000, workLeft(budget)));
       // Headers of raw streams only estimate the length; trust the others to refuse early.
@@ -279,6 +336,8 @@ export async function analyzeCutSource(viewer: string, id: string, step: number,
       const adpcm = readAdpcmHeader(head!);
       a = { probe, peaksPerSec: peaksRate(probe.guessSec), step: 0, samples: 0, peakCount: 0, done: false };
       if (adpcm !== null) a.exactSamples = Math.floor((adpcm * PEAK_RATE) / PCM_RATE);
+      const wav = probe.container === "wav" && slice ? parseWavInfo(head!) : null;
+      if (wav && wav.blockAlign === (probe.channels * probe.bits) / 8 && wav.sampleRate === probe.rate) a.pcm = { start: wav.dataStart, slice, end: wav.dataSize > 0 ? Math.min(bytes, wav.dataStart + wav.dataSize) : bytes };
     }
     let cur: Analysis = a;
     const stepSamples = ANALYZE_STEP_SEC * PEAK_RATE;
@@ -287,7 +346,7 @@ export async function analyzeCutSource(viewer: string, id: string, step: number,
       const spent = Date.now() - began;
       if (n > 0 && (spent + spent / n > CHAIN_MS || workLeft(budget) < 5_000)) break;
       const meter = new PeakMeter(PEAK_RATE / cur.peaksPerSec, stepSamples + PEAK_RATE);
-      await decodePcm(path, cur.step * ANALYZE_STEP_SEC, ANALYZE_STEP_SEC + 1, PEAK_RATE, 1, workLeft(budget), (c) => meter.push(c));
+      await decodePcm(path, cur.step * ANALYZE_STEP_SEC, ANALYZE_STEP_SEC + 1, PEAK_RATE, 1, runLeft(budget), (c) => meter.push(c));
       const finished = meter.samples < stepSamples + PEAK_RATE / 2;
       const peaks = finished ? meter.finish() : meter.finish().subarray(0, ANALYZE_STEP_SEC * cur.peaksPerSec);
       if (peaks.length) await putRows(k, [[PEAKS_BASE + cur.step, peaks]]);
@@ -298,7 +357,8 @@ export async function analyzeCutSource(viewer: string, id: string, step: number,
       if (finished) break;
     }
     return cur;
-  });
+  }, force ? undefined : () => null);
+  if (!next) return { done: false, step, analyzedSec: (a?.samples ?? 0) / PEAK_RATE, guessSec: a?.probe.guessSec ?? null, wait: true };
   if (next.done && next.samples < PEAK_RATE / 10) throw new DiarizeError("Ce fichier ne contient pas d’audio.", 422);
   const saved = await sql(
     `update audio_stage_uploads set meta_json = $3, created_at = now() where sub = $1 and upload_id = $2 and coalesce(meta_json, '') = $4 returning upload_id`,
@@ -318,21 +378,22 @@ async function ready(k: Key): Promise<{ s: Session; a: Analysis }> {
   return { s, a };
 }
 
-export async function readPeaks(viewer: string, id: string, offset: number): Promise<Buffer> {
+export async function readPeaks(viewer: string, id: string, offset: number, want = CUT_READ_BYTES): Promise<Buffer> {
   const k = keyOf(viewer, id);
+  const len = readLen(want);
   const { a } = await ready(k);
   if (!(offset >= 0 && offset < a.peakCount)) throw new DiarizeError("Position hors limites.", 400);
   const per = ANALYZE_STEP_SEC * a.peaksPerSec;
   const first = Math.floor(offset / per);
   const first0 = Math.min(first, a.step - 1);
-  const last = Math.min(a.step - 1, Math.floor((offset + CUT_READ_BYTES - 1) / per));
+  const last = Math.min(a.step - 1, Math.floor((offset + len - 1) / per));
   const rows = await sql<{ bytes: unknown }>(
     `select bytes from audio_stage_parts where sub = $1 and upload_id = $2 and chunk_index between $3 and $4 order by chunk_index`,
     [k.sub, k.id, PEAKS_BASE + first0, PEAKS_BASE + last],
   );
   const all = Buffer.concat(rows.map((r) => buf(r.bytes)));
   const from = offset - first0 * per;
-  return all.subarray(from, from + CUT_READ_BYTES);
+  return all.subarray(from, from + len);
 }
 
 /* ---------- Cutting ---------- */
@@ -350,22 +411,45 @@ type Job = {
   /** Output frames (PCM, ADPCM) written so far. */
   frames: number;
   size: number;
+  fit: Fit;
+  /** Length of a piece built in one pass, while its bytes are being stored. */
+  whole?: number;
+  /** Byte offset in the source when the piece is read straight from it. */
+  direct?: { at: number; slice: number };
+  /** Until when one request owns the current step. */
+  lease?: number;
 };
 
 const JOB = "cut-job";
+const LEASE_MS = 22_000;
 
-async function readJob(k: Key): Promise<Job | null> {
+async function readJob(k: Key): Promise<{ job: Job; raw: string } | null> {
   const rows = await sql<{ payload: string }>(`select payload from audio_stage_results where sub = $1 and upload_id = $2 and result_key = $3`, [k.sub, k.id, JOB]);
-  return rows[0] ? (JSON.parse(rows[0].payload) as Job) : null;
+  return rows[0] ? { job: JSON.parse(rows[0].payload) as Job, raw: rows[0].payload } : null;
 }
 
-async function saveJob(k: Key, job: Job) {
+async function saveJob(k: Key, job: Job): Promise<string> {
+  const raw = JSON.stringify(job);
   await sql(
-    `insert into audio_stage_results (sub, upload_id, result_key, payload) values ($1, $2, $3, $4)
+    `insert into audio_stage_results (sub, upload_id, result_key, payload)
+     select $1::text, $2::text, $3::text, $4::text where exists (select 1 from audio_stage_uploads where sub = $1 and upload_id = $2)
      on conflict (sub, upload_id, result_key) do update set payload = excluded.payload`,
-    [k.sub, k.id, JOB, JSON.stringify(job)],
+    [k.sub, k.id, JOB, raw],
   );
+  return raw;
 }
+
+/** Replace the job only if nobody changed it meanwhile. */
+async function swapJob(k: Key, was: string, job: Job): Promise<string | null> {
+  const raw = JSON.stringify(job);
+  const rows = await sql(
+    `update audio_stage_results set payload = $4 where sub = $1 and upload_id = $2 and result_key = $3 and payload = $5 returning result_key`,
+    [k.sub, k.id, JOB, raw, was],
+  );
+  return rows.length ? raw : null;
+}
+
+const clearOut = (k: Key) => sql(`delete from audio_stage_parts where sub = $1 and upload_id = $2 and chunk_index >= $3`, [k.sub, k.id, OUT_BASE]);
 
 /** Append to the output, keeping every row but the last exactly CUT_READ_BYTES long. */
 async function appendOut(k: Key, size: number, data: Buffer): Promise<number> {
@@ -381,29 +465,31 @@ async function appendOut(k: Key, size: number, data: Buffer): Promise<number> {
   return size + data.length;
 }
 
-async function readOut(k: Key, size: number, offset: number, len: number): Promise<Buffer> {
-  const end = Math.min(size, offset + len);
+async function readOut(k: Key, j: Job, offset: number, len: number): Promise<Buffer> {
+  const end = Math.min(j.size, offset + len);
   if (end <= offset) return Buffer.alloc(0);
-  const first = Math.floor(offset / CUT_READ_BYTES);
-  const last = Math.floor((end - 1) / CUT_READ_BYTES);
-  const all = Buffer.concat(await getRows(k, OUT_BASE + first, OUT_BASE + last));
-  return all.subarray(offset - first * CUT_READ_BYTES, end - first * CUT_READ_BYTES);
+  const [base, row, shift] = j.direct ? [0, j.direct.slice, j.direct.at] : [OUT_BASE, CUT_READ_BYTES, 0];
+  const first = Math.floor((shift + offset) / row);
+  const last = Math.floor((shift + end - 1) / row);
+  const all = Buffer.concat(await getRows(k, base + first, base + last));
+  return all.subarray(shift + offset - first * row, shift + end - first * row);
 }
 
-function progressOf(j: Job): CutProgress {
+function progressOf(j: Job, wait = false): CutProgress {
   const { plan } = j;
+  const total = (j.endMs - j.startMs) / 1000;
+  const share = j.whole ? 0.3 + (0.7 * j.size) / j.whole : j.covered / total;
   const base: CutProgress = {
     done: j.done,
     step: j.step,
-    share: j.done ? 1 : Math.min(0.99, j.covered / ((j.endMs - j.startMs) / 1000)),
+    share: j.done ? 1 : Math.min(0.99, share),
     ext: plan.ext,
     mime: plan.mime,
     size: j.done ? j.size : 0,
   };
-  if (plan.kind === "pcm") {
-    if (plan.note) base.note = plan.note;
-    if (j.done) base.header = wavHeader(j.size, plan.rate, plan.channels, plan.bits, plan.float).toString("base64");
-  }
+  if (wait) base.wait = true;
+  if ((plan.kind === "pcm" || plan.kind === "mp3") && plan.note) base.note = plan.note;
+  if (plan.kind === "pcm" && j.done) base.header = wavHeader(j.size, plan.rate, plan.channels, plan.bits, plan.float).toString("base64");
   if (plan.kind === "adpcm" && j.done) base.header = Buffer.from(adpcmWavHeader(j.frames)).toString("base64");
   return base;
 }
@@ -452,14 +538,26 @@ async function nextWindow(path: string, j: Job, windowSec: number, ms: number): 
   throw new Error("unexpected plan");
 }
 
-const FIRST_WINDOW = { pcm: 240, adpcm: 600, mp3: 60 };
+const FIRST_WINDOW = { pcm: 240, adpcm: 300, mp3: 60 };
 
-export async function cutPiece(
-  viewer: string,
-  id: string,
-  req: { cutId: string; startMs: number; endMs: number; target: CutTarget; step: number; careful: boolean },
-  budget: RequestBudget,
-): Promise<{ progress: CutProgress; body: Buffer }> {
+export type CutRequest = {
+  cutId: string;
+  startMs: number;
+  endMs: number;
+  target: CutTarget;
+  step: number;
+  careful: boolean;
+  /** Do the work now even after a slow copy of the source. */
+  force?: boolean;
+  /** Length and memory budget of the whole export this piece belongs to. */
+  spanMs?: number;
+  maxBytes?: number;
+  len?: number;
+};
+
+type CutReply = { progress: CutProgress; body: Buffer };
+
+export async function cutPiece(viewer: string, id: string, req: CutRequest, budget: RequestBudget): Promise<CutReply> {
   const k = keyOf(viewer, id);
   if (!/^[a-zA-Z0-9_-]{8,80}$/.test(req.cutId)) throw new DiarizeError("Identifiant de morceau invalide.", 400);
   const { s, a } = await ready(k);
@@ -467,78 +565,173 @@ export async function cutPiece(
   const { startMs } = req;
   const endMs = Math.min(req.endMs, durationMs);
   if (!(startMs >= 0 && endMs - startMs >= 100)) throw new DiarizeError("Bornes du morceau invalides.", 400);
+  const seconds = (endMs - startMs) / 1000;
+  const len = readLen(req.len ?? CUT_READ_BYTES);
+  const restart = () => new DiarizeError("Export interrompu. Relancez l’export.", 409, false, "restart");
 
-  const finish = async (j: Job, fresh?: Buffer) => ({
-    progress: progressOf(j),
-    body: !j.done ? Buffer.alloc(0) : fresh ? fresh.subarray(0, CUT_READ_BYTES) : await readOut(k, j.size, 0, CUT_READ_BYTES),
+  const reply = async (j: Job, fresh?: Buffer, wait = false): Promise<CutReply> => ({
+    progress: progressOf(j, wait),
+    body: !j.done ? Buffer.alloc(0) : fresh ? fresh.subarray(0, len) : await readOut(k, j, 0, len),
   });
+  const latest = async (wait = false) => {
+    const now = await readJob(k);
+    if (!now || now.job.cutId !== req.cutId) throw (await load(k)) ? restart() : expired();
+    return reply(now.job, undefined, wait && !now.job.done);
+  };
 
-  let job = await readJob(k);
-  if (job && job.cutId === req.cutId) {
-    if (job.done || job.step !== req.step) return finish(job);
+  let held = await readJob(k);
+  let job: Job;
+  if (held && held.job.cutId === req.cutId) {
+    job = held.job;
+    if (job.done || job.step !== req.step) return reply(job);
+    if ((job.lease ?? 0) > Date.now()) {
+      // An earlier attempt at this step is still running.
+      for (let i = 0; i < 8; i++) {
+        await new Promise((r) => setTimeout(r, 500));
+        const now = await readJob(k);
+        if (!now || now.job.cutId !== req.cutId) throw restart();
+        if (now.job.done || now.job.step !== req.step) return reply(now.job);
+        if (!now.job.lease) break;
+      }
+      return latest(true);
+    }
   } else {
-    if (req.step > 0) throw new DiarizeError("Export interrompu. Relancez l’export.", 409, false, "restart");
-    await sql(`delete from audio_stage_parts where sub = $1 and upload_id = $2 and chunk_index >= $3`, [k.sub, k.id, OUT_BASE]);
-    await sql(`delete from audio_stage_results where sub = $1 and upload_id = $2 and result_key = $3`, [k.sub, k.id, JOB]);
-    const plan = planFor(req.target, a.probe, s.name, (endMs - startMs) / 1000);
-    job = { cutId: req.cutId, plan, startMs, endMs, toEnd: endMs >= durationMs - 5, step: 0, done: false, covered: 0, frames: 0, size: 0 };
+    if (req.step > 0) throw restart();
+    const fit = {
+      seconds: Math.min(durationMs, Math.max(endMs - startMs, req.spanMs || 0)) / 1000,
+      bytes: Math.min(CUT_DESKTOP_EXPORT_BYTES, Math.max(16 * 1024 * 1024, req.maxBytes || CUT_DESKTOP_EXPORT_BYTES)),
+    };
+    const plan = planFor(req.target, a.probe, s.name, seconds, fit, req.careful);
+    job = { cutId: req.cutId, plan, startMs, endMs, toEnd: endMs >= durationMs - 5, step: 0, done: false, covered: 0, frames: 0, size: 0, fit };
+    if (held) {
+      await sql(`delete from audio_stage_results where sub = $1 and upload_id = $2 and result_key = $3`, [k.sub, k.id, JOB]);
+      await clearOut(k);
+    }
+    held = null;
+    if (a.pcm && plan.kind === "pcm" && samePcm(plan, a.probe)) {
+      const align = (plan.channels * plan.bits) / 8;
+      const at = a.pcm.start + Math.round((startMs / 1000) * plan.rate) * align;
+      const frames = Math.round(seconds * plan.rate);
+      const room = Math.floor((a.pcm.end - at) / align);
+      if (room > 0 && room >= frames - plan.rate / 100) {
+        const n = Math.min(frames, room);
+        job = { ...job, done: true, step: 1, frames: n, size: n * align, direct: { at, slice: a.pcm.slice } };
+        await saveJob(k, job);
+        return reply(job);
+      }
+    }
   }
 
-  const current = job;
-  return withSource(k, s, async (path) => {
-    let j = current;
-    if (j.plan.kind === "copy" || j.plan.kind === "lossless") {
-      try {
-        const data = await cutWhole(path, j.plan, a.probe, j.startMs / 1000, (j.endMs - j.startMs) / 1000, j.toEnd, workLeft(budget));
-        // A piece that fits in one response needs no storage.
-        if (data.length > CUT_READ_BYTES) await appendOut(k, 0, data);
-        j = { ...j, done: true, step: 1, size: data.length };
-        if (data.length > CUT_READ_BYTES) await saveJob(k, j);
-        return finish(j, data);
-      } catch (err) {
-        if (!(err instanceof DiarizeError) || err.code !== "cut") throw err;
-        j = { ...j, plan: mp3Plan(a.probe) };
+  // Claim this step, so a retry arriving meanwhile waits for it.
+  const claimed: Job = { ...job, lease: Date.now() + LEASE_MS };
+  let mine: string | null;
+  if (held) mine = await swapJob(k, held.raw, claimed);
+  else {
+    mine = JSON.stringify(claimed);
+    const rows = await sql(
+      `insert into audio_stage_results (sub, upload_id, result_key, payload) values ($1, $2, $3, $4) on conflict (sub, upload_id, result_key) do nothing returning result_key`,
+      [k.sub, k.id, JOB, mine],
+    );
+    if (!rows.length) mine = null;
+  }
+  if (!mine) return latest(true);
+  const lock = mine;
+  const commit = async (j: Job, fresh?: Buffer, wait = false) => {
+    const rest = { ...j, lease: undefined };
+    return (await swapJob(k, lock, rest)) ? reply(rest, fresh, wait) : latest();
+  };
+
+  // A piece that fits in one response is not stored; a retry builds it again.
+  const inline = async (j: Job, data: Buffer) => {
+    await sql(`delete from audio_stage_results where sub = $1 and upload_id = $2 and result_key = $3 and payload = $4`, [k.sub, k.id, JOB, lock]);
+    return reply({ ...j, done: true, step: j.step + 1, size: data.length }, data);
+  };
+
+  try {
+    return await withSource<CutReply>(k, s, async (path, local) => {
+      let j = claimed;
+      const began = Date.now();
+      const spent = () => Date.now() - began;
+
+      if (j.plan.kind === "copy" || j.plan.kind === "lossless") {
+        let data: Buffer | null = null;
+        if (local.made?.cutId === j.cutId) data = await fs.readFile(local.made.file).catch(() => null);
+        if (!data) {
+          try {
+            data = await cutWhole(path, j.plan, a.probe, j.startMs / 1000, seconds, j.toEnd, runLeft(budget));
+          } catch (err) {
+            if (!(err instanceof DiarizeError) || (err.code !== "cut" && err.code !== "slow")) throw err;
+            if (j.whole) throw restart();
+            if (err.code === "slow" && !req.careful) throw err;
+            const lighter = err.code === "slow" && j.plan.kind === "lossless" ? planFor(req.target, a.probe, s.name, seconds, j.fit, true) : null;
+            const mp3 = mp3Plan(a.probe, { seconds, bytes: Math.min(CUT_MAX_OUTPUT_BYTES, (j.fit.bytes * seconds) / j.fit.seconds) });
+            j = { ...j, plan: lighter?.kind === "copy" ? lighter : mp3.kind === "mp3" ? { ...mp3, note: `Le format ${j.plan.label} n’a pas pu être conservé : export en MP3.` } : mp3 };
+            if (err.code === "slow") return commit({ ...j, step: j.step + 1 });
+          }
+        }
+        if (data) {
+          if (j.whole && j.whole !== data.length) throw restart();
+          if (data.length <= len && !j.size) return inline(j, data);
+          const stepBytes = Math.floor(WRITE_BYTES / 3 / CUT_READ_BYTES) * CUT_READ_BYTES;
+          let size = j.size;
+          do size = await appendOut(k, size, data.subarray(size, size + stepBytes));
+          while (size < data.length && size - j.size < WRITE_BYTES * 2 && spent() < CHAIN_MS && workLeft(budget) > 6_000);
+          const done = size >= data.length;
+          if (local.made && (done || local.made.cutId !== j.cutId)) {
+            await fs.rm(local.made.file, { force: true }).catch(() => undefined);
+            local.made = undefined;
+          }
+          if (!done && !local.made) {
+            const file = join(local.dir, `made-${j.cutId}`);
+            await fs.writeFile(file, data);
+            local.made = { cutId: j.cutId, file };
+          }
+          return commit({ ...j, whole: data.length, size, done, step: j.step + 1 }, done ? data : undefined);
+        }
       }
-    }
-    const kind = j.plan.kind as keyof typeof FIRST_WINDOW;
-    let windowSec = FIRST_WINDOW[kind] / (req.careful ? 4 : 1);
-    if (j.plan.kind === "pcm") windowSec = Math.min(windowSec, Math.max(10, (24 * 1024 * 1024) / ((j.plan.rate * j.plan.channels * j.plan.bits) / 8)));
-    const began = Date.now();
-    const parts: Buffer[] = [];
-    let slowest = 0;
-    for (;;) {
-      const t = Date.now();
-      const first = parts.length === 0;
-      try {
-        const w = await nextWindow(path, j, windowSec, first ? Math.min(workLeft(budget), 12_000) : workLeft(budget));
-        parts.push(w.data);
-        j = w.job;
-      } catch (err) {
-        if (!(err instanceof DiarizeError) || err.code !== "slow") throw err;
-        if (!first) break;
-        if (windowSec <= 15 || workLeft(budget) < 4_000) throw slowError();
-        windowSec /= 4;
-        continue;
+
+      const kind = j.plan.kind as keyof typeof FIRST_WINDOW;
+      let windowSec = FIRST_WINDOW[kind] / (req.careful ? 4 : 1);
+      if (j.plan.kind === "pcm") windowSec = Math.min(windowSec, Math.max(5, (8 * 1024 * 1024) / ((j.plan.rate * j.plan.channels * j.plan.bits) / 8)));
+      let slowest = 0;
+      let written = 0;
+      for (;;) {
+        const t = Date.now();
+        let w: { data: Buffer; job: Job };
+        try {
+          w = await nextWindow(path, j, windowSec, runLeft(budget));
+        } catch (err) {
+          if (!(err instanceof DiarizeError) || err.code !== "slow") throw err;
+          if (written) break;
+          if (windowSec <= 15 || workLeft(budget) < 6_000) throw slowError();
+          windowSec /= 4;
+          continue;
+        }
+        if (!written && w.job.done && w.job.size === 0 && w.data.length <= len) {
+          if (!w.data.length) throw new DiarizeError("Ce morceau ne contient pas d’audio.", 422);
+          return inline(w.job, w.data);
+        }
+        j = { ...w.job, size: await appendOut(k, w.job.size, w.data) };
+        written += w.data.length;
+        slowest = Math.max(slowest, Date.now() - t);
+        if (j.done || !w.data.length || written >= WRITE_BYTES || spent() + slowest * 1.5 > CHAIN_MS || workLeft(budget) < slowest * 2 + 2_000) break;
       }
-      slowest = Math.max(slowest, Date.now() - t);
-      if (j.done || Date.now() - began + slowest * 1.5 > CHAIN_MS || workLeft(budget) < slowest * 2 + 1_000) break;
-    }
-    const data = Buffer.concat(parts);
-    const whole = j.done && j.size === 0 && data.length <= CUT_READ_BYTES;
-    j = { ...j, step: j.step + 1, size: whole ? data.length : await appendOut(k, j.size, data) };
-    if (!j.size) throw new DiarizeError("Ce morceau ne contient pas d’audio.", 422);
-    if (!whole) await saveJob(k, j);
-    return finish(j, whole ? data : undefined);
-  });
+      if (!j.size) throw new DiarizeError("Ce morceau ne contient pas d’audio.", 422);
+      return commit({ ...j, step: j.step + 1 });
+    }, req.force ? undefined : () => commit(claimed, undefined, true));
+  } catch (err) {
+    await swapJob(k, lock, { ...claimed, lease: undefined }).catch(() => undefined);
+    throw err;
+  }
 }
 
 export async function readCut(viewer: string, id: string, cutId: string, offset: number, len: number): Promise<Buffer> {
   const k = keyOf(viewer, id);
   if (!(await load(k))) throw expired();
-  const j = await readJob(k);
+  const j = (await readJob(k))?.job;
   if (!j || j.cutId !== cutId || !j.done) throw new DiarizeError("Export interrompu. Relancez l’export.", 409, false, "restart");
   if (!(offset >= 0 && offset < j.size)) throw new DiarizeError("Position hors limites.", 400);
-  return readOut(k, j.size, offset, Math.max(1024, Math.min(CUT_READ_BYTES, len || CUT_READ_BYTES)));
+  return readOut(k, j, offset, readLen(len));
 }
 
 /** A short MP3 clip for formats the browser cannot play. */
@@ -548,5 +741,5 @@ export async function previewClip(viewer: string, id: string, startMs: number, b
   const durationMs = (a.samples * 1000) / PEAK_RATE;
   if (!(startMs >= 0 && startMs < durationMs)) throw new DiarizeError("Position hors limites.", 400);
   const len = Math.min(PREVIEW_SECONDS, (durationMs - startMs) / 1000);
-  return withSource(k, s, (path) => encodeMp3(path, { rate: 22050, channels: 1, kbps: 40 }, startMs / 1000, len, workLeft(budget)));
+  return withSource(k, s, (path) => encodeMp3(path, { rate: 22050, channels: 1, kbps: 40 }, startMs / 1000, len, runLeft(budget)));
 }

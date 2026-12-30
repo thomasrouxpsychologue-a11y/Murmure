@@ -181,7 +181,7 @@ export type OutputPlan =
   | { kind: "copy"; ext: string; mime: string; mux: string; label: string }
   | { kind: "lossless"; ext: string; mime: string; mux: string; codec: string; label: string }
   | { kind: "pcm"; ext: "wav"; mime: "audio/wav"; rate: number; channels: number; bits: number; float: boolean; label: string; note?: string }
-  | { kind: "mp3"; ext: "mp3"; mime: "audio/mpeg"; rate: number; channels: number; kbps: number; label: string }
+  | { kind: "mp3"; ext: "mp3"; mime: "audio/mpeg"; rate: number; channels: number; kbps: number; label: string; note?: string }
   | { kind: "adpcm"; ext: "wav"; mime: "audio/wav"; label: string };
 
 const MIME: Record<string, string> = {
@@ -211,36 +211,48 @@ const lossless = (ext: string, mux: string, codec: string, label = ext.toUpperCa
 
 const WAV_PCM = /^pcm_(u8|s16le|s24le|s32le|f32le)$/;
 
-function pcmPlan(rate: number, channels: number, bits: number, float: boolean, seconds: number): OutputPlan {
+/** Room for the whole export this piece belongs to. */
+export type Fit = { seconds: number; bytes: number };
+
+function pcmPlan(rate: number, channels: number, bits: number, float: boolean, seconds: number, fit?: Fit): OutputPlan {
+  const span = Math.max(seconds, fit?.seconds ?? 0);
+  const room = Math.min(CUT_MAX_OUTPUT_BYTES, ((fit?.bytes ?? Infinity) * seconds) / span);
   const size = (r: number, c: number, b: number) => seconds * r * c * (b / 8);
   const plan = (r: number, c: number, b: number, f: boolean, note?: string): OutputPlan => ({
     kind: "pcm", ext: "wav", mime: "audio/wav", rate: r, channels: c, bits: b, float: f, label: "WAV", ...(note ? { note } : {}),
   });
-  if (size(rate, channels, bits) <= CUT_MAX_OUTPUT_BYTES) return plan(rate, channels, bits, float);
+  if (size(rate, channels, bits) <= room) return plan(rate, channels, bits, float);
   const c = Math.min(2, channels);
-  const options: [number, number][] = [[Math.min(rate, 48000), c], [Math.min(rate, 44100), 1], [32000, 1], [22050, 1], [16000, 1], [11025, 1], [8000, 1]];
-  const [r, ch] = options.find(([r, ch]) => r <= Math.max(rate, 8000) && size(r, ch, 16) <= CUT_MAX_OUTPUT_BYTES) ?? [8000, 1];
+  const options: [number, number][] = [[Math.min(rate, 48000), c], [Math.min(rate, 44100), 1], [32000, 1], [24000, 1], [22050, 1], [16000, 1], [12000, 1], [11025, 1], [8000, 1]];
+  const [r, ch] = options.find(([r, ch]) => r <= Math.max(rate, 8000) && size(r, ch, 16) <= room) ?? [8000, 1];
   return plan(r, ch, 16, false, `WAV réduit à ${String(r / 1000).replace(".", ",")} kHz ${ch === 1 ? "mono" : "stéréo"} pour limiter la taille du fichier.`);
 }
 
 const MP3_RATES = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
 
-export function mp3Plan(p: Probe): OutputPlan {
-  const rate = MP3_RATES.find((r) => r >= p.rate) ?? 48000;
-  const channels = Math.min(2, Math.max(1, p.channels));
+export function mp3Plan(p: Probe, fit?: Fit): OutputPlan {
+  let rate = MP3_RATES.find((r) => r >= p.rate) ?? 48000;
+  let channels = Math.min(2, Math.max(1, p.channels));
   const lossless = /^(pcm_|flac|alac|wavpack|ape|tta)/.test(p.codec);
   const want = lossless || !p.kbps ? (channels === 1 ? 128 : 192) : Math.max(channels === 1 ? 64 : 96, Math.min(256, p.kbps));
   const allowed = rate >= 32000 ? [64, 96, 128, 160, 192, 256] : rate >= 16000 ? [48, 64, 96, 128] : [32, 48, 64];
-  const kbps = allowed.find((k) => k >= want) ?? allowed[allowed.length - 1]!;
-  return { kind: "mp3", ext: "mp3", mime: "audio/mpeg", rate, channels, kbps, label: "MP3" };
+  let kbps = allowed.find((k) => k >= want) ?? allowed[allowed.length - 1]!;
+  const most = fit ? (fit.bytes * 8 * 0.98) / (fit.seconds * 1000) : Infinity;
+  if (kbps <= most) return { kind: "mp3", ext: "mp3", mime: "audio/mpeg", rate, channels, kbps, label: "MP3" };
+  if (most < allowed[0]!) {
+    rate = Math.min(rate, most >= 48 ? 24000 : 12000);
+    kbps = [128, 96, 64, 48, 32].find((k) => k <= most && (rate >= 16000 || k <= 64)) ?? 32;
+  } else kbps = [...allowed].reverse().find((k) => k <= most)!;
+  if (kbps < 96) channels = 1;
+  return { kind: "mp3", ext: "mp3", mime: "audio/mpeg", rate, channels, kbps, label: "MP3", note: `MP3 réduit à ${kbps} kbit/s pour limiter la taille de l’export.` };
 }
 
 /** How to keep the source format, or null when it cannot be kept. */
-export function originalPlan(p: Probe, name: string, seconds: number): OutputPlan | null {
+export function originalPlan(p: Probe, name: string, seconds: number, fit?: Fit, careful = false): OutputPlan | null {
   const named = name.match(/\.([a-z0-9]{2,5})$/i)?.[1]?.toLowerCase() ?? "";
   const { container: c, codec } = p;
   // Long lossless pieces are copied frame by frame so one request stays short.
-  const heavy = seconds * p.rate * p.channels > 44_100 * 2 * 240;
+  const heavy = careful || seconds * p.rate * p.channels > 44_100 * 2 * 240;
   if (c === "mp3" && codec === "mp3") return copy("mp3", "mp3");
   // Raw AAC streams carry no reliable length, so the same stream goes into an M4A.
   if (c === "aac" && codec === "aac") return { ...copy("m4a", "ipod"), label: "M4A (AAC)" };
@@ -259,22 +271,29 @@ export function originalPlan(p: Probe, name: string, seconds: number): OutputPla
   if (c === "flac" && codec === "flac") return heavy ? copy("flac", "flac") : lossless("flac", "flac", "flac");
   if (c === "asf" && /^wmav[12]$/.test(codec)) return copy("wma", "asf");
   if (c === "wav") {
-    if (WAV_PCM.test(codec) && p.channels <= 8) return pcmPlan(p.rate, p.channels, p.bits, codec === "pcm_f32le", seconds);
-    return pcmPlan(Math.min(p.rate, 48000), Math.min(2, p.channels), 16, false, seconds);
+    if (WAV_PCM.test(codec) && p.channels <= 8) return pcmPlan(p.rate, p.channels, p.bits, codec === "pcm_f32le", seconds, fit);
+    return pcmPlan(Math.min(p.rate, 48000), Math.min(2, p.channels), 16, false, seconds, fit);
   }
   if (c === "aiff" && /^pcm_s(16|24|32)be$/.test(codec)) return lossless("aiff", "aiff", codec);
   if (c === "caf" && /^pcm_(s16|s24|s32|f32)[lb]e$/.test(codec)) return lossless("caf", "caf", codec);
   return null;
 }
 
-export function planFor(target: CutTarget, p: Probe, name: string, seconds: number): OutputPlan {
+export function planFor(target: CutTarget, p: Probe, name: string, seconds: number, fit?: Fit, careful = false): OutputPlan {
   if (target === "import") return { kind: "adpcm", ext: "wav", mime: "audio/wav", label: "WAV" };
+  const room = { seconds: Math.max(seconds, fit?.seconds ?? 0), bytes: fit?.bytes ?? Infinity };
+  const own = { seconds, bytes: Math.min(CUT_MAX_OUTPUT_BYTES, (room.bytes * seconds) / room.seconds) };
   if (target === "wav") {
-    const o = originalPlan(p, name, seconds);
-    return o?.kind === "pcm" ? o : pcmPlan(Math.min(p.rate, 48000), Math.min(2, p.channels), 16, false, seconds);
+    const o = originalPlan(p, name, seconds, own);
+    return o?.kind === "pcm" ? o : pcmPlan(Math.min(p.rate, 48000), Math.min(2, p.channels), 16, false, seconds, own);
   }
-  if (target === "original") return originalPlan(p, name, seconds) ?? mp3Plan(p);
-  return p.container === "mp3" && p.codec === "mp3" ? copy("mp3", "mp3") : mp3Plan(p);
+  if (target === "original") return originalPlan(p, name, seconds, own, careful) ?? mp3Plan(p, own);
+  return p.container === "mp3" && p.codec === "mp3" ? copy("mp3", "mp3") : mp3Plan(p, own);
+}
+
+/** Whether a plan keeps the samples of a PCM WAV source as they are. */
+export function samePcm(plan: OutputPlan, p: Probe): boolean {
+  return plan.kind === "pcm" && p.container === "wav" && WAV_PCM.test(p.codec) && p.codec === pcmCodec(plan.bits, plan.float) && plan.rate === p.rate && plan.channels === p.channels;
 }
 
 export function sourceLabel(p: Probe, name: string): string {
@@ -360,7 +379,8 @@ export async function cutWhole(
       args = [...input(path, startSec), ...len, ...AUDIO_ONLY, "-c:a", plan.codec, ...(plan.codec === "flac" ? ["-compression_level", "2"] : [])];
     }
     const fast = plan.mux === "ipod" || plan.mux === "mp4" ? ["-movflags", "+faststart"] : [];
-    const { code, stderr } = await run(["-y", ...args, ...fast, "-f", plan.mux, out], timeoutMs);
+    // Bit-exact output, so another instance rebuilding the same piece gets the same bytes.
+    const { code, stderr } = await run(["-y", ...args, ...fast, "-fflags", "+bitexact", "-f", plan.mux, out], timeoutMs);
     const bytes = code === 0 ? await fs.readFile(out) : Buffer.alloc(0);
     if (code !== 0 || bytes.length < 64) {
       console.warn("decoupe cut failed", stderr.slice(0, 300));

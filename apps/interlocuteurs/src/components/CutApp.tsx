@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { isAuthSessionError, reopenPrivateAppSession } from "../lib/api-fetch";
 import { attachSniffedMetaToPickedFile } from "../lib/audio-file";
-import { CutSession, type CutFile, type Progress } from "../lib/cut-client";
+import { CutSession, exportBudget, type CutFile, type Progress } from "../lib/cut-client";
 import { detectSurface, handOffPiece, type ImportSurface } from "../lib/cut-handoff";
 import {
   addCut,
@@ -320,7 +320,23 @@ export function CutApp() {
 
   /* ----- Export ----- */
 
+  /** Drop the oldest exports until `room` more bytes fit in this device's budget. */
+  const makeRoom = (room: number) => {
+    const kept = { ...readyRef.current };
+    const budget = exportBudget();
+    let held = Object.values(kept).reduce((n, r) => n + r.size, 0);
+    for (const [key, r] of Object.entries(kept)) {
+      if (held + room <= budget) break;
+      URL.revokeObjectURL(r.url);
+      held -= r.size;
+      delete kept[key];
+    }
+    readyRef.current = kept;
+    setReady(kept);
+  };
+
   const remember = (key: string, blob: Blob, name: string): Ready => {
+    makeRoom(blob.size);
     const r = { url: URL.createObjectURL(blob), name, size: blob.size };
     readyRef.current = { ...readyRef.current, [key]: r };
     setReady(readyRef.current);
@@ -334,6 +350,8 @@ export function CutApp() {
     if (have) return save(have);
     setStatusAt(p.index);
     void task(`Morceau ${p.index + 1}…`, async (progress, signal) => {
+      // Leave room for the largest piece this export could produce.
+      makeRoom(Math.min(exportBudget(), ((p.endMs - p.startMs) / 1000) * 192_000));
       const out = await loaded!.session.cut(p.startMs, p.endMs, format, (m, s) => progress(`Morceau ${p.index + 1} · ${m}`, s), signal);
       if (out.note) setNote(out.note);
       save(remember(key, out.blob, nameOf(p, out)));
@@ -350,6 +368,8 @@ export function CutApp() {
       // Earlier exports are dropped to spare memory on phones.
       forget();
       const files: { name: string; blob: Blob }[] = [];
+      const maxBytes = exportBudget();
+      let left = maxBytes;
       for (const p of pieces) {
         const out = await loaded!.session.cut(
           p.startMs,
@@ -357,7 +377,9 @@ export function CutApp() {
           format,
           (m, s) => progress(`Morceau ${p.index + 1}/${pieces.length} · ${m}`, (p.index + (s ?? 0)) / pieces.length),
           signal,
+          { spanMs: duration, maxBytes, left },
         );
+        left -= out.blob.size;
         if (out.note) setNote(out.note);
         files.push({ name: nameOf(p, out), blob: out.blob });
       }
@@ -371,6 +393,7 @@ export function CutApp() {
     playerRef.current?.pause();
     setStatusAt(p.index);
     void task(`Préparation du morceau ${p.index + 1}…`, async (progress, signal) => {
+      forget();
       const out = await loaded!.session.cut(p.startMs, p.endMs, "import", (m, s) => progress(`Morceau ${p.index + 1} · ${m}`, s), signal);
       const title = `${fileBase(loaded!.session.name).replace(/[\\/]/g, " ")} – morceau ${p.index + 1}`;
       handOffPiece(new File([out.blob], `${title}.${out.ext}`, { type: out.mime }));

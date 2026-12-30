@@ -86,7 +86,7 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
     const phase = str("phase");
     const id = str("uploadId");
     const heavy = phase === "cut" || phase === "preview" || phase === "analyze";
-    if (!rateLimit(`cut-${heavy ? "work" : "io"}:${sub}`, heavy ? 400 : 2000)) {
+    if (!rateLimit(`cut-${heavy ? "work" : "io"}:${sub}`, heavy ? 400 : 3000)) {
       return jsonError("Trop de requêtes d’un coup. Nouvel essai dans un instant.", 429, { retryable: true });
     }
 
@@ -100,20 +100,31 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
       }
       case "analyze":
         try {
-          return json({ ok: true, ...(await analyzeCutSource(sub, id, int("step", 0), budget)) });
+          return json({ ok: true, ...(await analyzeCutSource(sub, id, int("step", 0), budget, str("force") === "1")) });
         } catch (err) {
           if (err instanceof DiarizeError && err.status === 422) await closeCutSession(sub, id).catch(() => undefined);
           throw err;
         }
       case "peaks":
-        return frame({ ok: true }, await readPeaks(sub, id, int("offset", 0)));
+        return frame({ ok: true }, await readPeaks(sub, id, int("offset", 0), int("len", CUT_READ_BYTES)));
       case "cut": {
         const target = str("format") as CutTarget;
         if (!TARGETS.includes(target)) return jsonError("Format d’export inconnu.", 400);
         const { progress, body } = await cutPiece(
           sub,
           id,
-          { cutId: str("cutId"), startMs: int("startMs"), endMs: int("endMs"), target, step: int("step", 0), careful: str("careful") === "1" },
+          {
+            cutId: str("cutId"),
+            startMs: int("startMs"),
+            endMs: int("endMs"),
+            target,
+            step: int("step", 0),
+            careful: str("careful") === "1",
+            force: str("force") === "1",
+            spanMs: int("spanMs", 0) || 0,
+            maxBytes: int("maxBytes", 0) || 0,
+            len: int("len", CUT_READ_BYTES),
+          },
           budget,
         );
         return frame(progress, body);

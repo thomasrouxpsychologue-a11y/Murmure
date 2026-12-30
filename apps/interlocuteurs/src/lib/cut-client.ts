@@ -14,7 +14,8 @@ import {
   UPLOAD_PARALLEL_WEBKIT,
 } from "./audio-limits";
 import { prepareClientWhisperParts } from "./client-audio-chunk";
-import { CUT_READ_BYTES, decodeFrame, type CutProgress, type CutSourceInfo, type CutTarget } from "./cut-plan";
+import { detectSurface } from "./cut-handoff";
+import { CUT_DESKTOP_EXPORT_BYTES, CUT_MIN_READ_BYTES, CUT_MOBILE_EXPORT_BYTES, CUT_READ_BYTES, decodeFrame, type CutProgress, type CutSourceInfo, type CutTarget } from "./cut-plan";
 import { newHistoryId } from "./history-types";
 import { GatewayError, readJsonResponse } from "./http-json";
 import { backoff, isRetryableStatus, isTransientNetworkError } from "./transient-network";
@@ -92,6 +93,18 @@ async function pool(count: number, lanes: () => number, fn: (i: number) => Promi
 
 const lanesFor = () => (isAppleWebKit() ? UPLOAD_PARALLEL_WEBKIT : UPLOAD_PARALLEL);
 
+/** Exported audio this device may hold in memory. */
+export function exportBudget(): number {
+  if (typeof navigator === "undefined") return CUT_MOBILE_EXPORT_BYTES;
+  const handheld = detectSurface() !== "desktop" || (isAppleWebKit() && navigator.maxTouchPoints > 1);
+  return handheld ? CUT_MOBILE_EXPORT_BYTES : CUT_DESKTOP_EXPORT_BYTES;
+}
+
+/** Bytes to upload, read one slice at a time. */
+type Upload = { size: number; read: (from: number, to: number) => Promise<ArrayBuffer> };
+
+const uploadOf = (blob: Blob): Upload => ({ size: blob.size, read: (a, b) => blob.slice(a, b).arrayBuffer() });
+
 /* ---------- Large WAV files ---------- */
 
 function sampleAt(v: DataView, p: number, info: WavInfo): number {
@@ -123,14 +136,55 @@ function pcmHeader(bytes: number, rate: number): Uint8Array {
   return h;
 }
 
+/** A mono 16-bit copy of a WAV, computed slice by slice as it is uploaded and never held whole. */
+function reducedWav(file: Blob, info: WavInfo, frames: number, rate: number): Upload {
+  const ratio = info.sampleRate / rate;
+  const outFrames = Math.floor(frames / ratio);
+  const header = pcmHeader(outFrames * 2, rate);
+  const step = info.bitsPerSample / 8;
+  const sourceAt = (o: number) => Math.min(frames, Math.floor(o * ratio));
+  return {
+    size: 44 + outFrames * 2,
+    read: async (from, to) => {
+      const out = new Uint8Array(to - from);
+      if (from < 44) out.set(header.subarray(from, Math.min(44, to)));
+      const first = Math.max(0, Math.floor((from - 44) / 2));
+      const last = Math.max(first, Math.ceil((to - 44) / 2));
+      const pcm = new Uint8Array((last - first) * 2);
+      const dst = new DataView(pcm.buffer);
+      const per = Math.max(1, Math.floor((1024 * 1024) / info.blockAlign / ratio));
+      for (let o = first; o < last; o += per) {
+        const end = Math.min(last, o + per);
+        const base = sourceAt(o);
+        const a = info.dataStart + base * info.blockAlign;
+        const b = info.dataStart + Math.max(base + 1, sourceAt(end)) * info.blockAlign;
+        const v = new DataView(await file.slice(a, b).arrayBuffer());
+        if (v.byteLength !== b - a) throw new Error("Lecture du fichier interrompue. Rouvrez-le.");
+        for (let i = o; i < end; i++) {
+          const lo = sourceAt(i) - base;
+          const hi = Math.max(lo + 1, sourceAt(i + 1) - base);
+          let sum = 0;
+          for (let f = lo; f < hi; f++) for (let c = 0; c < info.channels; c++) sum += sampleAt(v, f * info.blockAlign + c * step, info);
+          const x = Math.round(sum / ((hi - lo) * info.channels));
+          dst.setInt16((i - first) * 2, Number.isFinite(x) ? Math.max(-32768, Math.min(32767, x)) : 0, true);
+        }
+      }
+      const skip = Math.max(0, from - 44 - first * 2);
+      const at = Math.max(0, 44 - from);
+      out.set(pcm.subarray(skip, skip + out.length - at), at);
+      return out.buffer;
+    },
+  };
+}
+
 /**
  * A PCM WAV above the upload cap is reduced here, window by window in plain JS,
  * to the best mono quality that fits. Other files go up untouched.
  */
-export async function fitForUpload(file: Blob, name: string, onProgress?: (share: number) => void): Promise<{ blob: Blob; note: string | null }> {
+export async function fitForUpload(file: Blob, name: string, onProgress?: (share: number) => void): Promise<{ upload: Upload; note: string | null }> {
   const mb = Math.round(file.size / (1024 * 1024));
   const cap = STAGE_TOTAL_BYTES / (1024 * 1024);
-  if (file.size <= STAGE_TOTAL_BYTES) return { blob: file, note: null };
+  if (file.size <= STAGE_TOTAL_BYTES) return { upload: uploadOf(file), note: null };
   const info = parseWavInfo(new Uint8Array(await file.slice(0, 256 * 1024).arrayBuffer()));
   if (!canReduceWav(info) || file.size > UPLOAD_MAX_BYTES) {
     throw new Error(`Fichier trop volumineux (${mb} Mo, max ${cap} Mo). Exportez-le en MP3 ou M4A avant de l’ouvrir.`);
@@ -143,47 +197,17 @@ export async function fitForUpload(file: Blob, name: string, onProgress?: (share
   const rate = [48000, 44100, 32000, 24000, 22050, 16000].find((r) => r <= info.sampleRate && seconds * r * 2 + 44 <= STAGE_TOTAL_BYTES);
   if (!rate) {
     const r = await prepareClientWhisperParts(file, name, { onProgress: (p) => onProgress?.(p.index / p.total) });
-    return { blob: new Blob(r.parts, { type: "audio/wav" }), note: `WAV de ${mb} Mo réduit en 16 kHz mono compressé pour tenir sous ${cap} Mo.` };
+    return { upload: uploadOf(new Blob(r.parts, { type: "audio/wav" })), note: `WAV de ${mb} Mo réduit en 16 kHz mono compressé pour tenir sous ${cap} Mo.` };
   }
 
-  const ratio = info.sampleRate / rate;
-  const outFrames = Math.floor(frames / ratio);
-  const step = info.bitsPerSample / 8;
-  const window = Math.floor((1024 * 1024) / info.blockAlign);
-  const parts: Blob[] = [new Blob([pcmHeader(outFrames * 2, rate) as BlobPart])];
-  let acc = 0, n = 0, pos = 0, written = 0;
-  for (let f = 0; f < frames; f += window) {
-    const count = Math.min(window, frames - f);
-    const a = info.dataStart + f * info.blockAlign;
-    const v = new DataView(await file.slice(a, a + count * info.blockAlign).arrayBuffer());
-    const out = new Int16Array(Math.ceil(count / ratio) + 2);
-    let o = 0;
-    for (let i = 0; i < count; i++) {
-      let s = 0;
-      for (let c = 0; c < info.channels; c++) s += sampleAt(v, i * info.blockAlign + c * step, info);
-      acc += s / info.channels;
-      n++;
-      if (++pos >= ratio) {
-        pos -= ratio;
-        const x = Math.round(acc / n);
-        out[o++] = Number.isFinite(x) ? Math.max(-32768, Math.min(32767, x)) : 0;
-        acc = n = 0;
-      }
-    }
-    const keep = Math.min(o, outFrames - written);
-    written += keep;
-    parts.push(new Blob([out.subarray(0, keep) as BlobPart]));
-    onProgress?.((f + count) / frames);
-  }
-  if (written < outFrames) parts.push(new Blob([new Uint8Array((outFrames - written) * 2)]));
-  return { blob: new Blob(parts, { type: "audio/wav" }), note: `WAV de ${mb} Mo réduit en ${String(rate / 1000).replace(".", ",")} kHz mono pour tenir sous ${cap} Mo.` };
+  return { upload: reducedWav(file, info, frames, rate), note: `WAV de ${mb} Mo réduit en ${String(rate / 1000).replace(".", ",")} kHz mono pour tenir sous ${cap} Mo.` };
 }
 
 /* ---------- Session ---------- */
 
 export type Progress = (message: string, share: number | null) => void;
 
-type Analyzed = { done: false; step: number; analyzedSec: number; guessSec: number | null } | { done: true; info: CutSourceInfo };
+type Analyzed = { done: false; step: number; analyzedSec: number; guessSec: number | null; wait?: boolean } | { done: true; info: CutSourceInfo };
 
 function fromBase64(b64: string): Uint8Array {
   const s = atob(b64);
@@ -193,6 +217,8 @@ function fromBase64(b64: string): Uint8Array {
 }
 
 export type CutFile = { blob: Blob; ext: string; mime: string; note?: string };
+/** The whole export a piece belongs to: its length, its memory budget and what is left of it. */
+export type CutBatch = { spanMs: number; maxBytes: number; left: number };
 
 export class CutSession {
   id = "";
@@ -202,16 +228,28 @@ export class CutSession {
   private queue: Promise<unknown> = Promise.resolve();
   private readBytes = CUT_READ_BYTES;
 
-  constructor(readonly name: string, private readonly blob: Blob) {}
+  constructor(readonly name: string, private readonly blob: Upload) {}
+
+  /** Ask for less per response when one did not get through. */
+  private shrink = (err: unknown) => {
+    if (!(err instanceof CutError)) this.readBytes = Math.max(CUT_MIN_READ_BYTES, this.readBytes / 2);
+  };
 
   static async open(file: Blob, name: string, onProgress: Progress, signal?: AbortSignal): Promise<{ session: CutSession; note: string | null }> {
-    const { blob, note } = await fitForUpload(file, name, (s) => onProgress("Réduction du WAV avant l’envoi…", s));
-    const session = new CutSession(name, blob);
+    const { upload, note } = await fitForUpload(file, name, (s) => onProgress("Réduction du WAV avant l’envoi…", s));
+    const session = new CutSession(name, upload);
     try {
       await session.upload(onProgress, signal);
       const peaks = new Uint8Array(session.info.peakCount);
       for (let off = 0; off < peaks.length; ) {
-        const { body } = await call({ phase: "peaks", uploadId: session.id, offset: off }, { signal });
+        const fields = { phase: "peaks", uploadId: session.id, offset: off, len: session.readBytes };
+        const { body } = await call(fields, {
+          signal,
+          onRetry: (err) => {
+            session.shrink(err);
+            fields.len = session.readBytes;
+          },
+        });
         if (!body.length) break;
         peaks.set(body.subarray(0, peaks.length - off), off);
         off += body.length;
@@ -243,7 +281,7 @@ export class CutSession {
     let sent = 0;
     const stage = async (i: number) => {
       const a = i * size;
-      const bytes = await this.blob.slice(a, Math.min(this.blob.size, a + size)).arrayBuffer();
+      const bytes = await this.blob.read(a, Math.min(this.blob.size, a + size));
       if (bytes.byteLength !== Math.min(size, this.blob.size - a)) throw new Error("Lecture du fichier interrompue. Rouvrez-le.");
       await call(
         { phase: "stage", uploadId, chunkIndex: i, chunkTotal: total, name: this.name },
@@ -261,10 +299,12 @@ export class CutSession {
 
     onProgress("Calcul de la forme d’onde…", null);
     let step = 0;
+    let force = 0;
+    let waits = 0;
     for (let repairs = 0; ; ) {
       let r: Analyzed;
       try {
-        r = (await call<Analyzed>({ phase: "analyze", uploadId, step }, { signal, attempts: 4 })).head;
+        r = (await call<Analyzed>({ phase: "analyze", uploadId, step, force }, { signal, attempts: 4 })).head;
       } catch (err) {
         const missing = codeOf(err)?.match(/^missing:(\d+)$/);
         if (!missing || ++repairs > 5) throw err;
@@ -275,6 +315,8 @@ export class CutSession {
         this.info = r.info;
         return;
       }
+      waits = r.wait ? waits + 1 : 0;
+      force = waits > 6 ? 1 : 0;
       step = r.step;
       onProgress(`Calcul de la forme d’onde · ${Math.round(r.analyzedSec / 60)} min…`, r.guessSec ? Math.min(0.99, r.analyzedSec / r.guessSec) : null);
     }
@@ -297,17 +339,22 @@ export class CutSession {
   }
 
   /** Cut one piece on the server and fetch it. Pieces are cut one after another. */
-  cut(startMs: number, endMs: number, format: CutTarget, onProgress: Progress, signal?: AbortSignal): Promise<CutFile> {
-    const job = this.queue.then(() => this.live(() => this.cutOnce(startMs, endMs, format, onProgress, signal), onProgress, signal));
+  cut(startMs: number, endMs: number, format: CutTarget, onProgress: Progress, signal?: AbortSignal, batch?: CutBatch): Promise<CutFile> {
+    const job = this.queue.then(() => this.live(() => this.cutOnce(startMs, endMs, format, onProgress, signal, batch), onProgress, signal));
     this.queue = job.catch(() => undefined);
     return job;
   }
 
-  private async cutOnce(startMs: number, endMs: number, format: CutTarget, onProgress: Progress, signal?: AbortSignal): Promise<CutFile> {
+  private async cutOnce(startMs: number, endMs: number, format: CutTarget, onProgress: Progress, signal?: AbortSignal, batch?: CutBatch): Promise<CutFile> {
     const base = { uploadId: this.id, cutId: newHistoryId("piece") };
-    const fields: Fields = { ...base, phase: "cut", startMs: Math.round(startMs), endMs: Math.round(endMs), format };
+    const maxBytes = batch?.maxBytes ?? exportBudget();
+    const fields: Fields = {
+      ...base, phase: "cut", startMs: Math.round(startMs), endMs: Math.round(endMs), format,
+      spanMs: Math.round(batch?.spanMs ?? endMs - startMs), maxBytes, len: this.readBytes, force: 0,
+    };
     onProgress("Découpe…", null);
     let step = 0;
+    let waits = 0;
     let r: Reply<CutProgress>;
     for (;;) {
       r = await call<CutProgress>(Object.assign(fields, { step }), {
@@ -315,11 +362,23 @@ export class CutSession {
         attempts: 4,
         onRetry: (err) => {
           if (codeOf(err) === "slow" || statusOf(err) === 504 || (err instanceof Error && err.name === "TimeoutError")) fields.careful = 1;
+          else if (err instanceof GatewayError) {
+            this.shrink(err);
+            fields.len = this.readBytes;
+          }
         },
       });
       if (r.head.done) break;
+      waits = r.head.step === step ? waits + 1 : 0;
+      if (waits > 20) throw new Error("La découpe n’avance plus. Relancez l’export.");
+      if (waits > 1) await backoff(1, 500);
+      fields.force = waits > 6 ? 1 : 0;
       step = r.head.step;
       onProgress(`Découpe ${Math.round(r.head.share * 100)} %…`, r.head.share);
+    }
+    // Copies keep the source's size, which may sit right at the limit.
+    if (format !== "import" && r.head.size > (batch?.left ?? maxBytes) + 8 * 1024 * 1024) {
+      throw new Error(`Export trop volumineux pour cet appareil (max ${Math.round(maxBytes / (1024 * 1024))} Mo). Exportez les morceaux un par un ou choisissez MP3.`);
     }
     const { size, header, mime, ext, note } = r.head;
     const parts: BlobPart[] = header ? [fromBase64(header) as BlobPart] : [];
@@ -330,23 +389,27 @@ export class CutSession {
       const got: Blob[] = [];
       let received = first;
       let lanes = lanesFor();
-      const onRetry = (err: unknown) => {
-        lanes = 1;
-        if (err instanceof GatewayError) this.readBytes = Math.max(64 * 1024, this.readBytes / 2);
-      };
       await pool(Math.ceil((size - first) / span), () => lanes, async (i) => {
         const from = first + i * span;
         const to = Math.min(size, from + span);
         const bits: Blob[] = [];
         for (let off = from; off < to; ) {
-          const { body } = await call({ ...base, phase: "read", offset: off, len: Math.min(this.readBytes, to - off) }, { signal, onRetry });
+          const ask = { ...base, phase: "read", offset: off, len: Math.min(this.readBytes, to - off) };
+          const { body } = await call(ask, {
+            signal,
+            onRetry: (err) => {
+              lanes = 1;
+              this.shrink(err);
+              ask.len = Math.min(this.readBytes, to - off);
+            },
+          });
           if (!body.length) throw new Error("Téléchargement incomplet. Relancez l’export.");
           bits.push(new Blob([body as BlobPart]));
           off += body.length;
           received += body.length;
           onProgress(`Récupération ${Math.round((received / size) * 100)} %…`, received / size);
         }
-        got[i] = new Blob(bits);
+        got[i] = bits.length === 1 ? bits[0]! : new Blob(bits);
       });
       parts.push(...got);
     }

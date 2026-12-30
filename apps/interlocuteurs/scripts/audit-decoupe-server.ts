@@ -5,8 +5,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ADPCM_HEADER_BYTES, decodeAdpcm, readAdpcmHeader } from "../src/lib/adpcm";
-import { CLIENT_UPLOAD_BYTES } from "../src/lib/audio-limits";
-import { CUT_READ_BYTES, decodeFrame, type CutProgress, type CutSourceInfo } from "../src/lib/cut-plan";
+import { CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES } from "../src/lib/audio-limits";
+import { planFor } from "../src/lib/cut-ffmpeg";
+import { CUT_MOBILE_EXPORT_BYTES, CUT_READ_BYTES, decodeFrame, type CutProgress, type CutSourceInfo } from "../src/lib/cut-plan";
 import { bundledFfmpegPath } from "../src/lib/ffmpeg-normalize";
 
 const ff = bundledFfmpegPath();
@@ -24,7 +25,9 @@ export async function auditDecoupeServer() {
     const res = await POST(new Request("http://local/api/decoupe", { method: "POST", body: form }));
     assert.notEqual(res.status, 502);
     if (res.headers.get("content-type") === "application/octet-stream") {
-      const f = decodeFrame<CutProgress>(await res.arrayBuffer())!;
+      const raw = await res.arrayBuffer();
+      assert.ok(raw.byteLength < GATEWAY_MAX_BYTES / 2, "download responses stay well under the gateway cap");
+      const f = decodeFrame<CutProgress>(raw)!;
       assert.ok(f.body.length <= CUT_READ_BYTES);
       return { status: res.status, json: f.head as CutProgress & Record<string, never>, body: Buffer.from(f.body) };
     }
@@ -43,9 +46,9 @@ export async function auditDecoupeServer() {
     while (r.status === 200 && !r.json.done) r = await call({ phase: "analyze", uploadId, step: r.json.step });
     return { uploadId, r, info: r.json.info as CutSourceInfo };
   };
-  const cut = async (uploadId: string, startMs: number, endMs: number, format: string, careful = 0) => {
+  const cut = async (uploadId: string, startMs: number, endMs: number, format: string, careful = 0, extra: Record<string, number> = {}) => {
     const base = { uploadId, cutId: `piece_${Date.now()}_${n++}` };
-    const fields = { ...base, phase: "cut", startMs, endMs, format, careful };
+    const fields = { ...base, phase: "cut", startMs, endMs, format, careful, ...extra };
     let r = await call({ ...fields, step: 0 });
     while (r.status === 200 && !r.json.done) r = await call({ ...fields, step: r.json.step });
     assert.equal(r.status, 200, JSON.stringify(r.json));
@@ -111,6 +114,14 @@ export async function auditDecoupeServer() {
       console.log(`ok decoupe ${name} → ${ext}`);
     }
 
+    // PCM WAV pieces are read straight from the uploaded samples.
+    const src = make("d.wav", [], 30);
+    const d = await open(src, "d.wav");
+    const mid = await cut(d.uploadId, 7_000, 19_000, "original");
+    const at = src.indexOf("data") + 8;
+    assert.ok(mid.bytes.subarray(44).equals(src.subarray(at + 7 * 44100, at + 19 * 44100)));
+    await call({ phase: "done", uploadId: d.uploadId });
+
     // Long conversions run in several windows and still add up.
     const { uploadId, info } = await open(make("long.m4a", ["-c:a", "aac", "-b:a", "32k"], 400), "long.m4a");
     near(info.durationMs / 1000, 400, 0.2, "long");
@@ -123,7 +134,17 @@ export async function auditDecoupeServer() {
     const samples = readAdpcmHeader(imp)!;
     near(samples / 16000, 390, 0.01, "import piece");
     assert.ok(decodeAdpcm(imp.subarray(ADPCM_HEADER_BYTES)).length >= samples * 2);
-    near(seconds((await call({ phase: "preview", uploadId, startMs: 100_000 })).body, "mp3"), 45, 0.2, "preview");
+    near(seconds((await call({ phase: "preview", uploadId, startMs: 100_000 })).body, "mp3"), 36, 0.2, "preview");
+    assert.equal((await call({ phase: "peaks", uploadId, offset: 0, len: 4096 })).body.length, 4096);
+    // A piece of a longer export is sized so that the whole export fits.
+    const fitted = await cut(uploadId, 0, 20_000, "wav", 0, { spanMs: 400_000, maxBytes: 16 * 1024 * 1024 });
+    assert.ok(fitted.note && (fitted.size / 20) * 400 <= 16 * 1024 * 1024);
+    const stereo = { container: "mov", codec: "aac", rate: 48000, channels: 2, bits: 32, kbps: 256, guessSec: 7200 };
+    const fit = { seconds: 7200, bytes: CUT_MOBILE_EXPORT_BYTES };
+    const mp3 = planFor("mp3", stereo, "a.m4a", 600, fit);
+    assert.ok(mp3.kind === "mp3" && (mp3.kbps * 125 * 7200) <= fit.bytes);
+    const wav = planFor("wav", stereo, "a.m4a", 600, fit);
+    assert.ok(wav.kind === "pcm" && wav.rate * wav.channels * 2 * 7200 <= fit.bytes);
 
     assert.equal((await call({ phase: "cut", uploadId, cutId: "piece_bad_1", startMs: 5000, endMs: 4000, format: "mp3" })).status, 400);
     assert.equal((await call({ phase: "cut", uploadId, cutId: "piece_bad_1", startMs: 0, endMs: 4000, format: "exe" })).status, 400);

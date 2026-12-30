@@ -4,12 +4,18 @@
 export const MIN_PIECE_MS = 500;
 /** Most pieces one file may be split into. */
 export const MAX_PIECES = 200;
-/** Audio bytes carried by one download response. */
-export const CUT_READ_BYTES = 256 * 1024;
+/** Audio bytes carried by one download response: the size of an upload slice. */
+export const CUT_READ_BYTES = 192 * 1024;
+/** Smallest download response after the gateway refused larger ones. */
+export const CUT_MIN_READ_BYTES = 48 * 1024;
 /** Largest exported piece. */
 export const CUT_MAX_OUTPUT_BYTES = 160 * 1024 * 1024;
-/** Seconds of audio in one server-made listening clip. */
-export const PREVIEW_SECONDS = 45;
+/** Exported audio a phone or tablet holds in memory at once. */
+export const CUT_MOBILE_EXPORT_BYTES = 128 * 1024 * 1024;
+/** Exported audio a computer holds in memory at once. */
+export const CUT_DESKTOP_EXPORT_BYTES = 320 * 1024 * 1024;
+/** Seconds of audio in one server-made listening clip (about 180 KiB). */
+export const PREVIEW_SECONDS = 36;
 
 export type CutFormat = "original" | "mp3" | "wav";
 export type CutTarget = CutFormat | "import";
@@ -175,4 +181,6 @@ export type CutProgress = {
   /** Base64 container header to put before the stored bytes. */
   header?: string;
   note?: string;
+  /** No progress in this reply: ask again for the same step. */
+  wait?: boolean;
 };
