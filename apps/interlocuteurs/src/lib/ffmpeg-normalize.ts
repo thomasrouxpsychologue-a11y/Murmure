@@ -65,7 +65,7 @@ async function findFfmpeg(): Promise<string | null> {
   return null;
 }
 
-async function resolveFfmpegBin(): Promise<string | null> {
+export async function resolveFfmpegBin(): Promise<string | null> {
   ffmpegBin ??= findFfmpeg();
   const bin = await ffmpegBin;
   if (!bin) ffmpegBin = undefined;

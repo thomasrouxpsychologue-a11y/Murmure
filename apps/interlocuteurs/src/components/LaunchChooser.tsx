@@ -84,6 +84,14 @@ export function LaunchChooser() {
                 en secours tant que les secrets n’existent pas.
               </span>
             </Link>
+            <Link href="/decoupe" className="chooser-card chooser-decoupe">
+              <span className="chooser-kicker">Outil</span>
+              <span className="chooser-title">Découper un audio</span>
+              <span className="chooser-copy">
+                Placez vos coupes sur la forme d’onde, exportez les morceaux ou
+                importez-en un pour la diarisation.
+              </span>
+            </Link>
           </div>
 
           <p className="lede sister-lede">

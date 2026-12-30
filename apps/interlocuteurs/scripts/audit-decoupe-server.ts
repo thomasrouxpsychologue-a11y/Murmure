@@ -1,0 +1,155 @@
+/** /api/decoupe checks through the real handler: waveform, cuts in every format, caps and ownership. */
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ADPCM_HEADER_BYTES, decodeAdpcm, readAdpcmHeader } from "../src/lib/adpcm";
+import { CLIENT_UPLOAD_BYTES } from "../src/lib/audio-limits";
+import { CUT_READ_BYTES, decodeFrame, type CutProgress, type CutSourceInfo } from "../src/lib/cut-plan";
+import { bundledFfmpegPath } from "../src/lib/ffmpeg-normalize";
+
+const ff = bundledFfmpegPath();
+
+export async function auditDecoupeServer() {
+  const { POST } = await import("../src/app/api/decoupe/route");
+  const store = await import("../src/lib/cut-store");
+  const { stageAudioChunk, readStagedAudio, clearStagedAudio } = await import("../src/lib/server-mp3-pipeline");
+  const { startBudget } = await import("../src/lib/request-budget");
+
+  const call = async (fields: Record<string, string | number>, audio?: Uint8Array) => {
+    const form = new FormData();
+    for (const [k, v] of Object.entries(fields)) form.append(k, String(v));
+    if (audio) form.append("audio", new Blob([audio as BlobPart]), "c.bin");
+    const res = await POST(new Request("http://local/api/decoupe", { method: "POST", body: form }));
+    assert.notEqual(res.status, 502);
+    if (res.headers.get("content-type") === "application/octet-stream") {
+      const f = decodeFrame<CutProgress>(await res.arrayBuffer())!;
+      assert.ok(f.body.length <= CUT_READ_BYTES);
+      return { status: res.status, json: f.head as CutProgress & Record<string, never>, body: Buffer.from(f.body) };
+    }
+    return { status: res.status, json: await res.json(), body: Buffer.alloc(0) };
+  };
+
+  let n = 0;
+  const open = async (bytes: Uint8Array, name: string) => {
+    const uploadId = `cutaudit_${Date.now()}_${n++}`;
+    const total = Math.ceil(bytes.length / CLIENT_UPLOAD_BYTES);
+    for (let i = 0; i < total; i++) {
+      const r = await call({ phase: "stage", uploadId, chunkIndex: i, chunkTotal: total, name }, bytes.subarray(i * CLIENT_UPLOAD_BYTES, (i + 1) * CLIENT_UPLOAD_BYTES));
+      assert.equal(r.status, 200);
+    }
+    let r = await call({ phase: "analyze", uploadId, step: 0 });
+    while (r.status === 200 && !r.json.done) r = await call({ phase: "analyze", uploadId, step: r.json.step });
+    return { uploadId, r, info: r.json.info as CutSourceInfo };
+  };
+  const cut = async (uploadId: string, startMs: number, endMs: number, format: string, careful = 0) => {
+    const base = { uploadId, cutId: `piece_${Date.now()}_${n++}` };
+    const fields = { ...base, phase: "cut", startMs, endMs, format, careful };
+    let r = await call({ ...fields, step: 0 });
+    while (r.status === 200 && !r.json.done) r = await call({ ...fields, step: r.json.step });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    const parts: Buffer[] = [r.body];
+    for (let off = r.body.length; off < r.json.size; ) {
+      const more = await call({ ...base, phase: "read", offset: off });
+      assert.equal(more.status, 200);
+      parts.push(more.body);
+      off += more.body.length;
+    }
+    const data = Buffer.concat(parts);
+    assert.equal(data.length, r.json.size);
+    return { ...r.json, bytes: Buffer.concat([Buffer.from(r.json.header ?? "", "base64"), data]) };
+  };
+
+  const dir = mkdtempSync(join(tmpdir(), "audit-decoupe-"));
+  const make = (name: string, args: string[], sec: number) => {
+    const out = join(dir, name);
+    // Quiet first half, loud second half.
+    execFileSync(ff, ["-y", "-f", "lavfi", "-i", `aevalsrc='(if(lt(t,${sec / 2}),0.05,0.8))*sin(2*PI*300*t)':d=${sec}:s=22050`, ...args, out], { stdio: "ignore" });
+    return readFileSync(out);
+  };
+  const seconds = (bytes: Uint8Array, ext: string) => {
+    const f = join(dir, `probe.${ext}`);
+    writeFileSync(f, bytes);
+    return execFileSync(ff, ["-v", "error", "-i", f, "-ac", "1", "-ar", "8000", "-f", "s16le", "-"], { maxBuffer: 64 << 20 }).length / 16000;
+  };
+  const near = (got: number, want: number, tol: number, what: string) => assert.ok(Math.abs(got - want) <= tol, `${what}: ${got} s, expected ${want} s`);
+
+  try {
+    const formats: [string, string[], string][] = [
+      ["a.mp3", ["-b:a", "64k"], "mp3"],
+      ["a.wav", [], "wav"],
+      ["b.wav", ["-c:a", "pcm_s24le", "-ac", "2"], "wav"],
+      ["a.m4a", ["-c:a", "aac"], "m4a"],
+      ["a.aac", ["-c:a", "aac"], "m4a"],
+      ["alac.m4a", ["-c:a", "alac"], "m4a"],
+      ["a.ogg", ["-c:a", "libvorbis"], "ogg"],
+      ["a.opus", ["-c:a", "libopus"], "opus"],
+      ["a.webm", ["-c:a", "libopus"], "webm"],
+      ["a.flac", [], "flac"],
+      ["a.aiff", [], "aiff"],
+      ["a.caf", [], "caf"],
+      ["a.wma", ["-c:a", "wmav2"], "wma"],
+      ["a.amr", ["-c:a", "libopencore_amrnb", "-ar", "8000"], "mp3"],
+    ];
+    for (const [name, args, ext] of formats) {
+      const { uploadId, r, info } = await open(make(name, args, 20), name);
+      assert.equal(r.status, 200, `${name} ${JSON.stringify(r.json)}`);
+      near(info.durationMs / 1000, 20, 0.2, name);
+      assert.equal(info.originalExt, ext, name);
+      assert.equal(info.keepsOriginal, !name.endsWith(".amr"));
+      const peaks = (await call({ phase: "peaks", uploadId, offset: 0 })).body;
+      assert.equal(peaks.length, info.peakCount);
+      assert.ok(peaks[15 * info.peaksPerSec]! > 2 * peaks[5 * info.peaksPerSec]!, `${name} waveform follows loudness`);
+      const edges = [0, 4300, 11700, info.durationMs];
+      for (let i = 0; i < 3; i++) {
+        const out = await cut(uploadId, edges[i]!, edges[i + 1]!, "original");
+        assert.equal(out.ext, ext, name);
+        near(seconds(out.bytes, ext), (edges[i + 1]! - edges[i]!) / 1000, 0.25, `${name} piece ${i + 1}`);
+      }
+      await call({ phase: "done", uploadId });
+      console.log(`ok decoupe ${name} → ${ext}`);
+    }
+
+    // Long conversions run in several windows and still add up.
+    const { uploadId, info } = await open(make("long.m4a", ["-c:a", "aac", "-b:a", "32k"], 400), "long.m4a");
+    near(info.durationMs / 1000, 400, 0.2, "long");
+    const peaks = (await call({ phase: "peaks", uploadId, offset: 0 })).body;
+    assert.equal(peaks.length, info.peakCount);
+    assert.ok(peaks[350 * info.peaksPerSec]! > 2 * peaks[100 * info.peaksPerSec]!);
+    near(seconds((await cut(uploadId, 10_000, 110_000, "mp3", 1)).bytes, "mp3"), 100, 0.2, "chunked mp3");
+    near(seconds((await cut(uploadId, 10_000, 160_000, "wav", 1)).bytes, "wav"), 150, 0.01, "chunked wav");
+    const imp = (await cut(uploadId, 5_000, 395_000, "import", 1)).bytes;
+    const samples = readAdpcmHeader(imp)!;
+    near(samples / 16000, 390, 0.01, "import piece");
+    assert.ok(decodeAdpcm(imp.subarray(ADPCM_HEADER_BYTES)).length >= samples * 2);
+    near(seconds((await call({ phase: "preview", uploadId, startMs: 100_000 })).body, "mp3"), 45, 0.2, "preview");
+
+    assert.equal((await call({ phase: "cut", uploadId, cutId: "piece_bad_1", startMs: 5000, endMs: 4000, format: "mp3" })).status, 400);
+    assert.equal((await call({ phase: "cut", uploadId, cutId: "piece_bad_1", startMs: 0, endMs: 4000, format: "exe" })).status, 400);
+    assert.equal((await call({ phase: "read", uploadId, cutId: "piece_other", offset: 0 })).status, 409);
+    await assert.rejects(store.analyzeCutSource("bob", uploadId, 0, startBudget()), /plus sur le serveur/);
+    await assert.rejects(readStagedAudio("user:dev", uploadId), /incomplet|expiré/);
+    await call({ phase: "done", uploadId });
+    assert.equal((await call({ phase: "peaks", uploadId, offset: 0 })).json.code, "expired");
+
+    // Cutting sessions leave imports alone.
+    await stageAudioChunk({ sub: "alice", uploadId: "import_keep_1", chunkIndex: 0, chunkTotal: 1, bytes: new Uint8Array([1]) });
+    for (const i of [1, 2, 3]) await store.stageCutSlice("alice", `cut_alice_${i}`, 0, 1, new Uint8Array([1]), "x");
+    assert.equal((await readStagedAudio("alice", "import_keep_1")).bytes.length, 1);
+    assert.equal(await store.touchCutSession("alice", "cut_alice_1"), false);
+    await clearStagedAudio("alice", "import_keep_1");
+
+    assert.equal((await open(Buffer.from("not audio at all ".repeat(100)), "x.mp3")).r.status, 422);
+    assert.equal((await open(Buffer.from("ffconcat version 1.0\nfile '/etc/hostname'\n"), "x.mp3")).r.status, 422);
+    // A FLAC header announcing three hours is refused before decoding.
+    const long = Buffer.from(make("h.flac", [], 2));
+    long.writeUInt32BE(3 * 3600 * 22050, 22);
+    const refused = (await open(long, "h.flac")).r;
+    assert.equal(refused.status, 422);
+    assert.match(refused.json.error, /trop long/);
+    console.log("ok decoupe long conversions, import piece, preview, ownership and refusals");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}

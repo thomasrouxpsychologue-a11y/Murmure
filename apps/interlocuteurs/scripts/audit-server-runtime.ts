@@ -153,7 +153,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-30a");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-30b");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -605,6 +605,8 @@ async function main() {
     assert.equal((await save(entry, "update")).status, 404, "an edit does not bring back a deleted entry");
     console.log("ok history save, edit, viewer scope and delete");
   }
+
+  await (await import("./audit-decoupe-server")).auditDecoupeServer();
 
   // A published host without a database fails fast and says why.
   const savedUrl = process.env.DATABASE_URL;
