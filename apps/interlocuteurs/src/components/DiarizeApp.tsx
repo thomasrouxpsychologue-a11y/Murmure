@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
+import { hasPendingPiece, takePendingPiece } from "../lib/cut-handoff";
 import { MAX_SPEAKER_COUNT, MAX_VOCABULARY_CHARS } from "../lib/import-options";
 import { formatRemaining } from "../lib/import-eta";
 import { MURMURE_LIVE_URL } from "../lib/murmure-link";
@@ -36,6 +37,14 @@ export function DiarizeApp({ surface }: Props) {
       input.value = "";
     });
   }
+
+  // A piece sent from /decoupe goes through the same import as a picked file.
+  const { apiStatus, importPickedFile } = d;
+  useEffect(() => {
+    if (!apiStatus || !hasPendingPiece()) return;
+    const file = takePendingPiece();
+    if (file) void importPickedFile(file, () => undefined);
+  }, [apiStatus, importPickedFile]);
 
   const precisionUp = Boolean(d.apiStatus?.precisionReady);
   const openaiUp = Boolean(d.apiStatus?.openaiReady);

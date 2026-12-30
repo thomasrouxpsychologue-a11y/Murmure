@@ -153,7 +153,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-30a");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-30b");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -481,8 +481,14 @@ async function main() {
     streamMode = "partial";
     burstAt = 20_500;
     delete process.env.VOICE_EMBEDDINGS;
-    globalThis.setTimeout = ((fn: () => void, ms = 0, ...rest: unknown[]) =>
-      realSetTimeout(fn, ms > 18_500 && ms <= 60_000 ? ms - 16_000 : ms, ...rest)) as unknown as typeof setTimeout;
+    // Only the call's timers are shortened: voice analysis runs at real speed, so the
+    // request's own deadline (its first timer) stays real.
+    let outer = true;
+    globalThis.setTimeout = ((fn: () => void, ms = 0, ...rest: unknown[]) => {
+      const keep = outer;
+      outer = false;
+      return realSetTimeout(fn, !keep && ms > 18_500 && ms <= 60_000 ? ms - 16_000 : ms, ...rest);
+    }) as unknown as typeof setTimeout;
     try {
       const part = await win(2_000);
       assert.equal(part.status, 200, JSON.stringify(part.json));
@@ -605,6 +611,8 @@ async function main() {
     assert.equal((await save(entry, "update")).status, 404, "an edit does not bring back a deleted entry");
     console.log("ok history save, edit, viewer scope and delete");
   }
+
+  await (await import("./audit-decoupe-server")).auditDecoupeServer();
 
   // A published host without a database fails fast and says why.
   const savedUrl = process.env.DATABASE_URL;
