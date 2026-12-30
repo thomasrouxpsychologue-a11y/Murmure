@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { renameSpeaker } from "../lib/diarization-build";
 import { downloadMarkdownFile } from "../lib/diarize-md";
 import {
@@ -20,7 +20,11 @@ import {
 import { readJsonResponse } from "../lib/http-json";
 import type { DiaryEntry, DiarizationResult, ReportResponse } from "../lib/types";
 import { formatClock, formatEntryTime } from "../lib/format";
+import { coversText, hintsFrom, parseNotes, resolveNotes, sameText } from "../lib/notes-format";
+import { markdownToPlainTranscript } from "../lib/text-ingest";
 import { DiarizationTimeline } from "./DiarizationTimeline";
+import { DocPreview } from "./DocPreview";
+import { EditableNotes } from "./NotesView";
 import { ReportKindPicker } from "./ReportKindPicker";
 import { SpeakerEditor } from "./SpeakerEditor";
 
@@ -49,14 +53,42 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     isReportKind(entry.reportKind) ? entry.reportKind : DEFAULT_REPORT_KIND,
   );
   const [reportMd, setReportMd] = useState(entry.reportMd ?? "");
-  const [diarizationMd, setDiarizationMd] = useState(entry.diarizationMd ?? "");
+  const [diarizationMd, setDiarizationMd] = useState(
+    entry.diarizationMd?.trim()
+      ? entry.diarizationMd
+      : entry.diarization?.segments?.length
+        ? diarizationToMarkdown(entry.diarization)
+        : "",
+  );
   const [diarization, setDiarization] = useState<DiarizationResult | null>(
     entry.diarization ?? null,
   );
-  const [showRaw, setShowRaw] = useState(true);
-  const [showDiarization, setShowDiarization] = useState(
-    Boolean(entry.diarization?.segments?.length || entry.diarizationMd),
+  const [initial] = useState(() =>
+    resolveNotes({
+      transcript: entry.transcript,
+      diarizationMd: entry.diarizationMd,
+      diarization: entry.diarization,
+    }),
   );
+  // Frozen while typing so the layout does not switch under the cursor.
+  const [linked, setLinked] = useState(initial.coversTranscript);
+  const [hasDiarization, setHasDiarization] = useState(initial.from !== "transcript");
+  const source = useMemo(() => {
+    if (hasDiarization && !diarizationMd.trim()) {
+      return { ...initial, notes: parseNotes(""), from: "markdown" as const };
+    }
+    return resolveNotes({ transcript, diarizationMd, diarization });
+  }, [transcript, diarizationMd, diarization, hasDiarization, initial]);
+  const rawNotes = useMemo(
+    () => (linked ? null : parseNotes(transcript, hintsFrom(source.notes))),
+    [linked, transcript, source],
+  );
+  // Without a report yet, read the notes before choosing a plan, as in the flow.
+  const [notesFirst] = useState(!entry.reportMd?.trim());
+  const [showNotes, setShowNotes] = useState(true);
+  const [showRaw, setShowRaw] = useState(true);
+  const [showDetails, setShowDetails] = useState(false);
+  const [editReport, setEditReport] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
@@ -67,12 +99,15 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
 
   function save(
     extra?: Partial<
-      Pick<DiaryEntry, "reportKind" | "reportMd" | "diarizationMd" | "diarization">
+      Pick<
+        DiaryEntry,
+        "reportKind" | "reportMd" | "diarizationMd" | "diarization" | "transcript"
+      >
     >,
   ) {
     onSave({
       title: title.trim() || entry.title,
-      transcript,
+      transcript: extra?.transcript ?? transcript,
       summary: entry.summary,
       diarizationMd:
         extra?.diarizationMd ?? (diarizationMd.trim() || undefined),
@@ -86,13 +121,54 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     setDirty(false);
   }
 
+  function editTranscript(value: string) {
+    setTranscript(value);
+    markDirty();
+    if (reportMd) setReportMd("");
+  }
+
+  function editNotes(value: string) {
+    if (!hasDiarization) {
+      editTranscript(value);
+      return;
+    }
+    setDiarizationMd(value);
+    markDirty();
+    if (linked) editTranscript(markdownToPlainTranscript(value));
+  }
+
   function onRenameSpeaker(speakerId: string, label: string) {
     if (!diarization) return;
     const next = renameSpeaker(diarization, speakerId, label);
-    const md = diarizationToMarkdown(next);
+    const before = diarization.speakers.find((s) => s.id === speakerId)?.label;
+    const after = next.speakers.find((s) => s.id === speakerId)?.label;
+    // Keep Markdown edited by hand; only swap the speaker's headings in it.
+    const md =
+      source.from === "markdown" && before && after
+        ? diarizationMd
+            .split("\n")
+            .map((line) => {
+              const h = line.match(/^(#{2,6}\s+)(.+?)\s*$/);
+              return h && h[2] === before ? `${h[1]}${after}` : line;
+            })
+            .join("\n")
+        : diarizationToMarkdown(next);
+    let nextTranscript = transcript;
+    if (linked && before && after && before !== after) {
+      nextTranscript =
+        source.from === "markdown" && sameText(diarizationMd, transcript)
+          ? markdownToPlainTranscript(md)
+          : transcript
+              .split("\n")
+              .map((line) =>
+                line.startsWith(`${before}:`) ? `${after}${line.slice(before.length)}` : line,
+              )
+              .join("\n");
+      setTranscript(nextTranscript);
+    }
     setDiarization(next);
     setDiarizationMd(md);
-    save({ diarization: next, diarizationMd: md });
+    save({ diarization: next, diarizationMd: md, transcript: nextTranscript });
   }
 
   async function runTextDiarization() {
@@ -126,7 +202,9 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
       if (!md) throw new Error("Diarisation vide.");
       setDiarizationMd(md);
       setDiarization(null);
-      setShowDiarization(true);
+      setHasDiarization(true);
+      setLinked(coversText(md, body));
+      setShowNotes(true);
       save({ diarizationMd: md, diarization: undefined });
       setExportMsg(
         data.message ||
@@ -207,6 +285,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         transcriptHint: body,
       });
     setReportMd(md);
+    setEditReport(false);
     save({ reportKind, reportMd: md });
     if (data.message) setExportMsg(data.message);
     else setExportMsg("Résultat proposé — vous pouvez le modifier puis l’enregistrer.");
@@ -218,6 +297,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     setExportMsg(null);
     try {
       await generateReportMarkdown(force);
+      setShowNotes(false);
       setShowRaw(false);
     } catch (err) {
       setExportMsg(
@@ -299,6 +379,55 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
 
   const tpl = getReportTemplate(reportKind);
   const hasStructured = Boolean(diarization?.segments?.length);
+  const notesValue = hasDiarization ? diarizationMd : transcript;
+
+  const notesSection = (
+    <div className="detail-notes">
+      {showNotes ? (
+        <EditableNotes
+          notes={source.notes}
+          fallbackTitle={title.trim() || entry.title}
+          kicker={hasDiarization ? "Diarisation par interlocuteur" : undefined}
+          value={notesValue}
+          onChange={editNotes}
+          editorLabel={
+            hasDiarization
+              ? "Diarisation Markdown (intégrale)"
+              : `Texte brut (intégral — ${transcript.length.toLocaleString("fr-FR")} car.)`
+          }
+          extraActions={
+            hasStructured ? (
+              <button
+                type="button"
+                className="ghost-btn"
+                aria-expanded={showDetails}
+                onClick={() => setShowDetails((v) => !v)}
+              >
+                {showDetails ? "Masquer les détails" : "Noms et détails"}
+              </button>
+            ) : null
+          }
+        />
+      ) : null}
+
+      {showNotes && showDetails && hasStructured && diarization ? (
+        <div className="diarization-panel">
+          <SpeakerEditor speakers={diarization.speakers} onRename={onRenameSpeaker} />
+          <DiarizationTimeline result={diarization} />
+        </div>
+      ) : null}
+
+      {rawNotes && showRaw ? (
+        <EditableNotes
+          notes={rawNotes}
+          kicker="Texte brut"
+          value={transcript}
+          onChange={editTranscript}
+          editorLabel={`Texte brut (intégral — ${transcript.length.toLocaleString("fr-FR")} car.)`}
+        />
+      ) : null}
+    </div>
+  );
 
   return (
     <section className="detail" aria-label="Détail de la note">
@@ -339,6 +468,8 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         Fil : retranscription → texte brut → ChatGPT (plan) → résultat proposé.
       </p>
 
+      {notesFirst ? notesSection : null}
+
       <ReportKindPicker
         value={reportKind}
         onChange={onKindChange}
@@ -349,18 +480,32 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
       <div className="summary-block result-propose">
         <h2>Résultat proposé — {tpl.label}</h2>
         {reportMd ? (
-          <label className="field">
-            <span className="sr-only">Compte rendu Markdown</span>
-            <textarea
-              className="report-editor"
-              rows={16}
-              value={reportMd}
-              onChange={(e) => {
-                setReportMd(e.target.value);
-                markDirty();
-              }}
-            />
-          </label>
+          <>
+            <button
+              type="button"
+              className="ghost-btn report-toggle"
+              aria-pressed={editReport}
+              onClick={() => setEditReport((v) => !v)}
+            >
+              {editReport ? "Revenir à la lecture" : "Modifier le compte rendu"}
+            </button>
+            {editReport ? (
+              <label className="field">
+                <span className="sr-only">Compte rendu Markdown</span>
+                <textarea
+                  className="report-editor"
+                  rows={16}
+                  value={reportMd}
+                  onChange={(e) => {
+                    setReportMd(e.target.value);
+                    markDirty();
+                  }}
+                />
+              </label>
+            ) : (
+              <DocPreview markdown={reportMd} />
+            )}
+          </>
         ) : (
           <p className="result-empty">
             Pas encore de rédaction. Lancez ChatGPT pour proposer le compte
@@ -368,6 +513,12 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
           </p>
         )}
       </div>
+
+      {exportMsg ? (
+        <p className="status-line" role="status">
+          {exportMsg}
+        </p>
+      ) : null}
 
       <div className="detail-actions">
         <button
@@ -398,12 +549,27 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         >
           Enregistrer aussi en Markdown (.md)
         </button>
+        {rawNotes ? (
+          <button
+            type="button"
+            className="ghost-btn"
+            onClick={() => setShowRaw((v) => !v)}
+          >
+            {showRaw ? "Masquer le texte brut" : "Voir le texte brut (intégral)"}
+          </button>
+        ) : null}
         <button
           type="button"
           className="ghost-btn"
-          onClick={() => setShowRaw((v) => !v)}
+          onClick={() => setShowNotes((v) => !v)}
         >
-          {showRaw ? "Masquer le texte brut" : "Voir le texte brut (intégral)"}
+          {hasDiarization
+            ? showNotes
+              ? "Masquer la diarisation"
+              : "Voir la diarisation"
+            : showNotes
+              ? "Masquer le texte brut"
+              : "Voir le texte brut (intégral)"}
         </button>
         <button type="button" className="ghost-btn" onClick={exportText}>
           Exporter le texte brut (.txt)
@@ -418,15 +584,6 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         </button>
         {diarizationMd.trim() || hasStructured ? (
           <>
-            <button
-              type="button"
-              className="ghost-btn"
-              onClick={() => setShowDiarization((v) => !v)}
-            >
-              {showDiarization
-                ? "Masquer la diarisation"
-                : "Voir la diarisation"}
-            </button>
             {hasStructured ? (
               <>
                 <button
@@ -484,61 +641,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         </button>
       </div>
 
-      {showRaw ? (
-        <label className="field">
-          <span>
-            Texte brut (retranscription complète
-            {transcript.length
-              ? ` — ${transcript.length.toLocaleString("fr-FR")} car.`
-              : ""}
-            )
-          </span>
-          <textarea
-            className="raw-full-editor"
-            rows={14}
-            value={transcript}
-            onChange={(e) => {
-              setTranscript(e.target.value);
-              markDirty();
-              if (reportMd) setReportMd("");
-            }}
-          />
-        </label>
-      ) : null}
-
-      {showDiarization ? (
-        <div className="diarization-panel">
-          <h2 className="diarization-heading">Diarisation par interlocuteur</h2>
-          {hasStructured && diarization ? (
-            <>
-              <SpeakerEditor
-                speakers={diarization.speakers}
-                onRename={onRenameSpeaker}
-              />
-              <DiarizationTimeline result={diarization} />
-            </>
-          ) : diarizationMd.trim() ? (
-            <label className="field">
-              <span>Markdown</span>
-              <textarea
-                className="raw-full-editor"
-                rows={12}
-                value={diarizationMd}
-                onChange={(e) => {
-                  setDiarizationMd(e.target.value);
-                  markDirty();
-                }}
-              />
-            </label>
-          ) : null}
-        </div>
-      ) : null}
-
-      {exportMsg ? (
-        <p className="status-line" role="status">
-          {exportMsg}
-        </p>
-      ) : null}
+      {notesFirst ? null : notesSection}
     </section>
   );
 }

@@ -7,6 +7,8 @@ import { ImportFlowStatus, type ImportPhase } from "./ImportFlowStatus";
 import { JournalList } from "./JournalList";
 import { EntryDetail } from "./EntryDetail";
 import { DocPreview } from "./DocPreview";
+import { EditableNotes } from "./NotesView";
+import { resolveNotes } from "../lib/notes-format";
 import { ReportKindPicker } from "./ReportKindPicker";
 import { withIdbTimeout } from "../lib/idb-timeout";
 import {
@@ -42,6 +44,7 @@ import {
 } from "../lib/sister-apps";
 import {
   ingestInterlocuteursPayload,
+  markdownToPlainTranscript,
   type IngestedText,
 } from "../lib/text-ingest";
 
@@ -66,7 +69,22 @@ function newId(): string {
   return `note-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-export type MurmureSurface = "mobile" | "desktop";
+export type MurmureSurface = "mobile" | "ipad" | "desktop";
+
+const SURFACE_LABEL: Record<MurmureSurface, string> = {
+  mobile: "Téléphone",
+  ipad: "iPad",
+  desktop: "Ordinateur",
+};
+
+const SURFACE_SWITCH: Record<MurmureSurface, [MurmureSurface, string][]> = {
+  mobile: [["desktop", "Version bureau"]],
+  ipad: [
+    ["mobile", "Version téléphone"],
+    ["desktop", "Version bureau"],
+  ],
+  desktop: [["mobile", "Version téléphone"]],
+};
 
 type AppShellProps = {
   /** Phone vs desktop surface (same résumé pipeline). */
@@ -74,7 +92,6 @@ type AppShellProps = {
 };
 
 export function AppShell({ surface = "mobile" }: AppShellProps) {
-  const isMobile = surface === "mobile";
   const [view, setView] = useState<View>("home");
   const [entries, setEntries] = useState<DiaryEntry[]>([]);
   const [query, setQuery] = useState("");
@@ -87,6 +104,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [reportKind, setReportKind] = useState<ReportKind>(DEFAULT_REPORT_KIND);
   const [writeBusy, setWriteBusy] = useState(false);
+  const [handoffHint, setHandoffHint] = useState<string | null>(null);
 
   const [, startTransition] = useTransition();
   const bootStarted = useRef(false);
@@ -187,17 +205,24 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
         try {
           const text = await navigator.clipboard.readText();
           if (cancelled) return;
-          const parsed = parseInterlocuteursHandoff(JSON.parse(text));
+          let parsed: InterlocuteursHandoffV1 | null = null;
+          try {
+            parsed = parseInterlocuteursHandoff(JSON.parse(text));
+          } catch {
+            parsed = null;
+          }
           if (parsed) await ingestInterlocuteursHandoff(parsed);
           else {
-            setStatusMsg(
-              "Presse-papiers sans handoff Interlocuteurs — importez le JSON dans Compte.",
+            setHandoffHint(
+              "Presse-papiers sans narration Interlocuteurs — collez le texte ci-dessous ou importez un fichier.",
             );
           }
         } catch {
-          setStatusMsg(
-            "Impossible de lire le presse-papiers — importez le fichier JSON Interlocuteurs.",
-          );
+          if (!cancelled) {
+            setHandoffHint(
+              "Narration Interlocuteurs copiée — collez-la dans le champ ci-dessous, puis touchez « Utiliser ce texte ».",
+            );
+          }
         }
       })();
     } else if (fromInterlocuteurs && via === "file") {
@@ -216,9 +241,39 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
   const filtered = useMemo(() => searchEntries(entries, query), [entries, query]);
   const active = entries.find((e) => e.id === activeId) ?? null;
 
+  const draftTranscript = draft?.transcript;
+  const draftMd = draft?.diarizationMd;
+  const draftDiarization = draft?.diarization;
+  const draftNotes = useMemo(
+    () =>
+      draftTranscript === undefined
+        ? null
+        : resolveNotes({
+            transcript: draftTranscript,
+            diarizationMd: draftMd,
+            diarization: draftDiarization,
+          }).notes,
+    [draftTranscript, draftMd, draftDiarization],
+  );
+
+  /** Edit the Markdown source when there is one, so its structure follows. */
+  function editDraftText(value: string) {
+    if (!draft) return;
+    if (draft.diarizationMd !== undefined) {
+      setDraft({
+        ...draft,
+        diarizationMd: value,
+        transcript: markdownToPlainTranscript(value),
+      });
+    } else {
+      setDraft({ ...draft, transcript: value });
+    }
+  }
+
   /** Step 1 → 2 : text diarization ready → plan choice. */
   async function handleTextImport(ingested: IngestedText) {
     const gen = ++importGenRef.current;
+    setHandoffHint(null);
     setBusy(true);
     setStatusMsg(null);
     setCompletedNotice(null);
@@ -283,7 +338,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
       updatedAt: now.toISOString(),
       title: draft.title,
       transcript: draft.transcript,
-      diarizationMd: draft.diarizationMd,
+      diarizationMd: draft.diarizationMd?.trim() || undefined,
       diarization: draft.diarization,
       source: "upload",
       demoMode: draft.demoMode,
@@ -388,7 +443,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
       updatedAt: now.toISOString(),
       title: draft.title,
       transcript: draft.transcript,
-      diarizationMd: draft.diarizationMd,
+      diarizationMd: draft.diarizationMd?.trim() || undefined,
       diarization: draft.diarization,
       reportKind: draft.reportKind || reportKind,
       reportMd: draft.reportMd,
@@ -417,6 +472,15 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
     setCompletedNotice(null);
     setStatusMsg("Annulé — recommencez à l’étape 1 (import texte).");
   }
+
+  // Long notes scroll with the page: start each new step at its top.
+  const phaseKind = importPhase.kind;
+  useEffect(() => {
+    if (phaseKind === "docx" || phaseKind === "save") window.scrollTo(0, 0);
+  }, [phaseKind]);
+  useEffect(() => {
+    if (view === "detail") window.scrollTo(0, 0);
+  }, [view, activeId]);
 
   useEffect(() => {
     if (bootStarted.current) return;
@@ -507,7 +571,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
   const tpl = getReportTemplate(reportKind);
 
   return (
-    <div className="shell">
+    <div className={`shell shell-${surface}`}>
       <div className="atmosphere" aria-hidden />
 
       <header className="topbar">
@@ -544,7 +608,9 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
 
       <main className="main">
         {view === "home" ? (
-          <div className={`home home-${surface}`}>
+          <div
+              className={`home home-${surface}${showFileStep ? "" : " has-draft"}`}
+            >
             <nav className="surface-nav" aria-label="Surface">
               <Link href="/" className="nav-home">
                 Murmure
@@ -553,16 +619,15 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                 /
               </span>
               <span className="nav-current">
-                {isMobile ? "Téléphone" : "Ordinateur"}
+                {SURFACE_LABEL[surface]}
               </span>
-              <Link
-                href={isMobile ? "/desktop" : "/mobile"}
-                className="nav-switch"
-              >
-                {isMobile ? "Version bureau" : "Version téléphone"}
-              </Link>
+              {SURFACE_SWITCH[surface].map(([to, label]) => (
+                <Link key={to} href={`/${to}`} className="nav-switch">
+                  {label}
+                </Link>
+              ))}
               <a
-                href={interlocuteursAppUrl(isMobile ? "/mobile" : "/desktop")}
+                href={interlocuteursAppUrl(`/${surface}`)}
                 className="nav-switch nav-sister"
                 target="_blank"
                 rel="noopener noreferrer"
@@ -580,7 +645,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
               Diarisation Plaud :{" "}
               <a
                 className="sister-link"
-                href={interlocuteursAppUrl("/mobile")}
+                href={interlocuteursAppUrl(surface === "ipad" ? "/ipad" : "/mobile")}
                 target="_blank"
                 rel="noopener noreferrer"
               >
@@ -593,6 +658,12 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
               completedNotice={completedNotice}
             />
 
+            {showFileStep && handoffHint ? (
+              <p className="step-complete-toast handoff-hint" role="status">
+                {handoffHint}
+              </p>
+            ) : null}
+
             {showFileStep ? (
               <ImportPanel
                 busy={busy}
@@ -601,52 +672,60 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
               />
             ) : null}
 
-            {importPhase.kind === "plan" && draft ? (
-              <section className="pipeline-panel" aria-label="3. Choix du plan">
-                <p className="pipeline-step-label">2 — Texte (intégral)</p>
-                <label className="field">
-                  <span className="sr-only">Texte complet</span>
-                  <textarea
-                    className="raw-full-editor"
-                    rows={14}
-                    value={draft.transcript}
-                    onChange={(e) =>
-                      setDraft({ ...draft, transcript: e.target.value })
+            {importPhase.kind === "plan" && draft && draftNotes ? (
+              <section
+                className="pipeline-panel pipeline-split"
+                aria-label="3. Choix du plan"
+              >
+                <div className="pipeline-main">
+                  <p className="pipeline-step-label">2 — Texte (intégral)</p>
+                  <EditableNotes
+                    notes={draftNotes}
+                    fallbackTitle={draft.title}
+                    value={draft.diarizationMd ?? draft.transcript}
+                    onChange={editDraftText}
+                    editorLabel="Texte complet"
+                    extraActions={
+                      <a href="#choix-du-plan" className="ghost-btn jump-to-plan">
+                        Choisir le plan ↓
+                      </a>
                     }
                   />
-                </label>
-                <p className="lede" style={{ marginTop: 0 }}>
-                  Totalité du texte conservée
-                  {draft.transcript.length
-                    ? ` (${draft.transcript.length.toLocaleString("fr-FR")} caractères)`
-                    : ""}
-                  {draft.diarizationMd
-                    ? " · diarisation Markdown jointe"
-                    : ""}
-                  .
-                </p>
-                <button
-                  type="button"
-                  className="ghost-btn"
-                  onClick={() => void saveRawTranscriptOnly()}
-                >
-                  Enregistrer le texte brut dans le journal
-                </button>
-                <p className="pipeline-step-label">3 — Choix du plan</p>
-                <ReportKindPicker
-                  value={reportKind}
-                  onChange={setReportKind}
-                  disabled={writeBusy}
-                  legend="Modèle de compte rendu"
-                />
-                <button
-                  type="button"
-                  className="solid-btn"
-                  disabled={writeBusy}
-                  onClick={() => void runPlanAndShowDocx()}
-                >
-                  {writeBusy ? "Rédaction…" : `Rédiger « ${tpl.shortLabel} » → document`}
-                </button>
+                  <p className="pipeline-note">
+                    Totalité du texte conservée
+                    {draft.transcript.length
+                      ? ` (${draft.transcript.length.toLocaleString("fr-FR")} caractères)`
+                      : ""}
+                    {draft.diarizationMd
+                      ? " · diarisation Markdown jointe"
+                      : ""}
+                    .
+                  </p>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={() => void saveRawTranscriptOnly()}
+                  >
+                    Enregistrer le texte brut dans le journal
+                  </button>
+                </div>
+                <aside className="pipeline-aside" id="choix-du-plan">
+                  <p className="pipeline-step-label">3 — Choix du plan</p>
+                  <ReportKindPicker
+                    value={reportKind}
+                    onChange={setReportKind}
+                    disabled={writeBusy}
+                    legend="Modèle de compte rendu"
+                  />
+                  <button
+                    type="button"
+                    className="solid-btn"
+                    disabled={writeBusy}
+                    onClick={() => void runPlanAndShowDocx()}
+                  >
+                    {writeBusy ? "Rédaction…" : `Rédiger « ${tpl.shortLabel} » → document`}
+                  </button>
+                </aside>
               </section>
             ) : null}
 

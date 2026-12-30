@@ -2,7 +2,7 @@
 
 import { useId, useState } from "react";
 import {
-  ingestPlainOrMarkdown,
+  ingestPastedText,
   ingestTextFile,
   isAcceptableTextPick,
   type IngestedText,
@@ -71,9 +71,7 @@ export function ImportPanel({ busy, onText, onCancelBusy }: Props) {
     setPicking(true);
     setError(null);
     try {
-      const ingested = ingestPlainOrMarkdown(paste, {
-        preferAsDiarization: true,
-      });
+      const ingested = ingestPastedText(paste);
       await deliver(ingested);
       setPaste("");
     } catch (err) {

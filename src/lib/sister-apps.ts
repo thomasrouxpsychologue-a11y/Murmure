@@ -24,7 +24,7 @@ export function murmureAppUrl(): string {
 }
 
 /** Stable absolute URL — local Interlocuteurs: open 3010 manually when needed. */
-export function interlocuteursAppUrl(path: "" | "/mobile" | "/desktop" = ""): string {
+export function interlocuteursAppUrl(path: "" | "/mobile" | "/ipad" | "/desktop" = ""): string {
   return `${INTERLOCUTEURS_LIVE_URL}${path}`;
 }
 
