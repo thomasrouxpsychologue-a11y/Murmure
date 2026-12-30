@@ -8,6 +8,7 @@ import {
   newHistoryId,
   type HistoryEntry,
   type HistorySummary,
+  type MarkdownSummary,
 } from "./history-types";
 import { GatewayError, readJsonResponse } from "./http-json";
 import { backoff, isRetryableStatus, isTransientNetworkError } from "./transient-network";
@@ -78,8 +79,8 @@ function fromBase64(data: string): Uint8Array {
   return out;
 }
 
-export async function loadHistoryEntry(id: string): Promise<HistoryEntry> {
-  const get = (index: number) => request<Chunk>(`/api/history?id=${encodeURIComponent(id)}&index=${index}`);
+async function loadSliced<C extends Chunk>(url: string): Promise<{ first: C; text: string }> {
+  const get = (index: number) => request<C>(`${url}&index=${index}`);
   for (let round = 0; round < 3; round++) {
     const first = await get(0);
     const parts = [fromBase64(first.data)];
@@ -99,9 +100,23 @@ export async function loadHistoryEntry(id: string): Promise<HistoryEntry> {
       joined.set(p, at);
       at += p.length;
     }
-    return JSON.parse(new TextDecoder().decode(joined)) as HistoryEntry;
+    return { first, text: new TextDecoder().decode(joined) };
   }
   throw new HistoryError("Cette diarisation est en cours de modification. Réessayez.", 409, true);
+}
+
+export async function loadHistoryEntry(id: string): Promise<HistoryEntry> {
+  return JSON.parse((await loadSliced<Chunk>(`/api/history?id=${encodeURIComponent(id)}`)).text) as HistoryEntry;
+}
+
+/** `check` carries the nonce and viewer tag of a request from Murmure. */
+export function listMarkdownFiles(offset: number, check = "") {
+  return request<{ files: MarkdownSummary[]; more: boolean; viewer?: string }>(`/api/markdown?offset=${offset}${check}`, {}, 3);
+}
+
+export async function loadMarkdownFile(id: string, check = ""): Promise<{ file: MarkdownSummary; content: string }> {
+  const { first, text } = await loadSliced<Chunk & { file: MarkdownSummary }>(`/api/markdown?id=${encodeURIComponent(id)}${check}`);
+  return { file: first.file, content: text };
 }
 
 export async function saveHistoryEntry(entry: HistoryEntry, create: boolean, keepalive = false): Promise<HistorySummary> {

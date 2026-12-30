@@ -75,18 +75,45 @@ async function main() {
       { speaker: "B", text: "Très bien, merci.", start: 3, end: 5 },
     ],
   });
+  const { buildMarkdownFile, formatDuration } = await import("../src/lib/markdown-file");
+  saved.createdAt = "2026-12-30T15:30:00.000Z";
   const entry = { result: saved, markdown: `${diarizationToMarkdown(saved)}\n**Note** ajoutée.` };
-  const md = historyTextFile(entry, "md");
-  assert.equal(md.filename, "Seance_du_jour.md");
-  assert.equal(md.content, `${entry.markdown}\n`);
-  const txt = historyTextFile(entry, "txt");
-  assert.equal(txt.filename, "Seance_du_jour.txt");
-  assert.ok(txt.content.startsWith("Séance_du_jour\n\n"));
+  const stored = buildMarkdownFile(entry);
+  const md = historyTextFile(stored, "md");
+  assert.equal(md.filename, "2026-12-30_Seance_du_jour.md");
+  assert.equal(md.content, stored.content);
+  assert.match(md.content, /^# Séance_du_jour\n\n\*\*Date\*\* : mercredi 30 décembre 2026 à 16:30\n\n\*\*Durée\*\* : 5 s\n\n\*\*Locuteurs\*\* : Locuteur 1, Locuteur 2\n\n## Diarisation\n\n### Locuteur 1\n/);
+  assert.equal(md.content.match(/2026/g)?.length, 1, "the date appears once");
+  assert.ok(md.content.endsWith("**Note** ajoutée.\n"));
+  const txt = historyTextFile(stored, "txt");
+  assert.equal(txt.filename, "2026-12-30_Seance_du_jour.txt");
+  assert.ok(txt.content.startsWith("Séance_du_jour\n\nDate : mercredi"));
   assert.match(txt.content, /Locuteur 1\n\nBonjour, comment allez-vous \?\n\nLocuteur 2\n\nTrès bien, merci\.\n\nNote ajoutée\.\n$/);
   assert.doesNotMatch(txt.content, /#|\*|^_/m);
-  assert.equal(historyTextFile({ result: saved, markdown: " " }, "md").content, diarizationToMarkdown(saved));
+  const rebuilt = buildMarkdownFile({ result: saved, markdown: " " }).content;
+  assert.equal(rebuilt, buildMarkdownFile({ result: saved, markdown: diarizationToMarkdown(saved) }).content);
+  assert.equal(rebuilt, buildMarkdownFile({ result: saved, markdown: "# Séance_du_jour\n" }).content);
+  assert.match(buildMarkdownFile({ result: saved, markdown: "# Autre titre\n\nTexte libre" }).content, /^# Autre titre\n[\s\S]*## Diarisation\n\nTexte libre\n$/);
+  assert.deepEqual([42, 750, 3900].map(formatDuration), ["42 s", "12 min 30 s", "1 h 05 min"]);
   assert.equal(markdownToPlainText("> *cité* et _souligné_\n\n---\n\n- [lien](https://x.fr) 2 * 3"), "cité et souligné\n\n• lien (https://x.fr) 2 * 3\n");
   console.log("ok history entries open as Markdown and plain text");
+
+  const bridge = await import("../src/lib/murmure-bridge");
+  const { bridgeReturnOrigin, packSegments, sealFitting } = await import("../src/lib/murmure-answer");
+  const keys = await bridge.newBridgeKeys();
+  const nonce = bridge.newBridgeNonce();
+  const ask = { nonce, viewer: "a".repeat(32), key: keys.publicKey, surface: "ipad" as const, offset: 50, fileId: "dia_12345678" };
+  assert.deepEqual(bridge.parseBridgeQuery(bridge.bridgeQuery(ask)), ask);
+  assert.equal(bridge.parseBridgeQuery(bridge.bridgeQuery(ask).replace("s=ipad", "s=evil")), null);
+  assert.equal(bridgeReturnOrigin({ hostname: "interlocuteurs.apps.grok.bot" }, "?p=4000"), "https://murmure-5075.apps.grok.bot");
+  assert.equal(bridgeReturnOrigin({ hostname: "127.0.0.1" }, "?p=4000"), "http://127.0.0.1:4000");
+  const file = { id: "dia_12345678", filename: stored.filename, title: "t", startedAt: saved.createdAt, durationSec: 5, speakers: [], speakerCount: 2, size: 10, updatedAt: saved.createdAt };
+  const answer = { nonce, viewer: ask.viewer, contents: [{ file, content: stored.content, segments: packSegments(saved) }] };
+  const sealed = await sealFitting(answer, keys.publicKey);
+  assert.deepEqual(await bridge.openAnswer(sealed, nonce, keys.privateKey), answer);
+  await assert.rejects(bridge.openAnswer(sealed, bridge.newBridgeNonce(), keys.privateKey));
+  assert.equal((await bridge.openAnswer(await sealFitting(answer, keys.publicKey, 10), nonce, keys.privateKey)).error, "too_large");
+  console.log("ok files go back to Murmure only, sealed for its tab");
 
   const dir = mkdtempSync(join(tmpdir(), "audit-client-"));
   try {

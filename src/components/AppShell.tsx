@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { ImportPanel } from "./ImportPanel";
+import { InterlocuteursFiles } from "./InterlocuteursFiles";
 import { ImportFlowStatus, type ImportPhase } from "./ImportFlowStatus";
 import { JournalList } from "./JournalList";
 import { EntryDetail } from "./EntryDetail";
@@ -669,7 +670,13 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                 busy={busy}
                 onText={(ingested) => void handleTextImport(ingested)}
                 onCancelBusy={cancelBusyImport}
-              />
+              >
+                <InterlocuteursFiles
+                  surface={surface}
+                  disabled={busy}
+                  onPick={ingestInterlocuteursHandoff}
+                />
+              </ImportPanel>
             ) : null}
 
             {importPhase.kind === "plan" && draft && draftNotes ? (

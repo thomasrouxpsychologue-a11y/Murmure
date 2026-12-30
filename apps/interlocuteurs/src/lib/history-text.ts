@@ -1,8 +1,6 @@
 /** A saved diarization as a Markdown or plain text file. */
 
-import { safeMdFileBase } from "./diarize-md";
-import { diarizationToMarkdown } from "./export-diarization";
-import type { HistoryEntry } from "./history-types";
+import type { MarkdownFile } from "./markdown-file";
 
 export type HistoryTextFormat = "md" | "txt";
 
@@ -60,12 +58,14 @@ export function markdownToPlainText(markdown: string): string {
   return `${lines.join("\n").replace(/\n{3,}/g, "\n\n").trim()}\n`;
 }
 
-/** The saved narration, edits included; rebuilt from the segments when it was emptied. */
-export function historyTextFile(entry: Pick<HistoryEntry, "result" | "markdown">, format: HistoryTextFormat): HistoryTextFile {
-  const saved = entry.markdown.trim() ? entry.markdown : diarizationToMarkdown(entry.result);
-  const markdown = saved.endsWith("\n") ? saved : `${saved}\n`;
-  const base = safeMdFileBase(entry.result.title || "diarisation");
+/** The stored Markdown file, or the same text without its markup. */
+export function historyTextFile(file: MarkdownFile, format: HistoryTextFormat): HistoryTextFile {
   return format === "md"
-    ? { format, filename: `${base}.md`, mime: "text/markdown;charset=utf-8", content: markdown }
-    : { format, filename: `${base}.txt`, mime: "text/plain;charset=utf-8", content: markdownToPlainText(markdown) };
+    ? { format, filename: file.filename, mime: "text/markdown;charset=utf-8", content: file.content }
+    : {
+        format,
+        filename: file.filename.replace(/\.md$/, ".txt"),
+        mime: "text/plain;charset=utf-8",
+        content: markdownToPlainText(file.content),
+      };
 }

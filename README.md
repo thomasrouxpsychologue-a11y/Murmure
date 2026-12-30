@@ -18,6 +18,7 @@ Application web (téléphone + ordinateur) pour **résumer** une diarisation **t
 
 ## Fonctionnalités Murmure
 
+- **Depuis Interlocuteurs** : choisir un de ses fichiers Markdown enregistrés dans Interlocuteurs ; il devient une note du journal, comme avec le handoff
 - Recevoir une narration depuis Interlocuteurs (handoff / presse-papiers / JSON Compte)
 - Importer un fichier texte (`.md`, `.txt`) ou coller une diarisation
 - Lire les notes mises en forme (titres, locuteurs en couleur, paragraphes), texte intégral ; « Modifier le texte » ouvre l’éditeur
@@ -25,6 +26,12 @@ Application web (téléphone + ordinateur) pour **résumer** une diarisation **t
 - Choisir un plan de compte rendu (séance / réunion / dipôle), rédiger, valider dans le journal
 - Persistance IndexedDB (v1 — pas de sync multi-appareil)
 - Export JSON local, export .docx / .md
+
+## Depuis Interlocuteurs
+
+Les deux apps publiées ont des bases séparées et ne peuvent pas s’appeler de serveur à serveur. Le bouton ouvre brièvement `/murmure` sur Interlocuteurs dans le même onglet, qui revient avec la liste des fichiers de la même personne connectée. La réponse est chiffrée pour cet onglet et voyage dans le fragment de l’URL. Accès en lecture seule, sans nouvelle connexion ni lien public. Détails dans `apps/interlocuteurs/README.md`.
+
+En local, lancer Murmure sur le port 3000 et Interlocuteurs sur le port 3010.
 
 ## HTTP 413 (Payload Too Large)
 
@@ -39,7 +46,7 @@ npm run dev
 
 Ouvrir [http://127.0.0.1:3000](http://127.0.0.1:3000) → choisir Téléphone, iPad ou Ordinateur.
 
-Tests de la mise en forme : `npm test` (Node 22.18+).
+Tests de la mise en forme et de l’échange avec Interlocuteurs : `npm test` (Node 22.18+).
 
 Sans `OPENAI_API_KEY`, l’app fonctionne en mode démo (squelettes Markdown).
 
@@ -53,7 +60,7 @@ Interlocuteurs en local : `cd apps/interlocuteurs && npm run dev` → port 3010.
 
 ## Structure
 
-- `src/app` — Murmure (pages `/`, `/mobile`, `/ipad`, `/desktop` + API report / diarize texte / status / summarize)
+- `src/app` — Murmure (pages `/`, `/mobile`, `/ipad`, `/desktop` + API report / diarize texte / status / summarize / interlocuteurs)
 - `src/components` — UI (chooser, import texte, journal, détail)
 - `src/lib` — IndexedDB, OpenAI texte, templates CR, ingest texte, mise en forme des notes (`notes-format.ts`)
 - `apps/interlocuteurs` — diarisation audio dédiée

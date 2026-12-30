@@ -4,8 +4,9 @@ import { useEffect, useMemo, useState } from "react";
 import { isAuthSessionError } from "../lib/api-fetch";
 import { formatClockSec } from "../lib/export-diarization";
 import { historyTextFile, type HistoryTextFormat } from "../lib/history-text";
-import type { HistoryEntry, HistorySummary } from "../lib/history-types";
-import { readHistoryEntry, useHistoryList } from "../lib/use-history";
+import type { HistorySummary } from "../lib/history-types";
+import type { MarkdownFile } from "../lib/markdown-file";
+import { readMarkdownFile, useHistoryList } from "../lib/use-history";
 import { HistoryTextView } from "./HistoryTextView";
 
 type Props = {
@@ -39,7 +40,7 @@ function openError(err: unknown): string {
   return err instanceof Error && err.name === "HistoryError" ? err.message : "Ouverture impossible. Réessayez.";
 }
 
-type TextView = { entry: HistoryEntry; format: HistoryTextFormat; version: string };
+type TextView = { id: string; saved: MarkdownFile; format: HistoryTextFormat; version: string };
 
 export function DiarizationHistory({ activeId, disabled, hideEngine, onOpen, onDeleted }: Props) {
   const h = useHistoryList();
@@ -49,8 +50,8 @@ export function DiarizationHistory({ activeId, disabled, hideEngine, onOpen, onD
   const [actionError, setActionError] = useState<string | null>(null);
   const [view, setView] = useState<TextView | null>(null);
   const [loadingText, setLoadingText] = useState<string | null>(null);
-  const file = useMemo(() => (view ? historyTextFile(view.entry, view.format) : null), [view]);
-  const viewId = view?.entry.id;
+  const file = useMemo(() => (view ? historyTextFile(view.saved, view.format) : null), [view]);
+  const viewId = view?.id;
   const viewVersion = view?.version;
   const latestVersion = h.entries?.find((e) => e.id === viewId)?.updatedAt;
 
@@ -58,9 +59,9 @@ export function DiarizationHistory({ activeId, disabled, hideEngine, onOpen, onD
   useEffect(() => {
     if (!viewId || !latestVersion || latestVersion === viewVersion) return;
     let stale = false;
-    readHistoryEntry(viewId).then(
-      (entry) => {
-        if (!stale) setView((v) => (v?.entry.id === viewId ? { ...v, entry, version: latestVersion } : v));
+    readMarkdownFile(viewId).then(
+      (saved) => {
+        if (!stale) setView((v) => (v?.id === viewId ? { ...v, saved, version: latestVersion } : v));
       },
       () => undefined,
     );
@@ -87,13 +88,13 @@ export function DiarizationHistory({ activeId, disabled, hideEngine, onOpen, onD
 
   async function openText(e: HistorySummary, format: HistoryTextFormat) {
     setActionError(null);
-    if (view?.entry.id === e.id && view.format === format) {
+    if (view?.id === e.id && view.format === format) {
       setView(null);
       return;
     }
     setLoadingText(`${e.id}:${format}`);
     try {
-      setView({ entry: await readHistoryEntry(e.id), format, version: e.updatedAt });
+      setView({ id: e.id, saved: await readMarkdownFile(e.id), format, version: e.updatedAt });
     } catch (err) {
       setActionError(openError(err));
     } finally {
@@ -106,7 +107,7 @@ export function DiarizationHistory({ activeId, disabled, hideEngine, onOpen, onD
     setDeleting(id);
     try {
       await h.remove(id);
-      setView((v) => (v?.entry.id === id ? null : v));
+      setView((v) => (v?.id === id ? null : v));
       onDeleted(id);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Suppression impossible. Réessayez.");
@@ -177,7 +178,7 @@ export function DiarizationHistory({ activeId, disabled, hideEngine, onOpen, onD
               )}
               <div className="history-actions history-formats">
                 {(["md", "txt"] as const).map((format) => {
-                  const shown = view?.entry.id === e.id && view.format === format;
+                  const shown = view?.id === e.id && view.format === format;
                   const name = format === "md" ? "Markdown (.md)" : "texte (.txt)";
                   return (
                     <button
@@ -194,7 +195,7 @@ export function DiarizationHistory({ activeId, disabled, hideEngine, onOpen, onD
                   );
                 })}
               </div>
-              {file && view?.entry.id === e.id ? <HistoryTextView file={file} onClose={() => setView(null)} /> : null}
+              {file && view?.id === e.id ? <HistoryTextView file={file} onClose={() => setView(null)} /> : null}
             </li>
           ))}
         </ul>

@@ -48,12 +48,20 @@
 - Chaque import réussi est enregistré dans la table Postgres `diarization_history`, propre à l’utilisateur connecté : titre, date de début, moteur, locuteurs, segments horodatés, durée et narration Markdown.
 - Les renommages de locuteurs et les modifications du Markdown sont enregistrés automatiquement.
 - L’historique s’affiche sur `/`, `/mobile`, `/ipad` et `/desktop`. On peut y rouvrir ou supprimer une diarisation.
-- Chaque entrée s’ouvre aussi en Markdown (`.md`) ou en texte brut (`.txt`) : le texte enregistré, modifications comprises, s’affiche et peut être téléchargé.
+- Chaque entrée a aussi son fichier `.md` dans la table `diarization_markdown` : titre, date (heure de Paris), durée, locuteurs et transcription complète. Il est écrit en même temps que l’entrée, suit chaque renommage ou modification et disparaît avec elle. Les entrées plus anciennes reçoivent le leur à la première lecture.
+- Chaque entrée s’ouvre en Markdown (`.md`) ou en texte brut (`.txt`) : le fichier enregistré, modifications comprises, s’affiche et peut être téléchargé.
 - `/api/history` transfère les entrées par morceaux sous la limite de la passerelle. Les tables `audio_stage_*` restent temporaires.
+
+## Fichiers accessibles depuis Murmure
+
+- `GET /api/markdown` liste et lit les fichiers de l’utilisateur connecté, en lecture seule et depuis les pages d’Interlocuteurs uniquement.
+- Les deux apps publiées ont chacune leur base, et l’hébergement ne laisse passer entre elles qu’une navigation de l’onglet. « Depuis Interlocuteurs » ouvre donc `/murmure` dans le même onglet ; cette page lit les fichiers puis revient aussitôt vers Murmure.
+- La réponse voyage dans le fragment de l’URL, qu’aucun serveur ne reçoit, chiffrée pour une clé à usage unique gardée par l’onglet de Murmure. Elle ne part que vers `https://murmure-5075.apps.grok.bot`, et seulement si la même personne est connectée aux deux apps.
+- Les fichiers récents accompagnent la liste ; un autre fichier demande un second aller-retour. `src/lib/murmure-bridge.ts` doit rester identique à son double dans Murmure.
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-30c`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-30f`).
 
 | Secret | Rôle |
 |--------|------|

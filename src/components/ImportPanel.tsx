@@ -12,13 +12,15 @@ type Props = {
   busy: boolean;
   onText: (ingested: IngestedText) => void | Promise<void>;
   onCancelBusy?: () => void;
+  /** Shown above the file import. */
+  children?: React.ReactNode;
 };
 
 /**
  * Step 1 — import diarization / transcript text only (no audio).
  * File (.md / .txt / .json Interlocuteurs), paste, or drag-and-drop.
  */
-export function ImportPanel({ busy, onText, onCancelBusy }: Props) {
+export function ImportPanel({ busy, onText, onCancelBusy, children }: Props) {
   const inputId = useId();
   const pasteId = useId();
   const [error, setError] = useState<string | null>(null);
@@ -109,6 +111,7 @@ export function ImportPanel({ busy, onText, onCancelBusy }: Props) {
   return (
     <section className="importer" aria-label="1. Import diarisation texte">
       <p className="pipeline-step-label">1 — Diarisation texte</p>
+      {children}
       <div
         className={
           locked
