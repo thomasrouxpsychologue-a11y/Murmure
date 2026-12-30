@@ -48,6 +48,7 @@
 - Chaque import réussi est enregistré dans la table Postgres `diarization_history`, propre à l’utilisateur connecté : titre, date de début, moteur, locuteurs, segments horodatés, durée et narration Markdown.
 - Les renommages de locuteurs et les modifications du Markdown sont enregistrés automatiquement.
 - L’historique s’affiche sur `/`, `/mobile`, `/ipad` et `/desktop`. On peut y rouvrir ou supprimer une diarisation.
+- Chaque entrée s’ouvre aussi en Markdown (`.md`) ou en texte brut (`.txt`) : le texte enregistré, modifications comprises, s’affiche et peut être téléchargé.
 - `/api/history` transfère les entrées par morceaux sous la limite de la passerelle. Les tables `audio_stage_*` restent temporaires.
 
 ## Live

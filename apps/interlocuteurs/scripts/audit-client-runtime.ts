@@ -65,6 +65,29 @@ async function main() {
   assert.doesNotMatch(resultMeta(meta, true), /pyannote|précision/);
   console.log("ok history transfers stay under the gateway budget");
 
+  const { historyTextFile, markdownToPlainText } = await import("../src/lib/history-text");
+  const { diarizationToMarkdown } = await import("../src/lib/export-diarization");
+  const saved = buildDiarizationResult({
+    title: "Séance_du_jour",
+    method: "gpt-4o-transcribe-diarize",
+    raw: [
+      { speaker: "A", text: "Bonjour, comment allez-vous ?", start: 0, end: 2 },
+      { speaker: "B", text: "Très bien, merci.", start: 3, end: 5 },
+    ],
+  });
+  const entry = { result: saved, markdown: `${diarizationToMarkdown(saved)}\n**Note** ajoutée.` };
+  const md = historyTextFile(entry, "md");
+  assert.equal(md.filename, "Seance_du_jour.md");
+  assert.equal(md.content, `${entry.markdown}\n`);
+  const txt = historyTextFile(entry, "txt");
+  assert.equal(txt.filename, "Seance_du_jour.txt");
+  assert.ok(txt.content.startsWith("Séance_du_jour\n\n"));
+  assert.match(txt.content, /Locuteur 1\n\nBonjour, comment allez-vous \?\n\nLocuteur 2\n\nTrès bien, merci\.\n\nNote ajoutée\.\n$/);
+  assert.doesNotMatch(txt.content, /#|\*|^_/m);
+  assert.equal(historyTextFile({ result: saved, markdown: " " }, "md").content, diarizationToMarkdown(saved));
+  assert.equal(markdownToPlainText("> *cité* et _souligné_\n\n---\n\n- [lien](https://x.fr) 2 * 3"), "cité et souligné\n\n• lien (https://x.fr) 2 * 3\n");
+  console.log("ok history entries open as Markdown and plain text");
+
   const dir = mkdtempSync(join(tmpdir(), "audit-client-"));
   try {
     const make = (name: string, args: string[], sec = 20) => {
