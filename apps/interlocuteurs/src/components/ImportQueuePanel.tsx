@@ -4,6 +4,7 @@ import { useState } from "react";
 import type { QueueItem } from "../lib/import-queue";
 import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
 import { formatPickSize, type useDiarize } from "../lib/use-diarize";
+import { useKeptPicker } from "../lib/use-kept-picker";
 
 type D = ReturnType<typeof useDiarize>;
 
@@ -19,7 +20,7 @@ function stateOf(i: QueueItem): string {
     case "waiting":
       return "En attente";
     case "running":
-      return "En cours";
+      return i.detail ? `Préparation… ${i.detail}` : "En cours";
     case "paused":
       return "Interrompu";
     case "done":
@@ -33,27 +34,26 @@ function stateOf(i: QueueItem): string {
 export function AddToQueue({ d, disabled }: { d: D; disabled: boolean }) {
   const adding = Boolean(d.queueDraft?.loading);
   const off = disabled || adding;
+  const picker = useKeptPicker();
   return (
     <div className="queue-add">
       <label className={`ghost-btn file-picker-label${off ? " is-disabled" : ""}`} aria-disabled={off}>
         {adding ? "Ajout des fichiers…" : "Ajouter d’autres fichiers"}
         <input
+          key={picker.key}
           id="queue-add"
           className="file-input"
           type="file"
           multiple
           accept={PLAUD_FILE_ACCEPT}
           disabled={off}
-          onChange={(e) => {
-            const input = e.currentTarget;
-            void d.importPickedFiles(Array.from(input.files ?? []), () => {
-              input.value = "";
-            });
-          }}
+          onChange={(e) => picker.pick(e.currentTarget, (files, clear) => d.importPickedFiles(files, clear))}
         />
       </label>
       <p className="people-hint">
-        {d.queueDraft
+        {d.queueDraft?.more
+          ? `Ces réglages valent seulement pour les fichiers que vous venez d’ajouter. Ils seront traités après ceux déjà en attente.${d.queue.active ? " La suite de la file attend votre réponse." : ""}`
+          : d.queueDraft
           ? "Ces réglages valent pour tous les fichiers de la liste. Ils seront traités un par un."
           : "Ajoutez autant de fichiers que vous voulez : ils attendront leur tour et seront traités un par un."}
       </p>
@@ -73,6 +73,7 @@ export function ImportQueuePanel({ d, canImport }: { d: D; canImport: boolean })
   const left = waiting + count("running", "paused");
   const current = items.find((i) => i.state === "running");
   const summary = [left ? `${plural(waiting, "fichier")} en attente` : "File d’attente terminée", done ? plural(done, "terminé") : "", failed ? plural(failed, "échec") : ""].filter(Boolean).join(" · ");
+  const unstored = items.filter((i) => i.unstored).length;
   const resumeLabel = hold?.reason === "room" || hold?.reason === "offline" ? "Réessayer maintenant" : "Reprendre la file d’attente";
 
   return (
@@ -108,6 +109,11 @@ export function ImportQueuePanel({ d, canImport }: { d: D; canImport: boolean })
           ) : null}
         </div>
       )}
+      {unstored ? (
+        <p className="queue-hold queue-unstored" role="status">
+          Pas assez d’espace de stockage sur cet appareil : {unstored > 1 ? `${unstored} fichiers attendent` : "1 fichier attend"} sans copie. Gardez cette page ouverte jusqu’à la fin de l’import.
+        </p>
+      ) : null}
       {left ? <p className="people-hint">Un fichier à la fois. Gardez cette page ouverte pendant le traitement ; chaque résultat rejoint l’historique.</p> : null}
       <ol className="queue-list">
         {items.slice(0, shown).map((i) => (
@@ -116,6 +122,8 @@ export function ImportQueuePanel({ d, canImport }: { d: D; canImport: boolean })
               <span className="queue-name">{i.name}</span>
               <span className="queue-meta">
                 <span className="queue-state">{stateOf(i)}</span> · {formatPickSize(i.size)}
+                {i.people && i.state !== "done" ? ` · ${i.people}` : ""}
+                {d.queueDraft?.more && i.draft ? " · nouveau" : ""}
               </span>
               {i.state === "failed" && i.detail ? <span className="queue-error">{i.detail}</span> : null}
             </div>

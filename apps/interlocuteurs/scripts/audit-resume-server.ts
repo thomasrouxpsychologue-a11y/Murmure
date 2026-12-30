@@ -61,6 +61,46 @@ export async function auditResumeServer() {
   await sql(`truncate audio_stage_parts, audio_stage_uploads`);
   console.log(`ok ${MANY + 1} imports open at once within the budget, idle imports kept for hours`);
 
+  // Abandoned imports cannot fill the database, however small or numerous.
+  assert.ok(budget.SESSION_OVERHEAD_BYTES >= 64 * 1024);
+  const each = 1024;
+  budget.setStagingBudget(20 * (each + 8), undefined, each);
+  try {
+    for (let i = 0; i < 20; i++) await pipe.stageAudioChunk({ sub: "carol", uploadId: `tiny_import_${i}`, chunkIndex: 0, chunkTotal: 1, bytes: new Uint8Array(8) });
+    await assert.rejects(pipe.stageAudioChunk({ sub: "carol", uploadId: "tiny_import_x", chunkIndex: 0, chunkTotal: 1, bytes: new Uint8Array(8) }), (err: { code?: string }) => err.code === "staging_full");
+    await sql(`update audio_stage_uploads set created_at = now() - interval '10 minutes'`);
+    for (let i = 0; i < 10; i++) await pipe.stageAudioChunk({ sub: "carol", uploadId: `next_import_${i}`, chunkIndex: 0, chunkTotal: 1, bytes: new Uint8Array(8) });
+    assert.ok((await open()).length <= 20, "abandoned imports give way");
+    assert.ok((await budget.stagingUsed(true)) <= 20 * (each + 8));
+  } finally {
+    budget.setStagingBudget(undefined);
+  }
+  // What is left of an import without audio is reclaimed too, and late writes leave nothing behind.
+  await sql(`truncate audio_stage_parts, audio_stage_results, audio_stage_speakers, audio_stage_uploads`);
+  await pipe.stageAudioChunk({ sub: "carol", uploadId: "left_import_1", chunkIndex: 0, chunkTotal: 1, bytes: new Uint8Array(8) });
+  assert.equal(await pipe.claimSpeakerRef("carol", "left_import_1", 1, new Uint8Array(4000)), "S1");
+  await pipe.cacheResult("carol", "left_import_1", "k", { a: 1 });
+  assert.deepEqual(await pipe.readCachedResult("carol", "left_import_1", "k"), { a: 1 });
+  await sql(`delete from audio_stage_parts`);
+  await sql(`update audio_stage_uploads set created_at = now() - interval '10 minutes'`);
+  budget.setStagingBudget(5000);
+  try {
+    await pipe.stageAudioChunk({ sub: "carol", uploadId: "left_import_2", chunkIndex: 0, chunkTotal: 1, bytes: new Uint8Array(3000) });
+    assert.deepEqual(await open(), ["left_import_2"]);
+  } finally {
+    budget.setStagingBudget(undefined);
+  }
+  await pipe.cacheResult("carol", "left_import_1", "late", { a: 1 });
+  assert.equal(await pipe.addSpeakerRef("carol", "left_import_1", new Uint8Array(10)), null);
+  assert.equal((await sql(`select 1 from audio_stage_results`)).length, 0);
+  await sql(`insert into audio_stage_results (sub, upload_id, result_key, payload) values ('carol', 'gone_import_1', 'k', '{}')`);
+  await sql(`insert into audio_stage_uploads (sub, upload_id, chunk_total, created_at) select 'carol', 'old_import_' || i, 1, now() - interval '13 hours' from generate_series(1, 300) as i`);
+  await pipe.sweepStaleStages();
+  assert.deepEqual(await open(), ["left_import_2"]);
+  assert.equal((await sql(`select 1 from audio_stage_results`)).length, 0);
+  await sql(`truncate audio_stage_parts, audio_stage_results, audio_stage_speakers, audio_stage_uploads`);
+  console.log("ok abandoned imports stay within the budget and are cleared");
+
   // The transcript of an 8 h recording is saved with its whole Markdown file.
   {
     const history = await import("../src/app/api/history/route");

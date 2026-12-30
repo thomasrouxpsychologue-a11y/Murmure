@@ -6,6 +6,7 @@ import { formatRemaining } from "../lib/import-eta";
 import { MURMURE_LIVE_URL } from "../lib/murmure-link";
 import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
 import type { useDiarize } from "../lib/use-diarize";
+import { useKeptPicker } from "../lib/use-kept-picker";
 import { DiarizationHistory } from "./DiarizationHistory";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
 import { ImportQueuePanel } from "./ImportQueuePanel";
@@ -74,6 +75,7 @@ function ImportProgress({ message, remainingMs }: { message: string | null; rema
 
 export function DesktopLayout({ d, canImport, step, ipad = false }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const picker = useKeptPicker();
   const [dragActive, setDragActive] = useState(false);
   const precisionUp = Boolean(d.apiStatus?.precisionReady);
   const openaiUp = Boolean(d.apiStatus?.openaiReady);
@@ -176,20 +178,14 @@ export function DesktopLayout({ d, canImport, step, ipad = false }: Props) {
                             ? "Ajouter des fichiers"
                             : "Choisir des fichiers audio"}
                     <input
+                      key={picker.key}
                       ref={inputRef}
                       className="file-input"
                       type="file"
                       multiple
                       accept={PLAUD_FILE_ACCEPT}
                       disabled={pickerOff}
-                      onChange={(e) => {
-                        const input = e.currentTarget;
-                        const files = Array.from(input.files ?? []);
-                        if (!files.length) return;
-                        void d.importPickedFiles(files, () => {
-                          input.value = "";
-                        });
-                      }}
+                      onChange={(e) => picker.pick(e.currentTarget, (files, clear) => d.importPickedFiles(files, clear))}
                     />
                   </label>
                 </div>

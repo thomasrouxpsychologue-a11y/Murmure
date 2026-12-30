@@ -7,7 +7,7 @@ import { dropSlices, reopenSpool } from "./slice-store";
 import { pendingImport, pendingImports, type PendingImport } from "./import-store";
 import { holdScreenAwake } from "./page-lifecycle";
 import { hasPendingPiece } from "./cut-handoff";
-import { ImportQueue, importQueue, type QueueOutcome, type QueueSettings } from "./import-queue";
+import { ImportQueue, importQueue, savedQueueImports, type QueueOutcome, type QueueSettings } from "./import-queue";
 import {
   apiFetch,
   AUTH_SESSION_MESSAGE,
@@ -101,6 +101,22 @@ const lockName = (uploadId: string) => `interlocuteurs-import-${uploadId}`;
 /** Imports this tab drives. */
 const driven = new Set<string>();
 
+/**
+ * Progress of the queued file being imported. It outlives the page that
+ * started it, so coming back from another page of the app shows it again.
+ */
+type Relay = { status: string | null; remaining: number | null; note: string | null };
+let relay: Relay | null = null;
+const relayListeners = new Set<() => void>();
+function relayTo(change: Partial<Relay> | null) {
+  relay = change ? { status: null, remaining: null, note: null, ...relay, ...change } : null;
+  for (const l of relayListeners) l();
+}
+const onRelay = (l: () => void) => {
+  relayListeners.add(l);
+  return () => void relayListeners.delete(l);
+};
+
 /** Only one tab drives a given import. False when another one does. */
 async function alone(uploadId: string, run: () => Promise<void>): Promise<boolean> {
   if (typeof navigator === "undefined" || !navigator.locks) {
@@ -171,8 +187,11 @@ export function useDiarize(
   const [queue] = useState(importQueue);
   const queueView = useSyncExternalStore(queue.subscribe, queue.snapshot, ImportQueue.serverSnapshot);
   /** The people step is open for the files just added to the waiting list. */
-  const [drafting, setDrafting] = useState(false);
-  const draftingRef = useRef(false);
+  const [drafting, setDrafting] = useState(() => queue.hasDrafts());
+  const draftingRef = useRef(drafting);
+  const relayed = useSyncExternalStore(onRelay, () => relay, () => null);
+  /** A queued file started by an earlier page of this tab is still being imported. */
+  const elsewhereHere = !busy && relayed ? relayed : null;
   const setDraft = useCallback((on: boolean) => {
     draftingRef.current = on;
     setDrafting(on);
@@ -194,7 +213,8 @@ export function useDiarize(
 
   const listPaused = useCallback(async () => {
     // Imports of the waiting list are shown there.
-    const jobs = pendingImports().filter((j) => !unsavedRef.current.has(j.uploadId) && !queue.owns(j.uploadId));
+    const listed = new Set(savedQueueImports());
+    const jobs = pendingImports().filter((j) => !unsavedRef.current.has(j.uploadId) && !queue.owns(j.uploadId) && !listed.has(j.uploadId));
     setPaused(
       await Promise.all(
         jobs.map(async (j) => ({ uploadId: j.uploadId, title: j.title, needsFile: needsFileRef.current.has(j.uploadId), elsewhere: await heldElsewhere(j.uploadId) })),
@@ -286,9 +306,14 @@ export function useDiarize(
         }
         if (!status || retryingRef.current || busyRef.current) return;
         // Focus alone also fires when a file picker closes.
-        if (e.type !== "focus" && !awaitingRef.current && !draftingRef.current) await resumeRef.current?.(undefined, true);
+        if (e.type !== "focus" && !awaitingRef.current && !draftingRef.current) {
+          await resumeRef.current?.(undefined, true);
+          if (!busyRef.current && (status.openaiReady || (!lockOpenAi && status.precisionReady))) {
+            queue.goOn();
+            queue.wake();
+          }
+        }
         if (busyRef.current) return;
-        if (e.type !== "focus" && queue.snapshot().hold?.reason === "offline") queue.wake();
         const pending = pendingRetryRef.current;
         const run = runDiarizeRef.current;
         if (!pending || !run) return;
@@ -313,7 +338,7 @@ export function useDiarize(
       window.removeEventListener("focus", onResume);
       window.removeEventListener("pageshow", onResume);
     };
-  }, [refreshStatus, queue]);
+  }, [refreshStatus, queue, lockOpenAi]);
 
   const chooseEngine = useCallback(
     (next: Engine) => {
@@ -345,9 +370,19 @@ export function useDiarize(
 
   const callbacks = useMemo(
     () => ({
-      onProgress: setStatusMsg,
-      onRemaining: setRemainingMs,
-      onResume: (detail: string) => setResumeNote((prev) => (detail ? `Reprise de l’import · ${detail}` : (prev ?? "Reprise de l’import"))),
+      onProgress: (msg: string) => {
+        setStatusMsg(msg);
+        if (relay) relayTo({ status: msg });
+      },
+      onRemaining: (ms: number | null) => {
+        setRemainingMs(ms);
+        if (relay) relayTo({ remaining: ms });
+      },
+      onResume: (detail: string) => {
+        const note = (prev: string | null) => (detail ? `Reprise de l’import · ${detail}` : (prev ?? "Reprise de l’import"));
+        setResumeNote(note);
+        if (relay) relayTo({ note: note(relay.note) });
+      },
       keepUntilSaved: true,
     }),
     [],
@@ -405,6 +440,11 @@ export function useDiarize(
         if ((!picked || (retain && !parts.length)) && !point?.state?.uploaded) {
           const kept = slicesRef.current.get(id) ?? (job.spool ? await reopenSpool(job.spool, job.size, job.sliceBytes) : null);
           if (!kept || kept.length !== job.chunkTotal) {
+            if (retain && picked) {
+              // The list still has the file: it starts over.
+              releaseImport(id);
+              return { kind: "again" };
+            }
             if (!point || retain) {
               releaseImport(id);
               setStatusMsg(auto ? null : "Cet import a expiré. Réimportez le fichier.");
@@ -448,26 +488,16 @@ export function useDiarize(
     return o;
   }, []);
 
-  /** Carry on outside the waiting list, which hears how it ended. */
-  const carryOn = useCallback(
-    async (job: PendingImport, auto: boolean, picked?: File[]) => {
-      const kept = queue.owns(job.uploadId) ? await queue.slicesFor(job.uploadId) : null;
-      const owned = queue.owns(job.uploadId);
-      const outcome = await carryOnOnce(job, auto, kept ?? picked, owned);
-      if (owned) {
-        slicesRef.current.delete(job.uploadId);
-        queue.settled(job.uploadId, shownInQueue(outcome));
-      }
-    },
-    [carryOnOnce, queue, shownInQueue],
-  );
-
   const resumeImport = useCallback(
     async (uploadId?: string, auto = false) => {
-      if (busyRef.current) return;
+      if (busyRef.current || queue.isRunning()) return;
+      // The waiting list carries on with its own imports.
+      if (uploadId && queue.resume(uploadId, auto)) return;
       let job = uploadId ? pendingImport(uploadId) : null;
       if (!uploadId) {
+        const listed = new Set(savedQueueImports());
         for (const j of pendingImports()) {
+          if (queue.owns(j.uploadId) || listed.has(j.uploadId)) continue;
           if (unsavedRef.current.has(j.uploadId) || (auto && (j.held || needsFileRef.current.has(j.uploadId)))) continue;
           if (await heldElsewhere(j.uploadId)) continue;
           job = j;
@@ -480,12 +510,12 @@ export function useDiarize(
       setResumeNote("Reprise de l’import");
       setStatusMsg("Recherche de la progression enregistrée…");
       try {
-        if (!(await alone(chosen.uploadId, () => carryOn(chosen, auto)))) setStatusMsg("Cet import est en cours dans un autre onglet.");
+        if (!(await alone(chosen.uploadId, async () => void (await carryOnOnce(chosen, auto))))) setStatusMsg("Cet import est en cours dans un autre onglet.");
       } finally {
         finish();
       }
     },
-    [carryOn, finish, listPaused, start],
+    [carryOnOnce, finish, listPaused, start, queue],
   );
   resumeRef.current = resumeImport;
 
@@ -504,13 +534,15 @@ export function useDiarize(
 
   /** The unfinished import this file belongs to, if any. */
   const sameAsPending = useCallback(async (parts: File[]) => {
+    const listed = new Set(savedQueueImports());
     for (const job of pendingImports()) {
+      if (listed.has(job.uploadId) || queue.owns(job.uploadId)) continue;
       if (unsavedRef.current.has(job.uploadId) || (await heldElsewhere(job.uploadId))) continue;
       const same = await matchSlices(job, parts).catch(() => null);
       if (same) return { job, parts: same };
     }
     return null;
-  }, []);
+  }, [queue]);
 
   const continueWith = useCallback(
     async (job: PendingImport, parts: File[]) => {
@@ -518,12 +550,12 @@ export function useDiarize(
       setResumeNote("Reprise de l’import");
       setStatusMsg("Même fichier reconnu — reprise de l’import…");
       try {
-        if (!(await alone(job.uploadId, () => carryOn(job, false, parts)))) setStatusMsg("Cet import est en cours dans un autre onglet.");
+        if (!(await alone(job.uploadId, async () => void (await carryOnOnce(job, false, parts))))) setStatusMsg("Cet import est en cours dans un autre onglet.");
       } finally {
         finish();
       }
     },
-    [carryOn, finish, start],
+    [carryOnOnce, finish, start],
   );
 
   const runDiarize = useCallback<RunDiarizeFn>(
@@ -606,7 +638,8 @@ export function useDiarize(
         try {
           const out = await diarizePartsParallel({
             ...callbacks,
-            retainSlices: true,
+            retainSlices: Boolean(queued),
+            keepForRoom: !queued,
             onStart: async (id, sent) => {
               await attempt.free();
               attempt.id = id;
@@ -684,9 +717,11 @@ export function useDiarize(
     if (!ready || checkedRef.current) return;
     checkedRef.current = true;
     const piece = hasPendingPiece();
-    void queue.restore().then(() => {
-      if (piece || hasPendingPiece() || busyRef.current) void listPaused();
-      else void resumeImport(undefined, true);
+    void queue.restore().then(async () => {
+      if (piece || hasPendingPiece() || busyRef.current || draftingRef.current) void listPaused();
+      else await resumeImport(undefined, true);
+      // Waits while the people step is open.
+      queue.goOn();
     });
   }, [ready, resumeImport, listPaused, queue]);
 
@@ -698,21 +733,31 @@ export function useDiarize(
     () =>
       queue.attach({
         idle: () => !busyRef.current && !awaitingRef.current && !draftingRef.current,
-        run: async ({ name, title, gateway, settings, onStart }) =>
-          shownInQueue(await runDiarizeRef.current!(new File([], name), { titleHint: title, gatewayPrepared: gateway, options: settings.options, queued: { engine: settings.engine, onStart } })),
+        run: async ({ name, title, gateway, settings, onStart }) => {
+          relayTo({ status: "Vérification de la session Cursor…" });
+          try {
+            return shownInQueue(await runDiarizeRef.current!(new File([], name), { titleHint: title, gatewayPrepared: gateway, options: settings.options, queued: { engine: settings.engine, onStart } }));
+          } finally {
+            relayTo(null);
+          }
+        },
         resume: async (uploadId, gateway) => {
           const job = pendingImport(uploadId);
           if (!job) return { kind: "again" };
           let outcome: QueueOutcome = { kind: "paused", uploadId, message: "Cet import est en cours dans un autre onglet." };
+          relayTo({ status: "Recherche de la progression enregistrée…", note: "Reprise de l’import" });
           start();
           setResumeNote("Reprise de l’import");
           setStatusMsg("Recherche de la progression enregistrée…");
           try {
+            // The page being replaced may hold this lock a moment longer.
+            for (let i = 0; i < 10 && (await heldElsewhere(uploadId)); i++) await new Promise((r) => setTimeout(r, 200));
             await alone(uploadId, async () => {
               outcome = await carryOnOnce(job, false, gateway?.parts, true);
             });
           } finally {
             slicesRef.current.delete(uploadId);
+            relayTo(null);
             finish();
           }
           return shownInQueue(outcome);
@@ -757,6 +802,13 @@ export function useDiarize(
 
   const importPickedFile = useCallback(
     async (file: File, clearInput: () => void) => {
+      // A piece sent from /decoupe joins a waiting list that is already there.
+      await queue.restore();
+      if (queue.hasWork() || busyRef.current || awaitingRef.current || draftingRef.current) {
+        setDraft(true);
+        void queue.add([file], null, clearInput);
+        return;
+      }
       beginImport(
         `Fichier sélectionné (${formatPickSize(file.size)}) — préparation…`,
       );
@@ -799,7 +851,7 @@ export function useDiarize(
         setStatusMsg(withStep(msg, "lecture", "erreur locale"));
       }
     },
-    [beginImport, sameAsPending, continueWith],
+    [beginImport, sameAsPending, continueWith, queue, setDraft],
   );
 
   /** Any number of files: one alone takes the usual path, more go to the waiting list. */
@@ -812,26 +864,18 @@ export function useDiarize(
         await importPickedFile(files[0]!, clearInput);
         return;
       }
-      let added: Promise<void>;
-      if (working && !draftingRef.current) {
-        // Added while imports run: automatic detection, with the vocabulary in use.
-        added = queue.add(files, { engine: lockOpenAi ? "openai" : engine, options: { vocabulary: parseVocabulary(vocabulary) } });
-        if (!queue.snapshot().active) queue.start();
-      } else {
-        if (single) {
-          awaitingRef.current = null;
-          setAwaiting(null);
-          void queue.addPrepared(single.file.name, single.file.size, single.gateway, null);
-        }
-        if (!busyRef.current) setStatusMsg(null);
-        setDraft(true);
-        added = queue.add(files, null);
+      if (single) {
+        awaitingRef.current = null;
+        setAwaiting(null);
+        void queue.addPrepared(single.file.name, single.file.size, single.gateway, null);
       }
-      // iOS drops the picked files once the input is cleared.
-      await added;
-      clearInput();
+      if (!busyRef.current) setStatusMsg(null);
+      // Each group of files gets its own people step, also while an import runs.
+      setDraft(true);
+      // iOS drops the picked files once the input is cleared: the list clears it when done with them.
+      await queue.add(files, null, clearInput);
     },
-    [engine, importPickedFile, lockOpenAi, queue, setDraft, vocabulary],
+    [importPickedFile, queue, setDraft],
   );
 
   /** Start the waiting import; without a choice the people step is skipped. */
@@ -881,17 +925,19 @@ export function useDiarize(
       void queue.drive();
     }
   }, [drafting, drafts.length, queue, setDraft]);
-  // Drafts left behind by a page that was closed inside the app.
-  useEffect(() => () => queue.cancelDrafts(), [queue]);
+  // Drafts stay with the list across pages of the app, and pieces cut on /decoupe arrive as drafts.
+  useEffect(() => {
+    if (!drafting && queueView.items.some((i) => i.draft)) setDraft(true);
+  }, [drafting, queueView, setDraft]);
 
   const reopen = useCallback(
     async (id: string) => {
-      if (busyRef.current) return false;
+      if (busyRef.current || queue.isRunning()) return false;
       if (!(await openResult(id))) return false;
       setStatusMsg("Diarisation rouverte depuis l’historique.");
       return true;
     },
-    [openResult],
+    [openResult, queue],
   );
 
   const reportError = useCallback((message: string) => {
@@ -909,10 +955,10 @@ export function useDiarize(
   }, [returnPath]);
 
   return {
-    busy,
-    statusMsg,
-    remainingMs,
-    resumeNote,
+    busy: busy || Boolean(elsewhereHere),
+    statusMsg: elsewhereHere ? elsewhereHere.status : statusMsg,
+    remainingMs: elsewhereHere ? elsewhereHere.remaining : remainingMs,
+    resumeNote: elsewhereHere ? elsewhereHere.note : resumeNote,
     paused,
     resumeImport,
     abandonImport,
@@ -927,7 +973,7 @@ export function useDiarize(
       ? { name: `${draftCount} fichier${draftCount > 1 ? "s" : ""} en attente`, size: formatPickSize(draftBytes) }
       : awaiting,
     queue: queueView,
-    queueDraft: drafting ? { count: draftCount, loading: draftLoading } : null,
+    queueDraft: drafting ? { count: draftCount, loading: draftLoading, more: queueView.items.some((i) => !i.draft && i.state !== "done" && i.state !== "failed") } : null,
     startQueue: () => queue.start(),
     stopQueue: () => queue.stop(),
     clearQueue: () => queue.clear(),

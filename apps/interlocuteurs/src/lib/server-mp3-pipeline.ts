@@ -55,7 +55,7 @@ import {
 import { extendPartialIndex, frameAt, openFrameIndex, seekPoint, trimFrameIndex, type FrameIndex } from "./frame-index";
 import type { SpeakerReference } from "./openai";
 import { quietestCut } from "./silence";
-import { claimStaging, ensureStaging, freeOnDatabaseFull, stagingFreed } from "./stage-budget";
+import { claimStaging, ensureStaging, freeOnDatabaseFull, freeSessions, sessionOverhead, stagingFreed } from "./stage-budget";
 import { dropStagedSource, readsInPlace, withStagedSource } from "./staged-source";
 import { canReduceWav, parseWavInfo, Pcm16kReducer, wrapPcm16k } from "./wav-split";
 
@@ -180,10 +180,14 @@ export async function sweepStaleStages(): Promise<void> {
   const importCutoff = new Date(Date.now() - IMPORT_TTL_MS).toISOString();
   const stale = await sql<{ sub: string; upload_id: string }>(
     `select sub, upload_id from audio_stage_uploads
-     where created_at < $2::timestamptz or (sub like 'cut:%' and created_at < $1::timestamptz) limit 50`,
+     where created_at < $2::timestamptz or (sub like 'cut:%' and created_at < $1::timestamptz) limit 500`,
     [cutoff, importCutoff],
   );
-  for (const r of stale) await deleteUpload(r.sub, r.upload_id);
+  if (stale.length) await freeSessions(stale);
+  // A write that raced with the end of its import.
+  for (const t of ["audio_stage_results", "audio_stage_speakers"]) {
+    await sql(`delete from ${t} t where not exists (select 1 from audio_stage_uploads u where u.sub = t.sub and u.upload_id = t.upload_id)`);
+  }
 }
 
 export async function assertStageOwner(sub: string, uploadId: string): Promise<StageMeta | null> {
@@ -249,7 +253,8 @@ async function storeChunk(opts: StageChunk): Promise<{ staged: number; total: nu
     await sweepStaleStages();
     // No fixed number of open imports: refuse a file that cannot fit before it is sent.
     const whole = chunkIndex < chunkTotal - 1 ? Math.min(STAGE_MAX_TOTAL_BYTES, chunkTotal * bytes.length) : bytes.length;
-    await ensureStaging(sub, uploadId, asked ? Math.min(STREAM_AHEAD_BYTES, asked.size) : whole);
+    await ensureStaging(sub, uploadId, (asked ? Math.min(STREAM_AHEAD_BYTES, asked.size) : whole) + sessionOverhead());
+    if (sessionOverhead()) await claimStaging(sub, uploadId, sessionOverhead());
     await sql(
       `insert into audio_stage_uploads (sub, upload_id, chunk_total, filename, mime, kind, meta_json)
        values ($1, $2, $3, $4, $5, 'upload', $6)
@@ -1178,7 +1183,8 @@ export async function readCachedResult<T>(sub: string, uploadId: string, key: st
 
 export async function cacheResult(sub: string, uploadId: string, key: string, value: unknown) {
   await sql(
-    `insert into audio_stage_results (sub, upload_id, result_key, payload) values ($1, $2, $3, $4)
+    `insert into audio_stage_results (sub, upload_id, result_key, payload)
+     select $1::text, $2::text, $3::text, $4::text where exists (select 1 from audio_stage_uploads where sub = $1 and upload_id = $2)
      on conflict (sub, upload_id, result_key) do update set payload = excluded.payload`,
     [safeSubDir(sub), assertUploadId(uploadId), key, JSON.stringify(value)],
   );
@@ -1202,7 +1208,8 @@ export async function addSpeakerRef(
   for (let i = 1; i <= Math.min(max, MAX_SPEAKER_REFS); i++) {
     const name = `S${i}`;
     const rows = await sql<{ name: string }>(
-      `insert into audio_stage_speakers (sub, upload_id, name, pcm) values ($1, $2, $3, $4)
+      `insert into audio_stage_speakers (sub, upload_id, name, pcm)
+       select $1::text, $2::text, $3::text, $4::bytea where exists (select 1 from audio_stage_uploads where sub = $1 and upload_id = $2)
        on conflict (sub, upload_id, name) do nothing returning name`,
       [safeSubDir(sub), assertUploadId(uploadId), name, buf(pcm)],
     );
@@ -1216,7 +1223,8 @@ export async function claimSpeakerRef(sub: string, uploadId: string, slot: numbe
   if (slot > MAX_SPEAKER_REFS) return null;
   const name = `S${slot}`;
   const rows = await sql<{ name: string }>(
-    `insert into audio_stage_speakers (sub, upload_id, name, pcm) values ($1, $2, $3, $4)
+    `insert into audio_stage_speakers (sub, upload_id, name, pcm)
+       select $1::text, $2::text, $3::text, $4::bytea where exists (select 1 from audio_stage_uploads where sub = $1 and upload_id = $2)
      on conflict (sub, upload_id, name) do nothing returning name`,
     [safeSubDir(sub), assertUploadId(uploadId), name, buf(pcm)],
   );

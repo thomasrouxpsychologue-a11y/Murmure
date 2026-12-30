@@ -333,6 +333,8 @@ type Callbacks = {
   keepUntilSaved?: boolean;
   /** The caller owns the device copy behind the slices and frees it itself. */
   retainSlices?: boolean;
+  /** Keep the slices when the server has no room, so the file can wait. */
+  keepForRoom?: boolean;
 };
 
 /** An unfinished import as the server knows it. */
@@ -432,6 +434,7 @@ export async function diarizeServerMp3Parts(opts: Callbacks & {
   };
 
   let keep = false;
+  let spared = false;
   let uploaded = Boolean(known?.uploaded);
   try {
     if (opts.keepUntilSaved) {
@@ -714,12 +717,14 @@ export async function diarizeServerMp3Parts(opts: Callbacks & {
   } catch (err) {
     const how = opts.keepUntilSaved ? canResume(err) : null;
     keep = Boolean(how);
+    spared = Boolean(opts.keepUntilSaved && opts.keepForRoom && isRoomMissing(err) && spoolOf(opts.parts) && pendingImport(uploadId)?.spool === spoolOf(opts.parts));
     if (how) updateImport(uploadId, { held: how === "manual", engine });
     throw err;
   } finally {
     stop.abort();
     page.stop();
     if (!keep) {
+      if (spared) updateImport(uploadId, { spool: undefined });
       if (opts.keepUntilSaved) releaseImport(uploadId);
       else void postOnce({ ...base(), phase: "done" }, null, 10_000).catch(() => undefined);
     }
@@ -747,6 +752,7 @@ export async function diarizePartsParallel(opts: Callbacks & {
         onResume: opts.onResume,
         keepUntilSaved: opts.keepUntilSaved,
         retainSlices: opts.retainSlices,
+        keepForRoom: opts.keepForRoom,
         streamed: opts.gateway.streamed,
         uploadId,
         options: opts.options,
@@ -759,7 +765,7 @@ export async function diarizePartsParallel(opts: Callbacks & {
     } catch (err) {
       if (statusOf(err) !== 413 || !size) {
         // After a lost session or a passing failure the same slices are sent again.
-        if (!opts.retainSlices && !isAuthSessionError(err) && !(opts.keepUntilSaved && canResume(err))) void dropSlices(parts);
+        if (!opts.retainSlices && !(opts.keepForRoom && isRoomMissing(err)) && !isAuthSessionError(err) && !(opts.keepUntilSaved && canResume(err))) void dropSlices(parts);
         throw err;
       }
       opts.onRemaining?.(null);

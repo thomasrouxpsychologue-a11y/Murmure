@@ -80,8 +80,8 @@ function noSpool(size: number): null {
   throw new Error(`Pas assez d’espace libre sur cet appareil pour préparer ce fichier (${Math.round(size / (1024 * 1024))} Mo). Libérez de l’espace ou découpez l’enregistrement.`);
 }
 
-async function spoolBlob(blob: Blob, budget: number, onProgress?: ClientChunkProgress): Promise<File[] | null> {
-  const spool = await spoolFor(blob.size);
+async function spoolBlob(blob: Blob, budget: number, onProgress?: ClientChunkProgress, retained = false): Promise<File[] | null> {
+  const spool = retained ? await openSpool(blob.size, true).catch(() => null) : await spoolFor(blob.size);
   if (!spool) return null;
   const total = Math.ceil(blob.size / budget);
   try {
@@ -96,7 +96,7 @@ async function spoolBlob(blob: Blob, budget: number, onProgress?: ClientChunkPro
   } catch (err) {
     await spool.drop().catch(() => undefined);
     if (err instanceof RangeError || (err instanceof DOMException && /^Not(Readable|Found)Error$/.test(err.name))) throw err;
-    return noSpool(blob.size);
+    return retained ? null : noSpool(blob.size);
   }
 }
 
@@ -106,10 +106,11 @@ async function splitOpaqueForServerReassemblyFromBlob(
   budget: number,
   onProgress?: ClientChunkProgress,
   cap = STAGE_TOTAL_BYTES,
+  retained = false,
 ): Promise<File[]> {
   assertStagedSize(blob.size, cap);
   if (blob.size > WHOLE_COPY_BYTES) {
-    const lazy = isAppleWebKit() ? await spoolBlob(blob, budget, onProgress) : slicesOfBlob(blob, budget);
+    const lazy = isAppleWebKit() ? ((await spoolBlob(blob, budget, onProgress, retained)) ?? (retained ? slicesOfBlob(blob, budget) : null)) : slicesOfBlob(blob, budget);
     if (lazy) {
       onProgress?.({ index: lazy.length, total: lazy.length });
       return lazy;
@@ -257,7 +258,8 @@ async function reduceWavToSlices(
 export async function prepareClientWhisperParts(
   blob: Blob,
   fileName?: string,
-  opts?: { partBytes?: number; onProgress?: ClientChunkProgress; force?: boolean },
+  /** `retained`: the caller keeps `blob` readable, so without device storage a large file is read from it as it is sent. */
+  opts?: { partBytes?: number; onProgress?: ClientChunkProgress; force?: boolean; retained?: boolean },
 ): Promise<ClientChunkResult> {
   const budget = sliceBudget(opts?.partBytes ?? CLIENT_UPLOAD_BYTES);
   const name = fileName || (blob instanceof File ? blob.name : "audio");
@@ -271,7 +273,7 @@ export async function prepareClientWhisperParts(
     }
   }
   const streamed = blob.size > STAGE_TOTAL_BYTES && (sniffed === "mp3" || sniffed === "aac") && (await isStream(blob));
-  const parts = await splitOpaqueForServerReassemblyFromBlob(blob, budget, opts?.onProgress, streamed ? STREAM_MAX_BYTES : STAGE_TOTAL_BYTES);
+  const parts = await splitOpaqueForServerReassemblyFromBlob(blob, budget, opts?.onProgress, streamed ? STREAM_MAX_BYTES : STAGE_TOTAL_BYTES, opts?.retained);
   if (!parts.length) throw new Error("Fichier audio vide.");
   return {
     ...(streamed ? { streamed } : {}),
@@ -337,11 +339,12 @@ export class NoDeviceRoom extends Error {}
  * Keep a waiting file in the device's storage, so that any number of them
  * costs disk space and almost no memory. Same bytes as prepareClientWhisperParts.
  */
-export async function storeForLater(blob: Blob, fileName: string, onProgress?: ClientChunkProgress): Promise<StoredAudio> {
+export async function storeForLater(blob: Blob, fileName: string, onProgress?: ClientChunkProgress, full = false): Promise<StoredAudio> {
   const budget = sliceBudget(CLIENT_UPLOAD_BYTES);
   const sniffed = sniffAudioExt(await blob.slice(0, 16).arrayBuffer());
   if (!blob.size) throw new Error("Fichier audio vide.");
   const room = async <T>(work: () => Promise<T>): Promise<T> => {
+    if (full) throw new NoDeviceRoom("storage");
     try {
       return await work();
     } catch (err) {
@@ -354,7 +357,7 @@ export async function storeForLater(blob: Blob, fileName: string, onProgress?: C
     let reduced: File[] | null = null;
     try {
       reduced = await reduceWavToSlices(blob, budget, onProgress, true, (work) =>
-        work().catch((err) => {
+        (full ? Promise.reject(new NoDeviceRoom("storage")) : work()).catch((err) => {
           refused = !unreadable(err);
           throw err;
         }),

@@ -8,6 +8,7 @@ import { formatRemaining } from "../lib/import-eta";
 import { MURMURE_LIVE_URL } from "../lib/murmure-link";
 import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
 import { useDiarize } from "../lib/use-diarize";
+import { useKeptPicker } from "../lib/use-kept-picker";
 import { DesktopLayout } from "./DesktopLayout";
 import { DiarizationHistory } from "./DiarizationHistory";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
@@ -33,12 +34,9 @@ export function DiarizeApp({ surface }: Props) {
    * iOS Safari invalidates `input.files[0]` as soon as `value` is cleared.
    * Byte-copy first, then clear — otherwise import flashes and diarize reads empty.
    */
+  const picker = useKeptPicker();
   function onFileInputChange(input: HTMLInputElement) {
-    const files = Array.from(input.files ?? []);
-    if (!files.length) return;
-    void d.importPickedFiles(files, () => {
-      input.value = "";
-    });
+    picker.pick(input, (files, clear) => d.importPickedFiles(files, clear));
   }
 
   // A piece sent from /decoupe goes through the same import, people step included, as a picked file.
@@ -177,6 +175,7 @@ export function DiarizeApp({ surface }: Props) {
                           ? "Ajouter des fichiers"
                           : "Importer audio Plaud"}
                   <input
+                    key={picker.key}
                     ref={inputRef}
                     className="file-input"
                     type="file"

@@ -4,7 +4,7 @@
  * server. Waiting files stay on the device (IndexedDB) and cost little memory.
  */
 
-import { attachSniffedMetaToPickedFile, displayTitleFromFileName, isAppleWebKit } from "./audio-file";
+import { attachSniffedMetaToPickedFile, displayTitleFromFileName } from "./audio-file";
 import { sizeCap, UPLOAD_MAX_BYTES } from "./audio-limits";
 import {
   loadStored,
@@ -20,7 +20,7 @@ import { isHistoryId, newHistoryId } from "./history-types";
 import { parsePeople, parseSpeakerCount, parseVocabulary, type ImportOptions } from "./import-options";
 import { pendingImport } from "./import-store";
 import { validatePlaudAudioFile } from "./plaud-audio";
-import { closeSlices, dropSlices, dropSpool, protectSpools } from "./slice-store";
+import { closeSlices, dropSlices, dropSpool, protectSpools, spoolOf } from "./slice-store";
 
 export type QueueEngine = "precision" | "openai";
 export type QueueSettings = { engine: QueueEngine; options: ImportOptions };
@@ -39,6 +39,10 @@ export type QueueItem = {
   uploadId?: string;
   /** A failed file whose bytes are still here. */
   retryable: boolean;
+  /** People chosen for this file, as shown in the list. */
+  people?: string;
+  /** The device had no storage for this file: it is lost when the page closes. */
+  unstored: boolean;
 };
 
 export type QueueHold = {
@@ -76,8 +80,9 @@ export type QueueRunner = {
 
 type Audio =
   | { kind: "stored"; stored: StoredAudio }
-  | { kind: "parts"; parts: ClientChunkResult; memory: number }
-  | { kind: "file"; file: File };
+  | { kind: "parts"; parts: ClientChunkResult }
+  /** `file` stays readable until `release` is called. */
+  | { kind: "file"; file: File; release?: () => void };
 
 type Entry = {
   id: string;
@@ -93,9 +98,15 @@ type Entry = {
 };
 
 const KEY = "interlocuteurs.queue.v1";
+/** Present while the list is meant to carry on by itself after a reload. */
+const GO_KEY = "interlocuteurs.queue.go.v1";
 const LOCK = "interlocuteurs-queue";
-/** Most that waiting files take in memory on Safari when the device offers no storage. */
-export const QUEUE_MEMORY_BYTES = 128 * 1024 * 1024;
+/** A list left longer than this waits for the user, like an interrupted import. */
+const GO_MS = 13 * 3600 * 1000;
+/** Reloads in a row during the same file after which the list waits for the user, in case that file brings the page down. */
+const MAX_RELOADS = 3;
+/** After the device refused storage, files of that size or more skip it for this long. */
+const FULL_MS = 60_000;
 /** Waits before trying again when the server has no room or cannot be reached. */
 const RETRY_MS = [30_000, 60_000, 120_000, 240_000, 300_000];
 /** Failures in a row after which the list stops, in case the cause is shared by every file. */
@@ -106,7 +117,15 @@ export const ROOM_MESSAGE =
 const RESTORED_MESSAGE = "Ces fichiers attendaient avant la fermeture de la page. Reprenez la file d’attente pour continuer.";
 const STOPPED_MESSAGE = "File d’attente en pause. Les fichiers restent en attente.";
 
-const bytesOf = (g: ClientChunkResult) => g.parts.reduce((n, p) => n + p.size, 0);
+const RELOADED_MESSAGE = "La page s’est rechargée plusieurs fois pendant ce fichier. Reprenez la file d’attente pour continuer.";
+const LOST_FILE = "Ce fichier n’est plus lisible sur l’appareil. Ajoutez-le de nouveau.";
+
+function peopleOf(o: ImportOptions): string | undefined {
+  const names = o.people ?? [];
+  const n = Math.max(o.speakerCount ?? 0, names.length);
+  if (names.length) return `${names.slice(0, 3).join(", ")}${n > Math.min(3, names.length) ? ` +${n - Math.min(3, names.length)}` : ""}`;
+  return n ? `${n} personne${n > 1 ? "s" : ""}` : undefined;
+}
 const textOf = (err: unknown, fallback: string) => (err instanceof Error && err.message ? err.message : fallback);
 
 function cleanOptions(raw: unknown): ImportOptions {
@@ -120,7 +139,7 @@ function cleanOptions(raw: unknown): ImportOptions {
   };
 }
 
-type Saved = { id: string; name: string; size: number; uploadId?: string; settings: QueueSettings; stored: StoredAudio };
+type Saved = { id: string; name: string; size: number; uploadId?: string; failed?: string; settings: QueueSettings; stored: StoredAudio };
 
 function readSaved(): Saved[] {
   try {
@@ -134,7 +153,7 @@ function readSaved(): Saved[] {
           id: e.id,
           name: String(e.name || "audio"),
           size: Number(e.size) || Number(s.size),
-          ...(typeof e.uploadId === "string" && isHistoryId(e.uploadId) ? { uploadId: e.uploadId } : {}),
+          ...(typeof e.failed === "string" ? { failed: e.failed.slice(0, 600) } : typeof e.uploadId === "string" && isHistoryId(e.uploadId) ? { uploadId: e.uploadId } : {}),
           settings: { engine: e.settings?.engine === "precision" ? "precision" : "openai", options: cleanOptions(e.settings?.options) },
           stored: { uploadName: String(s.uploadName || "audio.bin"), uploadMime: String(s.uploadMime || ""), size: Number(s.size), spool: s.spool, ...(s.streamed ? { streamed: true } : {}) },
         },
@@ -143,6 +162,37 @@ function readSaved(): Saved[] {
   } catch {
     return [];
   }
+}
+
+type Go = { at: number; entry?: string; reloads: number };
+
+function readGo(): Go | null {
+  try {
+    const g = JSON.parse(localStorage.getItem(GO_KEY) ?? "null") as Partial<Go> | null;
+    if (!g || !(Date.now() - Number(g.at) < GO_MS)) return null;
+    return { at: Number(g.at), entry: typeof g.entry === "string" ? g.entry : undefined, reloads: Number(g.reloads) || 0 };
+  } catch {
+    return null;
+  }
+}
+
+/** Imports that belong to a waiting list kept on this device, whichever tab drives it. */
+export function savedQueueImports(): string[] {
+  return readSaved().flatMap((e) => (e.uploadId ? [e.uploadId] : []));
+}
+
+/** Each call takes a hold; `clear` runs once every hold is let go. */
+function holds(clear: () => void): () => () => void {
+  let holders = 0;
+  return () => {
+    holders++;
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      if (--holders === 0) clear();
+    };
+  };
 }
 
 const live: ImportQueue[] = [];
@@ -166,6 +216,10 @@ export class ImportQueue {
   private unsaved: string | null = null;
   private persist = false;
   private restored: Promise<void> | null = null;
+  /** The restored list was running and should carry on once the page is ready. */
+  private carryOn = false;
+  private reloads: { entry?: string; n: number } = { n: 0 };
+  private full: { size: number; at: number } | null = null;
 
   constructor(private readonly retryMs: number[] = RETRY_MS) {
     live.push(this);
@@ -192,26 +246,43 @@ export class ImportQueue {
     return this.entries.some((e) => e.state !== "done" && e.state !== "failed" && (e.draft || !this.persist || e.audio?.kind !== "stored"));
   }
 
+  /** Whether a file of the list is being imported right now. */
+  isRunning(): boolean {
+    return this.entries.some((e) => e.state === "running");
+  }
+
+  hasDrafts(): boolean {
+    return this.entries.some((e) => e.draft);
+  }
+
   owns(uploadId: string): boolean {
     return this.entries.some((e) => e.uploadId === uploadId && (e.state === "paused" || e.state === "running"));
   }
 
   private emit(save = true) {
     this.view = {
-      items: this.entries.map((e) => ({ id: e.id, name: e.name, size: e.size, state: e.state, draft: e.draft, detail: e.detail, uploadId: e.uploadId, retryable: e.state === "failed" && Boolean(e.audio) })),
+      items: this.entries.map((e) => ({ id: e.id, name: e.name, size: e.size, state: e.state, draft: e.draft, detail: e.detail, uploadId: e.uploadId, retryable: e.state === "failed" && Boolean(e.audio),
+        people: e.draft ? undefined : peopleOf(e.settings.options),
+        unstored: e.state !== "done" && e.state !== "failed" && Boolean(e.audio) && e.audio!.kind !== "stored",
+      })),
       active: this.active,
       hold: this.hold,
       stopping: this.stopping,
     };
     if (save && this.persist) {
       const kept: Saved[] = this.entries.flatMap((e) =>
-        !e.draft && e.state !== "done" && e.state !== "failed" && e.audio?.kind === "stored"
-          ? [{ id: e.id, name: e.name, size: e.size, ...(e.uploadId ? { uploadId: e.uploadId } : {}), settings: e.settings, stored: e.audio.stored }]
+        !e.draft && e.state !== "done" && e.audio?.kind === "stored"
+          ? [{ id: e.id, name: e.name, size: e.size, ...(e.state === "failed" ? { failed: (e.detail ?? "").slice(0, 600) } : e.uploadId ? { uploadId: e.uploadId } : {}), settings: e.settings, stored: e.audio.stored }]
           : [],
       );
       try {
         if (kept.length) localStorage.setItem(KEY, JSON.stringify(kept));
         else localStorage.removeItem(KEY);
+        if (kept.some((k) => k.failed === undefined) && this.goesOn()) {
+          const entry = this.next(true)?.id;
+          const go: Go = { at: Date.now(), entry, reloads: entry === this.reloads.entry ? this.reloads.n : 0 };
+          localStorage.setItem(GO_KEY, JSON.stringify(go));
+        } else localStorage.removeItem(GO_KEY);
       } catch {
         /* the list lives as long as the page */
       }
@@ -219,36 +290,75 @@ export class ImportQueue {
     for (const l of this.listeners) l();
   }
 
+  /** Whether a reloaded page should carry on with the list by itself. */
+  private goesOn(): boolean {
+    if (this.carryOn) return true;
+    if (this.active) return !this.stopping;
+    const why = this.hold?.reason;
+    if (why === "paused") return !this.entries.some((e) => e.state === "paused" && e.uploadId && pendingImport(e.uploadId)?.held);
+    return why === "room" || why === "offline" || why === "blocked";
+  }
+
   /** Take back the files left waiting by an earlier page. One tab at a time keeps its list. */
   restore(): Promise<void> {
     this.restored ??= new Promise<void>((resolve) => {
+      let late = false;
       const take = () => {
         this.persist = true;
+        const go = readGo();
         const back = readSaved().map((s): Entry => {
+          if (s.failed !== undefined) return { id: s.id, name: s.name, size: s.size, state: "failed", detail: s.failed || "Import audio impossible.", draft: false, settings: s.settings, audio: { kind: "stored", stored: s.stored } };
           const paused = Boolean(s.uploadId && pendingImport(s.uploadId));
           return { id: s.id, name: s.name, size: s.size, state: paused ? "paused" : "waiting", draft: false, ...(paused ? { uploadId: s.uploadId } : {}), settings: s.settings, audio: { kind: "stored", stored: s.stored } };
         });
         this.entries = [...back, ...this.entries];
-        if (back.length && !this.active) this.hold = { reason: "restored", message: RESTORED_MESSAGE };
+        if (back.some((e) => e.state !== "failed") && !this.active) {
+          const first = this.next()?.id;
+          const n = go && go.entry === first ? go.reloads + 1 : 1;
+          const held = back.some((e) => e.uploadId && pendingImport(e.uploadId)?.held);
+          if (go && !held && !late && n <= MAX_RELOADS) {
+            this.carryOn = true;
+            this.reloads = { entry: first, n };
+          } else this.hold = { reason: "restored", message: go && !held && !late ? RELOADED_MESSAGE : RESTORED_MESSAGE };
+        }
         this.emit();
         resolve();
       };
       if (typeof navigator === "undefined" || !navigator.locks) return take();
-      // The page being replaced may hold the lock a moment longer.
-      const stop = new AbortController();
-      const late = setTimeout(() => stop.abort(), readSaved().length ? 1_500 : 200);
-      navigator.locks
-        .request(LOCK, { signal: stop.signal }, () => {
-          clearTimeout(late);
-          take();
-          return new Promise<void>(() => undefined);
-        })
-        .catch(() => {
-          clearTimeout(late);
-          resolve();
-        });
+      // The page being replaced may hold the lock a moment longer. Another tab
+      // that keeps it hands the list over once it closes.
+      const timer = setTimeout(() => {
+        late = true;
+        resolve();
+      }, readSaved().length ? 1_500 : 200);
+      try {
+        navigator.locks
+          .request(LOCK, () => {
+            clearTimeout(timer);
+            take();
+            return new Promise<void>(() => undefined);
+          })
+          .catch(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+      } catch {
+        clearTimeout(timer);
+        resolve();
+      }
     });
     return this.restored;
+  }
+
+  /** The page is ready: carry on with a list that was running before the reload. */
+  goOn() {
+    if (!this.carryOn) return;
+    this.carryOn = false;
+    if (!this.hasWork()) return this.emit();
+    this.active = true;
+    this.hold = null;
+    this.emit();
+    void this.drive();
   }
 
   /** The page that runs the imports. Returns the function that detaches it. */
@@ -262,35 +372,21 @@ export class ImportQueue {
 
   /* ---------- Adding files ---------- */
 
-  private memoryUsed(): number {
-    return this.entries.reduce((n, e) => n + (e.audio?.kind === "parts" ? e.audio.memory : 0), 0);
-  }
-
-  private inMemory(parts: ClientChunkResult): Audio {
-    const memory = bytesOf(parts);
-    if (this.memoryUsed() + memory > QUEUE_MEMORY_BYTES) {
-      void dropSlices(parts.parts);
-      throw new Error("Pas assez d’espace libre sur cet appareil pour garder ce fichier en attente. Libérez de l’espace ou attendez la fin des autres imports, puis ajoutez-le de nouveau.");
-    }
-    return { kind: "parts", parts, memory };
-  }
-
-  private async fromFile(file: File, onProgress: ClientChunkProgress) {
+  private async fromFile(file: File, onProgress: ClientChunkProgress, hold: () => () => void) {
     if (file.size > UPLOAD_MAX_BYTES) throw new Error(`Fichier trop volumineux (max ${sizeCap(UPLOAD_MAX_BYTES)}).`);
     const meta = await attachSniffedMetaToPickedFile(file);
     const check = await validatePlaudAudioFile(meta);
     if (!check.ok) throw new Error(check.detail ? `${check.error} ${check.detail}` : check.error);
+    const skip = this.full && meta.size >= this.full.size && Date.now() - this.full.at < FULL_MS;
     try {
-      return { name: meta.name, audio: { kind: "stored", stored: await storeForLater(meta, meta.name, onProgress) } as Audio };
+      return { name: meta.name, audio: { kind: "stored", stored: await storeForLater(meta, meta.name, onProgress, Boolean(skip)) } as Audio };
     } catch (err) {
       if (!(err instanceof NoDeviceRoom)) throw err;
+      if (!skip) this.full = { size: Math.min(meta.size, this.full?.size ?? Infinity), at: Date.now() };
     }
-    // Other browsers keep reading the picked file itself.
-    if (!isAppleWebKit()) return { name: meta.name, audio: { kind: "file", file: meta } as Audio };
-    if (this.memoryUsed() + meta.size > QUEUE_MEMORY_BYTES && !/wav/i.test(meta.type)) {
-      throw new Error("Pas assez d’espace libre sur cet appareil pour garder ce fichier en attente. Libérez de l’espace ou attendez la fin des autres imports, puis ajoutez-le de nouveau.");
-    }
-    return { name: meta.name, audio: this.inMemory(await prepareClientWhisperParts(meta, meta.name, { onProgress })) };
+    // Without device storage the picked file itself waits, unread, and is
+    // prepared at its turn the way a file imported alone is.
+    return { name: meta.name, audio: { kind: "file", file: meta, release: hold() } as Audio };
   }
 
   private async fromParts(name: string, parts: ClientChunkResult) {
@@ -298,7 +394,8 @@ export class ImportQueue {
       return { name, audio: { kind: "stored", stored: await storePrepared(parts) } as Audio };
     } catch (err) {
       if (!(err instanceof NoDeviceRoom)) throw err;
-      return { name, audio: isAppleWebKit() ? this.inMemory(parts) : ({ kind: "parts", parts, memory: 0 } as Audio) };
+      // These slices are already prepared: keep them as they are.
+      return { name, audio: { kind: "parts", parts } as Audio };
     }
   }
 
@@ -308,11 +405,23 @@ export class ImportQueue {
     return e;
   }
 
-  /** Add picked files. Without settings they wait for `confirm`. Resolves once every file is copied. */
-  add(files: File[], settings: QueueSettings | null): Promise<void> {
+  /**
+   * Add picked files. Without settings they wait for `confirm`. Resolves once
+   * every file is copied. `release` is called when the picked files are no
+   * longer needed, which may be after their import.
+   */
+  add(files: File[], settings: QueueSettings | null, release: () => void = () => undefined): Promise<void> {
     this.tidy();
-    const added = files.map((f) => this.push(f.name, f.size, (p) => this.fromFile(f, p), settings));
-    return this.loaded(added);
+    const hold = holds(release);
+    const batch = hold();
+    const added = files.map((f) => this.push(f.name, f.size, (p) => this.fromFile(f, p, hold), settings));
+    return this.loaded(added).then(batch);
+  }
+
+
+  /** Bytes of files that wait in memory for lack of device storage. */
+  unstoredBytes(): number {
+    return this.entries.reduce((n, e) => n + (e.audio && e.audio.kind !== "stored" ? e.size : 0), 0);
   }
 
   /** Add a file whose slices are already prepared, ahead of those waiting. */
@@ -389,8 +498,11 @@ export class ImportQueue {
   private free(e: Entry) {
     const a = e.audio;
     e.audio = undefined;
-    if (a?.kind === "stored") void dropSpool(a.stored.spool);
-    else if (a?.kind === "parts") void dropSlices(a.parts.parts);
+    if (a?.kind === "stored") {
+      this.full = null;
+      void dropSpool(a.stored.spool);
+    } else if (a?.kind === "parts") void dropSlices(a.parts.parts);
+    else a?.release?.();
   }
 
   private async open(e: Entry): Promise<ClientChunkResult | null> {
@@ -398,7 +510,30 @@ export class ImportQueue {
     if (!a) return null;
     if (a.kind === "stored") return loadStored(a.stored);
     if (a.kind === "parts") return a.parts;
-    return prepareClientWhisperParts(a.file, a.file.name);
+    const readable = await a.file.slice(0, 16).arrayBuffer().then((b) => b.byteLength > 0, () => false);
+    if (!readable) {
+      this.free(e);
+      throw new Error(LOST_FILE);
+    }
+    let shown = 0;
+    const parts = await prepareClientWhisperParts(a.file, a.file.name, {
+      retained: true,
+      onProgress: ({ index, total }) => {
+        if (Date.now() - shown < 400) return;
+        shown = Date.now();
+        e.detail = `${Math.round((index / Math.max(1, total)) * 100)} %`;
+        this.emit(false);
+      },
+    });
+    e.detail = undefined;
+    // Room on the device came back meanwhile: keep that copy from now on.
+    const spool = spoolOf(parts.parts);
+    if (spool) {
+      e.audio = { kind: "stored", stored: { ...(parts.streamed ? { streamed: true } : {}), uploadName: parts.uploadName, uploadMime: parts.uploadMime, size: parts.parts.reduce((n, p) => n + p.size, 0), spool } };
+      a.release?.();
+      this.emit();
+    }
+    return parts;
   }
 
   /* ---------- Choices of the user ---------- */
@@ -412,8 +547,8 @@ export class ImportQueue {
     this.start();
   }
 
-  cancelDrafts() {
-    this.drop(this.entries.filter((e) => e.draft));
+  cancelDrafts(keep: string[] = []) {
+    this.drop(this.entries.filter((e) => e.draft && !keep.includes(e.id)));
   }
 
   private drop(list: Entry[]) {
@@ -428,6 +563,7 @@ export class ImportQueue {
       this.active = false;
       this.stopping = false;
       this.unsaved = null;
+      this.carryOn = false;
     }
     this.emit();
     this.settle();
@@ -456,6 +592,8 @@ export class ImportQueue {
 
   start() {
     this.clearTimer();
+    this.carryOn = false;
+    this.reloads = { n: 0 };
     this.failures = 0;
     this.hold = null;
     this.stopping = false;
@@ -468,7 +606,7 @@ export class ImportQueue {
   stop() {
     if (this.driving) {
       this.stopping = true;
-      this.emit(false);
+      this.emit();
     } else this.pause({ reason: "user", message: STOPPED_MESSAGE });
   }
 
@@ -479,8 +617,20 @@ export class ImportQueue {
 
   /** Something that held the list may be over: the connection or the session is back. */
   wake() {
-    if (this.hold?.reason === "offline" || this.hold?.reason === "room") this.start();
+    const why = this.hold?.reason;
+    if (why === "offline" || why === "room" || why === "blocked" || (why === "paused" && this.goesOn())) this.start();
     else void this.drive();
+  }
+
+  /** Carry on with an interrupted import of this list, then with the files after it. */
+  resume(uploadId: string, auto = false): boolean {
+    if (!this.owns(uploadId)) return false;
+    if (this.entries.some((e) => e.uploadId === uploadId && e.state === "running")) return true;
+    if (auto && (this.hold?.reason === "user" || this.hold?.reason === "failures" || this.hold?.reason === "unsaved")) return true;
+    if (this.carryOn) this.goOn();
+    else if (auto && this.hold?.reason === "restored" && this.hold.message === RELOADED_MESSAGE) return true;
+    else this.start();
+    return true;
   }
 
   private clearTimer() {
@@ -504,33 +654,6 @@ export class ImportQueue {
   }
 
   /* ---------- Importing ---------- */
-
-  /** Slices of an interrupted import of this list. */
-  async slicesFor(uploadId: string): Promise<File[] | null> {
-    const e = this.entries.find((x) => x.uploadId === uploadId && x.state === "paused");
-    return e ? ((await this.open(e).catch(() => null))?.parts ?? null) : null;
-  }
-
-  /** An interrupted import of this list was carried on, or given up, outside the list. */
-  settled(uploadId: string, outcome: QueueOutcome | null) {
-    const e = this.entries.find((x) => x.uploadId === uploadId && x.state === "paused");
-    if (!e) return;
-    if (!outcome) {
-      this.free(e);
-      this.entries = this.entries.filter((x) => x !== e);
-      this.emit();
-      if (this.hold?.reason === "paused" || this.hold?.reason === "restored") this.start();
-      return;
-    }
-    const wanted = this.active || this.hold?.reason === "paused" || this.hold?.reason === "restored";
-    if (wanted) {
-      this.active = true;
-      this.hold = null;
-    }
-    this.apply(e, outcome);
-    this.emit();
-    void this.drive();
-  }
 
   private apply(e: Entry, o: QueueOutcome) {
     e.detail = undefined;
@@ -569,8 +692,8 @@ export class ImportQueue {
     }
   }
 
-  private next(): Entry | undefined {
-    return this.entries.find((e) => e.state === "paused") ?? this.entries.find((e) => !e.draft && (e.state === "waiting" || e.state === "loading"));
+  private next(current = false): Entry | undefined {
+    return (current ? this.entries.find((e) => e.state === "running") : undefined) ?? this.entries.find((e) => e.state === "paused") ?? this.entries.find((e) => !e.draft && (e.state === "waiting" || e.state === "loading"));
   }
 
   /** Import waiting files one after another. */
@@ -602,7 +725,7 @@ export class ImportQueue {
         let gateway: ClientChunkResult | null = null;
         let o: QueueOutcome;
         try {
-          gateway = await this.open(e);
+          gateway = resume ? await this.open(e).catch(() => null) : await this.open(e);
           if (resume) o = await runner.resume(resume, gateway);
           else if (!gateway) {
             e.audio = undefined;
@@ -623,6 +746,7 @@ export class ImportQueue {
           o = resume ? { kind: "paused", uploadId: resume, message: textOf(err, "Reprise impossible.") } : { kind: "failed", message: textOf(err, "Diarisation impossible.") };
         }
         if (gateway) closeSlices(gateway.parts);
+        this.reloads = { n: 0 };
         this.apply(e, o);
         if (this.stopping && this.active) this.pause({ reason: "user", message: STOPPED_MESSAGE });
         this.emit();
