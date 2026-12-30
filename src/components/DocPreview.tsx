@@ -1,84 +1,82 @@
 "use client";
 
 import type { ReactNode } from "react";
+import { renderInline } from "./NotesView";
 
 /** Lightweight Markdown → readable “Word-like” preview (step 4). */
 
-function renderInline(text: string): ReactNode[] {
-  const parts: ReactNode[] = [];
-  const re = /\*\*([^*]+)\*\*|\*([^*]+)\*/g;
-  let last = 0;
-  let m: RegExpExecArray | null;
-  let key = 0;
-  while ((m = re.exec(text))) {
-    if (m.index > last) parts.push(text.slice(last, m.index));
-    if (m[1]) parts.push(<strong key={key++}>{m[1]}</strong>);
-    else if (m[2]) parts.push(<em key={key++}>{m[2]}</em>);
-    last = m.index + m[0].length;
-  }
-  if (last < text.length) parts.push(text.slice(last));
-  return parts;
-}
+type Item = { text: string; depth: number };
 
 export function DocPreview({ markdown }: { markdown: string }) {
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
   const nodes: ReactNode[] = [];
-  let listBuf: string[] = [];
+  let listBuf: Item[] = [];
+  let ordered = false;
+  let start = 1;
   let key = 0;
 
   const flushList = () => {
     if (!listBuf.length) return;
+    const items = listBuf.map((item, i) => (
+      <li key={i} className={item.depth ? "doc-preview-sub" : undefined}>
+        {renderInline(item.text)}
+      </li>
+    ));
     nodes.push(
-      <ul key={key++} className="doc-preview-ul">
-        {listBuf.map((item, i) => (
-          <li key={i}>{renderInline(item)}</li>
-        ))}
-      </ul>,
+      ordered ? (
+        <ol key={key++} className="doc-preview-ul" start={start}>
+          {items}
+        </ol>
+      ) : (
+        <ul key={key++} className="doc-preview-ul">
+          {items}
+        </ul>
+      ),
     );
     listBuf = [];
   };
 
   for (const raw of lines) {
-    const line = raw.trimEnd();
-    if (!line.trim()) {
+    const line = raw.trim();
+    if (!line) {
       flushList();
       continue;
     }
-    if (/^###\s+/.test(line)) {
+    const h = line.match(/^(#{1,6})\s+(.+)$/);
+    if (h) {
       flushList();
-      nodes.push(
-        <h3 key={key++} className="doc-preview-h3">
-          {line.replace(/^###\s+/, "")}
-        </h3>,
-      );
+      const level = h[1]!.length;
+      const body = renderInline(h[2]!);
+      if (level === 1) {
+        nodes.push(<h1 key={key++} className="doc-preview-h1">{body}</h1>);
+      } else if (level === 2) {
+        nodes.push(<h2 key={key++} className="doc-preview-h2">{body}</h2>);
+      } else {
+        nodes.push(<h3 key={key++} className="doc-preview-h3">{body}</h3>);
+      }
       continue;
     }
-    if (/^##\s+/.test(line)) {
+    if (/^([-*_])(?:\s*\1){2,}$/.test(line)) {
       flushList();
-      nodes.push(
-        <h2 key={key++} className="doc-preview-h2">
-          {line.replace(/^##\s+/, "")}
-        </h2>,
-      );
+      nodes.push(<hr key={key++} className="doc-preview-hr" />);
       continue;
     }
-    if (/^#\s+/.test(line)) {
-      flushList();
-      nodes.push(
-        <h1 key={key++} className="doc-preview-h1">
-          {line.replace(/^#\s+/, "")}
-        </h1>,
-      );
-      continue;
-    }
-    if (/^[-*•]\s+/.test(line) || /^\d+\.\s+/.test(line)) {
-      listBuf.push(line.replace(/^([-*•]\s+|\d+\.\s+)/, "").trim());
+    const item = line.match(/^([-*•+]|\d+\.)\s+(.+)$/);
+    if (item) {
+      const depth = /^\s{2,}|^\t/.test(raw) ? 1 : 0;
+      const isOrdered = /\d/.test(item[1]!);
+      if (!depth && listBuf.length && isOrdered !== ordered) flushList();
+      if (!listBuf.length) {
+        ordered = isOrdered;
+        start = isOrdered ? parseInt(item[1]!, 10) : 1;
+      }
+      listBuf.push({ text: item[2]!.trim(), depth });
       continue;
     }
     flushList();
     nodes.push(
       <p key={key++} className="doc-preview-p">
-        {renderInline(line)}
+        {renderInline(line.replace(/^>\s?/, ""))}
       </p>,
     );
   }

@@ -2,13 +2,16 @@
 
 import type { DiarizationSpeaker } from "../lib/diarization-types";
 
+/** Same hue order as Interlocuteurs, lightened for reading on dark green. */
 const SPEAKER_COLORS = [
-  "#c46b3a",
-  "#7db88a",
-  "#d4a25a",
-  "#6a9bb8",
-  "#b87d9a",
-  "#9a8f6a",
+  "#f09a68",
+  "#8fd3a0",
+  "#f0c674",
+  "#86c1e6",
+  "#e3a1c4",
+  "#b9adf0",
+  "#7fd6cf",
+  "#f28f8f",
 ];
 
 export function speakerColor(index: number): string {

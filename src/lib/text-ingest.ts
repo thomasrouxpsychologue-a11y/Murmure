@@ -105,6 +105,21 @@ export function ingestInterlocuteursPayload(
   };
 }
 
+/** Pasted text, or the narration JSON that Interlocuteurs copies to the clipboard. */
+export function ingestPastedText(raw: string): IngestedText {
+  if (/^\s*\{/.test(raw)) {
+    let json: unknown = null;
+    try {
+      json = JSON.parse(raw);
+    } catch {
+      json = null;
+    }
+    const handoff = parseInterlocuteursHandoff(json);
+    if (handoff) return ingestInterlocuteursPayload(handoff);
+  }
+  return ingestPlainOrMarkdown(raw, { preferAsDiarization: true });
+}
+
 export async function ingestTextFile(file: File): Promise<IngestedText> {
   if (!file.size) {
     throw new Error("Fichier vide.");

@@ -9,7 +9,7 @@ Application web (téléphone + ordinateur) pour **résumer** une diarisation **t
 | App | Rôle | Surfaces |
 |-----|------|----------|
 | **Interlocuteurs** | Diarisation Plaud → texte | `/mobile`, `/desktop` |
-| **Murmure** | Résumé / compte rendu | `/mobile`, `/desktop` |
+| **Murmure** | Résumé / compte rendu | `/mobile`, `/ipad`, `/desktop` |
 
 ## Chaîne produit
 
@@ -20,6 +20,8 @@ Application web (téléphone + ordinateur) pour **résumer** une diarisation **t
 
 - Recevoir une narration depuis Interlocuteurs (handoff / presse-papiers / JSON Compte)
 - Importer un fichier texte (`.md`, `.txt`) ou coller une diarisation
+- Lire les notes mises en forme (titres, locuteurs en couleur, paragraphes), texte intégral ; « Modifier le texte » ouvre l’éditeur
+- `/ipad` : confort tactile, une colonne en portrait, plan à côté des notes en paysage
 - Choisir un plan de compte rendu (séance / réunion / dipôle), rédiger, valider dans le journal
 - Persistance IndexedDB (v1 — pas de sync multi-appareil)
 - Export JSON local, export .docx / .md
@@ -35,7 +37,9 @@ npm install
 npm run dev
 ```
 
-Ouvrir [http://127.0.0.1:3000](http://127.0.0.1:3000) → choisir Téléphone ou Ordinateur.
+Ouvrir [http://127.0.0.1:3000](http://127.0.0.1:3000) → choisir Téléphone, iPad ou Ordinateur.
+
+Tests de la mise en forme : `npm test` (Node 22.18+).
 
 Sans `OPENAI_API_KEY`, l’app fonctionne en mode démo (squelettes Markdown).
 
@@ -49,9 +53,9 @@ Interlocuteurs en local : `cd apps/interlocuteurs && npm run dev` → port 3010.
 
 ## Structure
 
-- `src/app` — Murmure (pages `/`, `/mobile`, `/desktop` + API report / diarize texte / status / summarize)
+- `src/app` — Murmure (pages `/`, `/mobile`, `/ipad`, `/desktop` + API report / diarize texte / status / summarize)
 - `src/components` — UI (chooser, import texte, journal, détail)
-- `src/lib` — IndexedDB, OpenAI texte, templates CR, ingest texte
+- `src/lib` — IndexedDB, OpenAI texte, templates CR, ingest texte, mise en forme des notes (`notes-format.ts`)
 - `apps/interlocuteurs` — diarisation audio dédiée
 - `cursor/identity.ts` — identité viewer (apps privées / équipe)
 
