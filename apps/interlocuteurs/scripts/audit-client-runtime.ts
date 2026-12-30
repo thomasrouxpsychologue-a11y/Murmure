@@ -606,9 +606,7 @@ async function main() {
     assert.deepEqual([...session.peaks], [1, 2, 3, 4]);
     const piece = await session.cut(0, 5000, "original", () => undefined);
     assert.ok(Buffer.from(await piece.blob.arrayBuffer()).equals(source));
-    assert.equal(got.size, 2);
-    for (const list of got.values()) assert.ok(Buffer.concat(list).equals(source));
-
+    const cutFetch = globalThis.fetch;
     // A large piece is fetched while it is cut, and the server is told what arrived.
     let freed = 0;
     globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
@@ -628,8 +626,11 @@ async function main() {
     const streamedPiece = await session.cut(0, 5000, "wav", () => undefined);
     assert.equal(freed, 600_000);
     assert.ok(Buffer.from(await streamedPiece.blob.arrayBuffer()).equals(source));
+    globalThis.fetch = cutFetch;
+    assert.equal(got.size, 2);
+    for (const list of got.values()) assert.ok(Buffer.concat(list).equals(source));
     globalThis.fetch = realFetch;
-    console.log("ok decoupe cut points, time parsing, slices, re-upload and streamed exports");
+    console.log("ok decoupe cut points, time parsing, slices and re-upload");
   }
 }
 
