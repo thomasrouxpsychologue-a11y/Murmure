@@ -663,7 +663,7 @@ textarea {
 }
 
 .paused-import {
-  margin-top: 0.85rem;
+  margin: 0.85rem 0;
   display: flex;
   flex-direction: column;
   align-items: flex-start;

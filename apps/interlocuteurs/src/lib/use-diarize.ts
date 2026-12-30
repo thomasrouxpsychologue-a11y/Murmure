@@ -360,7 +360,7 @@ export function useDiarize(
     }
     const message = err instanceof Error ? err.message : "";
     const tag = message.match(FAILURE_TAG)?.[0] ?? "";
-    setStatusMsg(canResume(err) === "manual" ? `${message.slice(0, message.length - tag.length)} La progression est gardée.${tag}` : `${PAUSED}${tag}`);
+    setStatusMsg(canResume(err) === "manual" ? message : `${PAUSED}${tag}`);
   }, []);
 
   /** Carry on with an unfinished import, whose lock this tab holds. */
