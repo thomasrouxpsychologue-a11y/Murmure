@@ -327,7 +327,7 @@ async function main() {
     assert.ok(wpart.json.lengthSec > SEGMENT_SECONDS - 5 && wpart.json.lengthSec <= SEGMENT_SECONDS + 0.01);
     await call({ ...wb, phase: "done" });
     const { MAX_AUDIO_SECONDS, STAGE_SLICE_LIMIT, MIN_UPLOAD_BYTES } = await import("../src/lib/audio-limits");
-    assert.ok(MAX_AUDIO_SECONDS * 40_000 < STAGE_TOTAL_BYTES, "the longest recording fits at 320 kbit/s");
+    assert.ok(MAX_AUDIO_SECONDS * 8_200 < STAGE_TOTAL_BYTES && 4 * 3600 * 16_000 < STAGE_TOTAL_BYTES, "the longest recording fits as prepared audio, and 4 h at 128 kbit/s");
     assert.ok(STAGE_SLICE_LIMIT * MIN_UPLOAD_BYTES >= STAGE_TOTAL_BYTES);
     console.log("ok long WAV uploaded as ADPCM and read in place");
 
@@ -665,6 +665,7 @@ async function main() {
   }
 
   await (await import("./audit-decoupe-server")).auditDecoupeServer();
+  await (await import("./audit-storage-server")).auditStorageServer();
 
   // A published host without a database fails fast and says why.
   const savedUrl = process.env.DATABASE_URL;

@@ -9,7 +9,7 @@ import { CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES, MAX_AUDIO_SECONDS } from "../sr
 import { planFor } from "../src/lib/cut-ffmpeg";
 import { CUT_DESKTOP_EXPORT_BYTES, CUT_MAX_OUTPUT_BYTES, CUT_MOBILE_EXPORT_BYTES, CUT_READ_BYTES, decodeFrame, type CutProgress, type CutSourceInfo } from "../src/lib/cut-plan";
 import { bundledFfmpegPath } from "../src/lib/ffmpeg-normalize";
-import { setWholeCopyLimit } from "../src/lib/staged-source";
+import { setStagedFallback, setWholeCopyLimit } from "../src/lib/staged-source";
 
 const ff = bundledFfmpegPath();
 
@@ -18,6 +18,7 @@ export async function auditDecoupeServer() {
   const store = await import("../src/lib/cut-store");
   const { stageAudioChunk, readStagedAudio, clearStagedAudio } = await import("../src/lib/server-mp3-pipeline");
   const { startBudget } = await import("../src/lib/request-budget");
+  const { sql } = await import("../src/lib/db");
 
   const call = async (fields: Record<string, string | number>, audio?: Uint8Array) => {
     const form = new FormData();
@@ -63,6 +64,39 @@ export async function auditDecoupeServer() {
     const data = Buffer.concat(parts);
     assert.equal(data.length, r.json.size);
     return { ...r.json, bytes: Buffer.concat([Buffer.from(r.json.header ?? "", "base64"), data]) };
+  };
+
+  /** A piece fetched while it is cut; returns the most output the database held. */
+  const streamed = async (uploadId: string, startMs: number, endMs: number, format: string) => {
+    const base = { uploadId, cutId: `piece_${Date.now()}_${n++}` };
+    const fields = { ...base, phase: "cut", startMs, endMs, format, careful: 1, stream: 1 };
+    const parts: Buffer[] = [];
+    let have = 0;
+    let most = 0;
+    let rounds = 0;
+    for (let step = 0; ; rounds++) {
+      const r = await call({ ...fields, step, have });
+      assert.equal(r.status, 200, JSON.stringify(r.json));
+      assert.ok(r.json.ready !== undefined && !r.body.length, "streamed");
+      const [held] = await sql<{ n: string }>(`select coalesce(sum(octet_length(bytes)), 0)::bigint as n from audio_stage_parts where upload_id = $1 and chunk_index >= 200000`, [uploadId]);
+      most = Math.max(most, Number(held!.n));
+      if (!r.json.done && rounds === 0) {
+        const again = await call({ ...fields, step, have });
+        assert.equal(again.json.ready, r.json.ready, "a retried step is idempotent");
+      }
+      while (have < r.json.ready) {
+        const more = await call({ ...base, phase: "read", offset: have });
+        assert.equal(more.status, 200);
+        parts.push(more.body);
+        have += more.body.length;
+      }
+      if (r.json.done) {
+        assert.equal(have, r.json.size);
+        if (rounds) assert.equal((await call({ ...base, phase: "read", offset: 0 })).json.code, "restart");
+        return { bytes: Buffer.concat([Buffer.from(r.json.header ?? "", "base64"), ...parts]), most, rounds, ext: r.json.ext };
+      }
+      step = r.json.step;
+    }
   };
 
   const dir = mkdtempSync(join(tmpdir(), "audit-decoupe-"));
@@ -203,6 +237,49 @@ export async function auditDecoupeServer() {
     } finally {
       setWholeCopyLimit(undefined);
       store.setOnePassBytes(undefined);
+    }
+
+    // Large exports pass through the database a stretch at a time.
+    {
+      const g = await open(make("st.mp3", ["-b:a", "64k"], 400), "st.mp3");
+      const whole = await cut(g.uploadId, 10_000, 390_000, "wav", 1);
+      const copied = await cut(g.uploadId, 10_000, 390_000, "original", 1);
+      store.setStreamBytes(1024 * 1024);
+      try {
+        const w = await streamed(g.uploadId, 10_000, 390_000, "wav");
+        assert.ok(w.rounds > 2 && w.most < whole.size / 2, `held ${w.most} of ${whole.size}`);
+        assert.ok(w.bytes.equals(whole.bytes), "same WAV when streamed");
+        const c = await streamed(g.uploadId, 10_000, 390_000, "original");
+        assert.ok(c.rounds > 0 && c.bytes.equals(copied.bytes), "same copy when streamed");
+      } finally {
+        store.setStreamBytes(undefined);
+      }
+      await call({ phase: "done", uploadId: g.uploadId });
+      console.log("ok decoupe streamed exports");
+    }
+
+    // The same without a loopback server.
+    setWholeCopyLimit(0);
+    setStagedFallback(true);
+    try {
+      for (const [name, args, ext] of [["nf.mp3", ["-b:a", "32k"], "mp3"], ["nf.m4a", ["-c:a", "aac", "-b:a", "32k"], "m4a"]] as const) {
+        const g = await open(make(name, [...args], 400), name);
+        assert.equal(g.r.status, 200, `${name} ${JSON.stringify(g.r.json)}`);
+        near(g.info.durationMs / 1000, 400, 0.5, name);
+        const pk = (await call({ phase: "peaks", uploadId: g.uploadId, offset: 0 })).body;
+        assert.ok(pk[350 * g.info.peaksPerSec]! > 2 * pk[100 * g.info.peaksPerSec]!, `${name} waveform`);
+        near(seconds((await cut(g.uploadId, 300_000, 320_000, "original")).bytes, ext), 20, 0.3, `${name} from a temporary file`);
+        near(seconds((await cut(g.uploadId, 300_000, g.info.durationMs, "wav")).bytes, "wav"), g.info.durationMs / 1000 - 300, 0.1, `${name} wav`);
+        near(seconds((await call({ phase: "preview", uploadId: g.uploadId, startMs: 320_000 })).body, "mp3"), 36, 0.2, `${name} preview`);
+        await call({ phase: "done", uploadId: g.uploadId });
+      }
+      setStagedFallback(true, 1000);
+      const tight = await open(readFileSync(join(dir, "nf.m4a")), "nf.m4a");
+      assert.equal(tight.r.json.code, "no_disk");
+      console.log("ok decoupe large files without a loopback server");
+    } finally {
+      setStagedFallback(false);
+      setWholeCopyLimit(undefined);
     }
 
     // A FLAC header announcing more than the limit is refused before decoding.

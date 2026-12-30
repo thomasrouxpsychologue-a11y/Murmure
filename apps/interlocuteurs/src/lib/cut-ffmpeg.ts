@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { CUT_MAX_OUTPUT_BYTES, type CutTarget } from "./cut-plan";
 import { DiarizeError } from "./diarize-error";
 import { resolveFfmpegBin } from "./ffmpeg-normalize";
-import { isStagedInput, MEDIA_DEMUXERS, stagedEnv, stagedInputArgs } from "./staged-source";
+import { isStagedInput, MEDIA_DEMUXERS, stagedEnv, stagedInput } from "./staged-source";
 
 export const PEAK_RATE = 8000;
 
@@ -63,7 +63,7 @@ async function run(args: string[], timeoutMs: number, sink?: (c: Buffer) => void
   });
 }
 
-const input = (path: string, seekSec = 0, decode = false) => isStagedInput(path) ? stagedInputArgs(path, seekSec, decode) : [
+const input = async (path: string, seekSec = 0, decode = false, lenSec = 0) => isStagedInput(path) ? stagedInput(path, seekSec, lenSec, decode) : [
   "-protocol_whitelist",
   "file",
   "-format_whitelist",
@@ -108,7 +108,7 @@ export function parseProbe(stderr: string): Probe | null {
 }
 
 export async function probeFile(path: string, timeoutMs: number): Promise<Probe> {
-  const { stderr } = await run(input(path), timeoutMs, undefined, "info");
+  const { stderr } = await run(await input(path), timeoutMs, undefined, "info");
   const p = parseProbe(stderr);
   if (!p || !(p.rate > 0)) throw unreadable();
   return p;
@@ -127,7 +127,7 @@ export async function decodePcm(
 ): Promise<void> {
   const fmt = codec.replace("pcm_", "");
   const { code, stderr } = await run(
-    [...input(path, startSec, true), ...AUDIO_ONLY, "-t", lenSec.toFixed(5), "-ac", String(channels), "-ar", String(rate), "-c:a", codec, "-f", fmt, "pipe:1"],
+    [...(await input(path, startSec, true, lenSec)), ...AUDIO_ONLY, "-t", lenSec.toFixed(5), "-ac", String(channels), "-ar", String(rate), "-c:a", codec, "-f", fmt, "pipe:1"],
     timeoutMs,
     sink,
   );
@@ -410,9 +410,9 @@ export async function cutWhole(
       // Seeking after the input trims on the nearest frame; a short lead-in keeps it quick.
       const pre = Math.max(0, startSec - 3);
       const post = startSec - pre;
-      args = [...input(path, pre), ...(post > 0 ? ["-ss", post.toFixed(4)] : []), ...len, ...AUDIO_ONLY, "-c:a", "copy"];
+      args = [...(await input(path, pre, false, toEnd ? Infinity : lenSec + post)), ...(post > 0 ? ["-ss", post.toFixed(4)] : []), ...len, ...AUDIO_ONLY, "-c:a", "copy"];
     } else {
-      args = [...input(path, startSec, true), ...len, ...AUDIO_ONLY, "-c:a", plan.codec, ...(plan.codec === "flac" ? ["-compression_level", "2"] : [])];
+      args = [...(await input(path, startSec, true, toEnd ? Infinity : lenSec)), ...len, ...AUDIO_ONLY, "-c:a", plan.codec, ...(plan.codec === "flac" ? ["-compression_level", "2"] : [])];
     }
     const fast = plan.mux === "ipod" || plan.mux === "mp4" ? ["-movflags", "+faststart"] : [];
     // Bit-exact output, so another instance rebuilding the same piece gets the same bytes.
@@ -465,7 +465,7 @@ export async function copyFrames(
   const chunks: Buffer[] = [];
   const { code, stderr } = await run(
     [
-      ...input(path, pre),
+      ...(await input(path, pre, false, toEnd ? Infinity : lenSec + post)),
       ...(post > 0 ? ["-ss", post.toFixed(4)] : []),
       ...(toEnd ? [] : ["-t", lenSec.toFixed(4)]),
       ...AUDIO_ONLY,
@@ -503,7 +503,7 @@ export async function encodeMp3(
   const chunks: Buffer[] = [];
   const { code, stderr } = await run(
     [
-      ...input(path, startSec, true),
+      ...(await input(path, startSec, true, lenSec)),
       ...AUDIO_ONLY,
       "-t", lenSec.toFixed(5),
       "-ac", String(plan.channels),

@@ -3,7 +3,7 @@ import { requireIdentity } from "../../../../cursor/identity";
 import { canSplitWindow } from "../../../lib/adaptive-parts";
 import { CHUNK_OVERLAP_SECONDS, PCM_BYTES_PER_SEC, PCM_RATE } from "../../../lib/audio-limits";
 import type { RawDiarizedSegment } from "../../../lib/diarization-types";
-import { DiarizeError, isQuotaError } from "../../../lib/diarize-error";
+import { DiarizeError, isQuotaError, isStorageFull } from "../../../lib/diarize-error";
 import {
   hasOpenAiKey,
   rateLimit,
@@ -24,6 +24,7 @@ import {
   claimSpeakerRef,
   clearStagedAudio,
   findPreparedJob,
+  freeAfterFull,
   pcmToFile,
   readCachedResult,
   readPartPcm,
@@ -45,7 +46,7 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 /** Route-level mirrors of the pipeline caps. */
-const MAX_AUDIO_PARTS = 32768;
+const MAX_AUDIO_PARTS = 4096;
 const MAX_STAGE_PART_BYTES = 512 * 1024;
 const MAX_SUB_SPLIT = 4;
 /** Below this, too little of the budget is left to start transcribing. */
@@ -457,6 +458,7 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
       try {
         return await handleRefs(form, viewerSub, uploadId, budget);
       } catch (err) {
+        await freeAfterFull(viewerSub, uploadId, err);
         return failure(err, "phase=refs");
       }
     }
@@ -468,6 +470,7 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
       try {
         return await handlePart(form, viewerSub, uploadId, engine, budget);
       } catch (err) {
+        await freeAfterFull(viewerSub, uploadId, err);
         return failure(err, "phase=part");
       }
     }
@@ -523,11 +526,12 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
 
       const step = int(form, "prepareStep", 0);
       if (!(step >= 0)) return jsonError("Étape de préparation invalide.", 400);
-      const job = await prepareStep({ sub: viewerSub, uploadId, step, filename: originalName || undefined });
+      const job = await prepareStep({ sub: viewerSub, uploadId, step, filename: originalName || undefined, canWait: str(form, "wait") === "1" });
       if ("prepared" in job) return json({ ok: true, phase: "run", uploadId, ...job });
       return json({ ok: true, prepared: true, phase: "run", ...job });
     } catch (err) {
-      if (err instanceof DiarizeError && !err.retryable && !err.code?.startsWith("missing:")) {
+      if (isStorageFull(err)) await freeAfterFull(viewerSub, uploadId, err);
+      else if (err instanceof DiarizeError && !err.retryable && !err.code?.startsWith("missing:")) {
         await clearStagedAudio(viewerSub, uploadId);
       }
       return failure(err, `phase=${phase}`);

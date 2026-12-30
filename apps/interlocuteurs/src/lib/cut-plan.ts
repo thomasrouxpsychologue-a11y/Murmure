@@ -10,8 +10,13 @@ export const LIST_PAGE = 200;
 export const CUT_READ_BYTES = 192 * 1024;
 /** Smallest download response after the gateway refused larger ones. */
 export const CUT_MIN_READ_BYTES = 48 * 1024;
-/** Largest exported piece, well inside the 4 GiB that WAV and ZIP headers can describe. */
+/**
+ * Largest exported piece, well inside the 4 GiB that WAV and ZIP headers can
+ * describe. Large pieces pass through the database a stretch at a time.
+ */
 export const CUT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024 * 1024;
+/** Most of one exported piece held in the database at once. */
+export const CUT_HELD_BYTES = 160 * 1024 * 1024;
 /**
  * Exported audio a phone or tablet holds in memory at once. iOS closes a tab
  * that uses too much, and a download may briefly hold the export twice.
@@ -190,4 +195,6 @@ export type CutProgress = {
   wait?: boolean;
   /** The server is indexing a long file and made progress. */
   indexing?: boolean;
+  /** Bytes ready to fetch while the piece is still being cut; fetched bytes are then freed. */
+  ready?: number;
 };

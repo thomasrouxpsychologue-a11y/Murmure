@@ -15,12 +15,21 @@ export const CHUNK_RETRY_BYTES = 96 * 1024;
 export const MIN_UPLOAD_BYTES = 64 * 1024;
 
 /**
- * Max bytes staged on the server for one import: 12 h of 320 kbit/s MP3 is
- * about 1.6 GiB. Staged audio lives in the database, so the bound stays finite.
+ * Capacity assumed for the hosted database, which also keeps the history.
+ * The host publishes no figure; 1 GiB is the smallest allowance of the
+ * managed Postgres its setup points to. A smaller limit reported by the
+ * database itself takes precedence (stage-budget.ts).
  */
-export const STAGE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
+export const DATABASE_ASSUMED_BYTES = 1024 * 1024 * 1024;
+/** Temporary audio held at once by all imports, cutting sessions and exports together. */
+export const STAGING_BUDGET_BYTES = 512 * 1024 * 1024;
+/**
+ * Max bytes staged on the server for one import. A file of this size and the
+ * audio prepared from it for MAX_AUDIO_SECONDS fit STAGING_BUDGET_BYTES together.
+ */
+export const STAGE_TOTAL_BYTES = 256 * 1024 * 1024;
 /** Enough slices to carry STAGE_TOTAL_BYTES at MIN_UPLOAD_BYTES. */
-export const STAGE_SLICE_LIMIT = STAGE_TOTAL_BYTES / MIN_UPLOAD_BYTES; // 32768
+export const STAGE_SLICE_LIMIT = STAGE_TOTAL_BYTES / MIN_UPLOAD_BYTES; // 4096
 /**
  * Up to this size a file is copied whole: into memory in the browser and onto
  * the server's temporary disk. Larger files are read slice by slice.
@@ -45,10 +54,11 @@ export const SEGMENT_SECONDS = 45;
 /** Overlap between consecutive parts (seconds). */
 export const CHUNK_OVERLAP_SECONDS = 2;
 /**
- * Longest recording accepted for one import. The open page drives the whole
- * import and holds its results, about 10 min of work per hour of audio.
+ * Longest recording accepted for one import. Its prepared audio takes about
+ * 28 MiB per hour of STAGING_BUDGET_BYTES, and the open page drives the whole
+ * import, about 10 min of work per hour of audio.
  */
-export const MAX_AUDIO_SECONDS = 12 * 60 * 60;
+export const MAX_AUDIO_SECONDS = 6 * 60 * 60;
 /** Recordings up to this length keep the preparation and assembly tuned for sessions. */
 export const SESSION_AUDIO_SECONDS = 2 * 60 * 60;
 /** Encoders pad the end of a file; a recording of exactly the limit stays accepted. */

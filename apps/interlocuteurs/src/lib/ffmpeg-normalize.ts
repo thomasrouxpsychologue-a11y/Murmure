@@ -14,7 +14,7 @@ import { promisify } from "node:util";
 import { extensionFromName, sniffAudioExt } from "./audio-file";
 import { MAX_AUDIO_SECONDS, MAX_AUDIO_TOLERANCE_SECONDS, PCM_BYTES_PER_SEC, PCM_RATE } from "./audio-limits";
 import { DiarizeError } from "./diarize-error";
-import { isStagedInput, stagedEnv, stagedInputArgs } from "./staged-source";
+import { isStagedInput, setLoopbackCheck, stagedEnv, stagedInput } from "./staged-source";
 import { canReduceWav, parseWavInfo, Pcm16kReducer, wavPcm, wrapPcm16k } from "./wav-split";
 
 const execFileAsync = promisify(execFile);
@@ -275,9 +275,25 @@ export async function decodeFileWindow(
   const output = [...OUTPUT_ARGS];
   output[output.indexOf("-t") + 1] = lengthSec.toFixed(4);
   const seek = startSec > 0 ? ["-ss", startSec.toFixed(4)] : [];
-  const input = isStagedInput(path) ? stagedInputArgs(path, startSec, true) : ["-protocol_whitelist", "file,pipe", ...seek, "-i", path];
+  const input = isStagedInput(path) ? await stagedInput(path, startSec, lengthSec, true) : ["-protocol_whitelist", "file,pipe", ...seek, "-i", path];
   return runFfmpeg(bin, [...input, ...output], null, sink);
 }
+
+setLoopbackCheck(async (url, ms) => {
+  const bin = await resolveFfmpegBin();
+  if (!bin) return false;
+  try {
+    const { stdout } = await execFileAsync(bin, ["-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "http,tcp", "-i", url, "-f", "s16le", "pipe:1"], {
+      timeout: ms,
+      killSignal: "SIGKILL",
+      env: stagedEnv(),
+      encoding: "buffer",
+    });
+    return stdout.length > 0;
+  } catch {
+    return false;
+  }
+});
 
 /** Decode a whole buffer into one canonical WAV. */
 export async function normalizeToPcmWav16k(

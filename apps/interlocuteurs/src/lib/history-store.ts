@@ -4,6 +4,7 @@
  */
 
 import { sql } from "./db";
+import { withHistoryRoom } from "./stage-budget";
 import type { DiarizationResult, DiarizationSegment, DiarizationSpeaker } from "./diarization-types";
 import { DiarizeError } from "./diarize-error";
 import {
@@ -165,7 +166,11 @@ function asBuffer(value: unknown): Buffer {
   throw new DiarizeError("Données d’historique illisibles.", 500);
 }
 
-async function commit(sub: string, entry: HistoryEntry, transferId: string, create: boolean): Promise<HistorySummary> {
+function commit(sub: string, entry: HistoryEntry, transferId: string, create: boolean): Promise<HistorySummary> {
+  return withHistoryRoom(() => commitOnce(sub, entry, transferId, create));
+}
+
+async function commitOnce(sub: string, entry: HistoryEntry, transferId: string, create: boolean): Promise<HistorySummary> {
   const { result } = entry;
   const values = [
     sub,
@@ -257,10 +262,12 @@ export async function writeHistoryChunk(opts: {
       new Date(Date.now() - UPLOAD_TTL_MS).toISOString(),
     ]);
   }
-  await sql(
-    `insert into diarization_history_uploads (sub, transfer_id, chunk_index, bytes) values ($1, $2, $3, $4)
-     on conflict (sub, transfer_id, chunk_index) do update set bytes = excluded.bytes`,
-    [sub, transferId, index, asBuffer(bytes)],
+  await withHistoryRoom(() =>
+    sql(
+      `insert into diarization_history_uploads (sub, transfer_id, chunk_index, bytes) values ($1, $2, $3, $4)
+       on conflict (sub, transfer_id, chunk_index) do update set bytes = excluded.bytes`,
+      [sub, transferId, index, asBuffer(bytes)],
+    ),
   );
   if (index < total - 1) return null;
 

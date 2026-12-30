@@ -44,6 +44,8 @@ const RUN_TIMEOUT_MS = 50_000;
 const PART_TIMEOUT_MS = 50_000;
 /** Attempts per request in a long import, where giving up loses hours of work. */
 const LONG_ATTEMPTS = 12;
+/** Requests spent opening a large file before the server is asked to finish in one go. */
+const MAX_OPEN_WAITS = 12;
 
 type ApiResponse = {
   ok?: boolean;
@@ -54,6 +56,7 @@ type ApiResponse = {
   prepared?: boolean;
   prepareStep?: number;
   preparedSec?: number;
+  wait?: boolean;
   partCount?: number;
   durationSec?: number;
   partStartsSec?: number[];
@@ -327,10 +330,22 @@ export async function diarizeServerMp3Parts(opts: {
     eta.startPrepare();
     progress("Conversion audio sur le serveur…");
     let prepared: ApiResponse | null = null;
+    // A large file may take several requests to open on the server.
+    let waits = 0;
+    const opening = (): Record<string, number> => (heavy && waits < MAX_OPEN_WAITS ? { wait: 1 } : {});
+    const opened = async (r: ApiResponse, step: number) => {
+      while (r.wait && !r.prepared) {
+        waits++;
+        progress("Ouverture du fichier sur le serveur…");
+        r = await post({ ...base(), phase: "run", chunkIndex: 0, chunkTotal: total, prepareStep: step, ...opening() }, null, RUN_TIMEOUT_MS, progress, { maxAttempts: 8, signal });
+      }
+      waits = 0;
+      return r;
+    };
     for (let repair = 0; repair < 4 && !prepared; repair++) {
       try {
         prepared = await post(
-          { ...base(), phase: "run", chunkIndex: 0, chunkTotal: total },
+          { ...base(), phase: "run", chunkIndex: 0, chunkTotal: total, ...opening() },
           total === 1 ? opts.parts[0]! : null,
           RUN_TIMEOUT_MS,
           progress,
@@ -342,6 +357,7 @@ export async function diarizeServerMp3Parts(opts: {
         await stage(Number(missing[1]));
       }
     }
+    if (prepared?.wait) prepared = await opened(prepared, 0);
     // Long recordings are converted a few minutes per request.
     while (prepared && !prepared.prepared && prepared.prepareStep) {
       eta.prepareStepDone(prepared.preparedSec ?? 0);
@@ -350,12 +366,13 @@ export async function diarizeServerMp3Parts(opts: {
       progress(`Conversion audio sur le serveur · ${minutes} min prêtes…`);
       const step = prepared.prepareStep;
       prepared = await post(
-        { ...base(), phase: "run", chunkIndex: 0, chunkTotal: total, prepareStep: step },
+        { ...base(), phase: "run", chunkIndex: 0, chunkTotal: total, prepareStep: step, ...opening() },
         null,
         RUN_TIMEOUT_MS,
         progress,
         { maxAttempts: heavy || (prepared.preparedSec ?? 0) > SESSION_AUDIO_SECONDS ? 8 : 4, signal },
       );
+      if (prepared.wait) prepared = await opened(prepared, step);
       if (!prepared.prepared && prepared.prepareStep === step) break;
     }
     const partCount = prepared?.partCount || 0;
@@ -392,6 +409,7 @@ export async function diarizeServerMp3Parts(opts: {
         if (refs.ready) seed = 0;
       } catch (err) {
         if (signal.aborted || isAuthSessionError(err)) throw err;
+        if (err instanceof ApiError && (err.code === "database_full" || err.code === "staging_full")) throw err;
       }
       progress(`Diarisation 0/${partCount}…`);
     }

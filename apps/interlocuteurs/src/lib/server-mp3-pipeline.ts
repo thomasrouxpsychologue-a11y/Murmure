@@ -37,7 +37,7 @@ import {
   STAGE_TOTAL_BYTES,
 } from "./audio-limits";
 import { sql } from "./db";
-import { DiarizeError } from "./diarize-error";
+import { DiarizeError, isDatabaseFull, isStorageFull } from "./diarize-error";
 import {
   decodeFileWindow,
   decodeToPcm16k,
@@ -49,11 +49,12 @@ import {
 } from "./ffmpeg-normalize";
 import type { SpeakerReference } from "./openai";
 import { quietestCut } from "./silence";
-import { canReadInPlace, dropStagedSource, withStagedSource } from "./staged-source";
+import { claimStaging, ensureStaging, freeOnDatabaseFull, stagingFreed } from "./stage-budget";
+import { dropStagedSource, readsInPlace, withStagedSource } from "./staged-source";
 import { canReduceWav, parseWavInfo, Pcm16kReducer, wrapPcm16k } from "./wav-split";
 
-/** Hard caps for staged audio, per viewer. */
-export const STAGE_MAX_TOTAL_BYTES = STAGE_TOTAL_BYTES; // 2 Go
+/** Hard caps for staged audio, per import. All imports together share STAGING_BUDGET_BYTES. */
+export const STAGE_MAX_TOTAL_BYTES = STAGE_TOTAL_BYTES; // 256 Mo
 export const STAGE_MAX_PARTS = STAGE_SLICE_LIMIT;
 export const STAGE_MAX_PART_BYTES = GATEWAY_MAX_BYTES; // 512 KiB
 /** Idle time after which an import is dropped; every request refreshes it. */
@@ -138,6 +139,32 @@ async function deleteUpload(sub: string, uploadId: string): Promise<void> {
      delete from audio_stage_uploads where sub = $1 and upload_id = $2`,
     [sub, uploadId],
   );
+  stagingFreed();
+}
+
+/** Run a step that writes temporary audio; when storage is full, free this import and fail. */
+async function guarded<T>(sub: string, uploadId: string, work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (err) {
+    if (isStorageFull(err)) await freeAfterFull(sub, uploadId, err);
+    throw err;
+  }
+}
+
+export async function freeAfterFull(sub: string, uploadId: string, err: unknown): Promise<void> {
+  if (!isStorageFull(err)) return;
+  let safeSub: string;
+  let id: string;
+  try {
+    safeSub = safeSubDir(sub);
+    id = assertUploadId(uploadId);
+  } catch {
+    return;
+  }
+  await dropLocalSource(`${safeSub}/${id}`);
+  if (isDatabaseFull(err)) await freeOnDatabaseFull(safeSub, id);
+  else await deleteUpload(safeSub, id).catch(() => undefined);
 }
 
 /** Cleanup of idle imports. */
@@ -171,7 +198,7 @@ async function evictOldestUploads(sub: string): Promise<void> {
   }
 }
 
-export async function stageAudioChunk(opts: {
+type StageChunk = {
   sub: string;
   uploadId: string;
   chunkIndex: number;
@@ -179,7 +206,13 @@ export async function stageAudioChunk(opts: {
   bytes: Uint8Array;
   filename?: string;
   mime?: string;
-}): Promise<{ staged: number; total: number; bytesSoFar: number }> {
+};
+
+export function stageAudioChunk(opts: StageChunk): Promise<{ staged: number; total: number; bytesSoFar: number }> {
+  return guarded(opts.sub, opts.uploadId, () => storeChunk(opts));
+}
+
+async function storeChunk(opts: StageChunk): Promise<{ staged: number; total: number; bytesSoFar: number }> {
   const sub = safeSubDir(opts.sub);
   const uploadId = assertUploadId(opts.uploadId);
   const { chunkIndex, chunkTotal, bytes } = opts;
@@ -206,6 +239,8 @@ export async function stageAudioChunk(opts: {
   if (!meta) {
     await sweepStaleStages();
     await evictOldestUploads(sub);
+    // Refuse a file that cannot fit before it is sent.
+    await ensureStaging(sub, uploadId, chunkIndex < chunkTotal - 1 ? Math.min(STAGE_MAX_TOTAL_BYTES, chunkTotal * bytes.length) : bytes.length);
     await sql(
       `insert into audio_stage_uploads (sub, upload_id, chunk_total, filename, mime, kind)
        values ($1, $2, $3, $4, $5, 'upload')
@@ -242,6 +277,7 @@ export async function stageAudioChunk(opts: {
     );
   }
 
+  await claimStaging(sub, uploadId, bytes.length);
   await sql(
     `insert into audio_stage_parts (sub, upload_id, chunk_index, bytes)
      values ($1, $2, $3, $4)
@@ -340,7 +376,7 @@ const localSources = ((globalThis as { localSources?: Map<string, LocalSource> }
 const LOCAL_SOURCE_TTL_MS = 2 * 60 * 1000;
 
 async function dropLocalSource(key: string) {
-  dropStagedSource(key);
+  await dropStagedSource(key);
   const entry = localSources.get(key);
   if (!entry || entry.busy) return;
   localSources.delete(key);
@@ -401,7 +437,8 @@ export type PreparedWavJob = {
   durationSec: number;
 };
 
-export type PrepareProgress = { prepared: false; prepareStep: number; preparedSec: number };
+/** `wait`: the file is still being opened on the server; ask for the same step again. */
+export type PrepareProgress = { prepared: false; prepareStep: number; preparedSec: number; wait?: boolean };
 
 type Layout = {
   codec: "pcm" | "adpcm";
@@ -583,10 +620,10 @@ async function reduceWavWindow(src: Source, startSample: number, count: number, 
 
 async function decodeWindow(src: Source, ext: string, name: string, startSample: number, count: number, sink: PcmSink) {
   if (!(await hasFfmpeg())) return reduceWavWindow(src, startSample, count, sink);
-  if (await canReadInPlace(src.size)) {
+  if (readsInPlace(src.size)) {
     const from = startSample / PCM_RATE;
     return withStagedSource({ sub: src.sub, id: src.id, ext, layout: async () => src }, async (input) => {
-      await input.reach(from);
+      await input.prepare(from);
       return decodeFileWindow(input.path, from, count / PCM_RATE, sink);
     });
   }
@@ -633,6 +670,7 @@ async function transcodeStep(src: Source, l: Layout, name: string): Promise<Layo
   const flush = async () => {
     if (!batch.length) return;
     const values: unknown[] = [src.sub, src.id];
+    await claimStaging(src.sub, src.id, batch.reduce((n, [, b]) => n + b.length, 0));
     const tuples = batch.map(([i, b]) => {
       values.push(PREPARED_BASE + i, b);
       return `($1, $2, $${values.length - 1}, $${values.length})`;
@@ -691,12 +729,23 @@ async function transcodeStep(src: Source, l: Layout, name: string): Promise<Layo
  * Advance preparation by one bounded step. Idempotent per `prepareStep`:
  * a retry of a step that already finished returns the current state.
  */
-export async function prepareStep(opts: {
+type PrepareAsk = {
   sub: string;
   uploadId: string;
   step: number;
   filename?: string;
-}): Promise<PreparedWavJob | PrepareProgress> {
+  /** The client can ask again for the same step while a large file is being opened. */
+  canWait?: boolean;
+};
+
+/** Longest time one request spends opening a large file before handing over to the next. */
+const OPEN_MS = 8_000;
+
+export function prepareStep(opts: PrepareAsk): Promise<PreparedWavJob | PrepareProgress> {
+  return guarded(opts.sub, opts.uploadId, () => advance(opts));
+}
+
+async function advance(opts: PrepareAsk): Promise<PreparedWavJob | PrepareProgress> {
   const sub = safeSubDir(opts.sub);
   const id = assertUploadId(opts.uploadId);
   const meta = await loadUpload(sub, id);
@@ -739,11 +788,19 @@ export async function prepareStep(opts: {
   }
 
   const started = Date.now();
+  const stepBytes = (layout.stepRows ?? 39) * ROW_BYTES;
+  if (opts.canWait && readsInPlace(src.size) && (await hasFfmpeg())) {
+    const from = (layout.step * (layout.stepRows ?? 39) * ROW_SAMPLES) / PCM_RATE;
+    const ready = await withStagedSource({ sub, id, ext: layout.ext, layout: async () => src }, (input) => input.prepare(from, started + OPEN_MS));
+    if (!ready) return { prepared: false, prepareStep: layout.step, preparedSec: layout.samples / PCM_RATE, wait: true };
+  }
+  await ensureStaging(sub, id, stepBytes);
   let next = await transcodeStep(src, layout, name);
   // Chain steps while the next one is expected to end within the budget.
   for (let n = 1; n < PREPARE_MAX_STEPS && next.step >= 0; n++) {
     const spent = Date.now() - started;
     if (spent + spent / n > PREPARE_BUDGET_MS) break;
+    await ensureStaging(sub, id, stepBytes);
     next = await transcodeStep(src, next, name);
   }
   if (next.step >= 0) {
@@ -755,6 +812,7 @@ export async function prepareStep(opts: {
   if (!(await saveLayout(sub, id, meta, "wav", next))) return currentProgress(sub, id);
   await dropLocalSource(`${sub}/${id}`);
   await sql(`delete from audio_stage_parts where sub = $1 and upload_id = $2 and chunk_index < $3`, [sub, id, PREPARED_BASE]);
+  stagingFreed();
   return job;
 }
 

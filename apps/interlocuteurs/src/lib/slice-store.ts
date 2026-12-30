@@ -10,6 +10,8 @@ const DB = "interlocuteurs-slices";
 const STORE = "blocks";
 const BLOCK_BYTES = 4 * 1024 * 1024;
 const STALE_MS = 12 * 3600 * 1000;
+/** Safari sometimes leaves a storage request unanswered. */
+const TX_MS = 15_000;
 
 type Reader = (from: number, to: number) => Promise<ArrayBuffer>;
 type Source = { size: number; read: Reader; blob?: Blob; drop?: () => Promise<void> };
@@ -71,22 +73,25 @@ export async function dropSlices(parts: File[]): Promise<void> {
 
 /* ---------- Device storage ---------- */
 
-function done<T>(req: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
+function within<T>(work: Promise<T>, ms = TX_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([work, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error("storage timeout")), ms)))]).finally(() => clearTimeout(timer));
 }
 
 function openDb(): Promise<IDBDatabase> {
   if (typeof indexedDB === "undefined") return Promise.reject(new Error("no storage"));
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("storage timeout")), 10_000);
+    let late = false;
+    const timer = setTimeout(() => {
+      late = true;
+      reject(new Error("storage timeout"));
+    }, 10_000);
     const req = indexedDB.open(DB, 1);
     req.onupgradeneeded = () => req.result.createObjectStore(STORE);
     req.onsuccess = () => {
       clearTimeout(timer);
-      resolve(req.result);
+      if (late) req.result.close();
+      else resolve(req.result);
     };
     req.onerror = () => {
       clearTimeout(timer);
@@ -109,7 +114,7 @@ let latest: (() => Promise<void>) | null = null;
 /** Open a temporary copy on the device. Rejects when there is no room for `size` bytes. */
 export async function openSpool(size: number): Promise<Spool> {
   await latest?.().catch(() => undefined);
-  const est = await navigator.storage?.estimate?.().catch(() => undefined);
+  const est = await within(Promise.resolve(navigator.storage?.estimate?.()), 3_000).catch(() => undefined);
   if (est?.quota && est.quota - (est.usage ?? 0) < size) throw new Error("storage full");
   let db = await openDb();
   const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -117,12 +122,14 @@ export async function openSpool(size: number): Promise<Spool> {
 
   const tx = async <T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T> | void): Promise<T> => {
     const run = () =>
-      new Promise<T>((resolve, reject) => {
-        const t = db.transaction(STORE, mode);
-        const req = fn(t.objectStore(STORE));
-        t.oncomplete = () => resolve(req ? req.result : (undefined as T));
-        t.onerror = t.onabort = () => reject(t.error ?? new Error("storage"));
-      });
+      within(
+        new Promise<T>((resolve, reject) => {
+          const t = db.transaction(STORE, mode);
+          const req = fn(t.objectStore(STORE));
+          t.oncomplete = () => resolve(req ? req.result : (undefined as T));
+          t.onerror = t.onabort = () => reject(t.error ?? new Error("storage"));
+        }),
+      );
     try {
       return await run();
     } catch (err) {
@@ -134,7 +141,7 @@ export async function openSpool(size: number): Promise<Spool> {
     }
   };
 
-  const keys = await done(db.transaction(STORE).objectStore(STORE).getAllKeys());
+  const keys = await tx<IDBValidKey[]>("readonly", (s) => s.getAllKeys());
   for (const k of new Set(keys.map((key) => String((key as IDBValidKey[])[0])))) {
     if (Date.now() - parseInt(k, 10) > STALE_MS) await tx("readwrite", (s) => void s.delete(range(k)));
   }
@@ -161,8 +168,11 @@ export async function openSpool(size: number): Promise<Spool> {
   const drop = async () => {
     if (latest === drop) latest = null;
     cached = null;
-    await tx("readwrite", (s) => void s.delete(range(id)));
-    db.close();
+    try {
+      await tx("readwrite", (s) => void s.delete(range(id)));
+    } finally {
+      db.close();
+    }
   };
   const read: Reader = async (from, to) => {
     const out = new Uint8Array(to - from);

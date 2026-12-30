@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
 import { GATEWAY_MAX_BYTES } from "../../../lib/audio-limits";
 import { CUT_READ_BYTES, encodeFrame, type CutTarget } from "../../../lib/cut-plan";
-import { analyzeCutSource, closeCutSession, cutPiece, previewClip, readCut, readPeaks, stageCutSlice, touchCutSession } from "../../../lib/cut-store";
+import { analyzeCutSource, closeCutSession, cutPiece, freeCutAfterFull, previewClip, readCut, readPeaks, stageCutSlice, touchCutSession } from "../../../lib/cut-store";
 import { DiarizeError } from "../../../lib/diarize-error";
 import { rateLimit } from "../../../lib/openai";
 import { beforeDeadline, startBudget, type RequestBudget } from "../../../lib/request-budget";
@@ -90,58 +90,77 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
       return jsonError("Trop de requêtes d’un coup. Nouvel essai dans un instant.", 429, { retryable: true });
     }
 
-    switch (phase) {
-      case "stage": {
-        const audio = form.get("audio");
-        if (!(audio instanceof Blob) || !audio.size) return jsonError("Morceau audio manquant.", 400);
-        if (audio.size > GATEWAY_MAX_BYTES) return jsonError("Partie trop volumineuse pour la passerelle.", 413);
-        await stageCutSlice(sub, id, int("chunkIndex"), int("chunkTotal"), new Uint8Array(await audio.arrayBuffer()), str("name"));
-        return json({ ok: true });
-      }
-      case "analyze":
-        try {
-          return json({ ok: true, ...(await analyzeCutSource(sub, id, int("step", 0), budget, str("force") === "1")) });
-        } catch (err) {
-          if (err instanceof DiarizeError && err.status === 422) await closeCutSession(sub, id).catch(() => undefined);
-          throw err;
-        }
-      case "peaks":
-        return frame({ ok: true }, await readPeaks(sub, id, int("offset", 0), int("len", CUT_READ_BYTES)));
-      case "cut": {
-        const target = str("format") as CutTarget;
-        if (!TARGETS.includes(target)) return jsonError("Format d’export inconnu.", 400);
-        const { progress, body } = await cutPiece(
-          sub,
-          id,
-          {
-            cutId: str("cutId"),
-            startMs: int("startMs"),
-            endMs: int("endMs"),
-            target,
-            step: int("step", 0),
-            careful: str("careful") === "1",
-            force: str("force") === "1",
-            spanMs: int("spanMs", 0) || 0,
-            maxBytes: int("maxBytes", 0) || 0,
-            len: int("len", CUT_READ_BYTES),
-          },
-          budget,
-        );
-        return frame(progress, body);
-      }
-      case "read":
-        return frame({ ok: true }, await readCut(sub, id, str("cutId"), int("offset"), int("len", CUT_READ_BYTES)));
-      case "preview":
-        return frame({ ok: true }, await previewClip(sub, id, int("startMs"), budget));
-      case "ping":
-        return json({ ok: true, alive: await touchCutSession(sub, id) });
-      case "done":
-        await closeCutSession(sub, id);
-        return json({ ok: true });
-      default:
-        return jsonError("Action de découpe inconnue.", 400);
+    try {
+      return await act(phase, sub, id, form, str, int, budget);
+    } catch (err) {
+      await freeCutAfterFull(sub, id, err, phase === "cut");
+      throw err;
     }
   } catch (err) {
     return failure(err);
+  }
+}
+
+async function act(
+  phase: string,
+  sub: string,
+  id: string,
+  form: FormData,
+  str: (key: string) => string,
+  int: (key: string, fallback?: number) => number,
+  budget: RequestBudget,
+): Promise<Response> {
+  switch (phase) {
+    case "stage": {
+      const audio = form.get("audio");
+      if (!(audio instanceof Blob) || !audio.size) return jsonError("Morceau audio manquant.", 400);
+      if (audio.size > GATEWAY_MAX_BYTES) return jsonError("Partie trop volumineuse pour la passerelle.", 413);
+      await stageCutSlice(sub, id, int("chunkIndex"), int("chunkTotal"), new Uint8Array(await audio.arrayBuffer()), str("name"));
+      return json({ ok: true });
+    }
+    case "analyze":
+      try {
+        return json({ ok: true, ...(await analyzeCutSource(sub, id, int("step", 0), budget, str("force") === "1")) });
+      } catch (err) {
+        if (err instanceof DiarizeError && err.status === 422) await closeCutSession(sub, id).catch(() => undefined);
+        throw err;
+      }
+    case "peaks":
+      return frame({ ok: true }, await readPeaks(sub, id, int("offset", 0), int("len", CUT_READ_BYTES)));
+    case "cut": {
+      const target = str("format") as CutTarget;
+      if (!TARGETS.includes(target)) return jsonError("Format d’export inconnu.", 400);
+      const { progress, body } = await cutPiece(
+        sub,
+        id,
+        {
+          cutId: str("cutId"),
+          startMs: int("startMs"),
+          endMs: int("endMs"),
+          target,
+          step: int("step", 0),
+          careful: str("careful") === "1",
+          force: str("force") === "1",
+          spanMs: int("spanMs", 0) || 0,
+          maxBytes: int("maxBytes", 0) || 0,
+          len: int("len", CUT_READ_BYTES),
+          stream: str("stream") === "1",
+          have: int("have", 0) || 0,
+        },
+        budget,
+      );
+      return frame(progress, body);
+    }
+    case "read":
+      return frame({ ok: true }, await readCut(sub, id, str("cutId"), int("offset"), int("len", CUT_READ_BYTES)));
+    case "preview":
+      return frame({ ok: true }, await previewClip(sub, id, int("startMs"), budget));
+    case "ping":
+      return json({ ok: true, alive: await touchCutSession(sub, id) });
+    case "done":
+      await closeCutSession(sub, id);
+      return json({ ok: true });
+    default:
+      return jsonError("Action de découpe inconnue.", 400);
   }
 }

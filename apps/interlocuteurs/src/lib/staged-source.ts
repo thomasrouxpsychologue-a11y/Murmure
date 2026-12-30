@@ -4,11 +4,18 @@
  * A private HTTP server on the loopback interface answers ffmpeg's range
  * requests with just the slices they cover, so a file of any size opens at
  * once on any server instance and never fills the temporary disk.
+ *
+ * Where the host forbids that server, the same reads go through temporary
+ * files: only the stretch needed for raw MP3 and AAC streams, the whole file
+ * for other containers when the disk has room for it.
  */
 
 import { randomBytes } from "node:crypto";
+import { promises as fs } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { WHOLE_COPY_BYTES } from "./audio-limits";
 import { sql } from "./db";
 import { DiarizeError } from "./diarize-error";
@@ -24,8 +31,29 @@ const IDLE_MS = 2 * 60 * 1000;
 const INDEX_KEY = "frame-index";
 /** Lead-in decoded before the wanted moment, so the decoder has settled. */
 const LEAD_SEC = 2;
+/** Extra audio copied after a stretch read from a temporary file. */
+const TAIL_SEC = 3;
+/** Head of a raw stream copied to learn its format. */
+const PROBE_BYTES = 4 * 1024 * 1024;
+const CHECK_MS = 6_000;
+/** A failed check of the loopback server is tried again after this time. */
+const RECHECK_MS = 10 * 60_000;
+/** Temporary disk left free beside a copied file. */
+const DISK_MARGIN = 64 * 1024 * 1024;
+const COPY_LANES = 3;
 
-type Hub = { server: Promise<number>; sources: Map<string, StagedSource>; byKey: Map<string, StagedSource>; copyLimit?: number };
+type Hub = {
+  server: Promise<number>;
+  sources: Map<string, StagedSource>;
+  byKey: Map<string, StagedSource>;
+  copyLimit?: number;
+  /** Runs ffmpeg on an address; true when it decoded audio. */
+  check?: (url: string, ms: number) => Promise<boolean>;
+  checked?: { ok: Promise<boolean>; at: number };
+  probe?: string;
+  forced?: "files";
+  disk?: number;
+};
 const hub: Hub = ((globalThis as { stagedHub?: Hub }).stagedHub ??= { server: null as unknown as Promise<number>, sources: new Map(), byKey: new Map() });
 
 /** Whether a file of this size is read in place. */
@@ -38,16 +66,74 @@ export function setWholeCopyLimit(bytes: number | undefined) {
   hub.copyLimit = bytes;
 }
 
-/** Whether this host lets ffmpeg read in place. */
-export async function canReadInPlace(size: number): Promise<boolean> {
-  if (!readsInPlace(size)) return false;
+/** Lets audits act as a host without loopback server, or with little temporary disk. */
+export function setStagedFallback(files: boolean, disk?: number) {
+  hub.forced = files ? "files" : undefined;
+  hub.disk = disk;
+}
+
+/** How to make sure ffmpeg really reaches the loopback server. */
+export function setLoopbackCheck(check: (url: string, ms: number) => Promise<boolean>) {
+  hub.check = check;
+}
+
+/** A tenth of a second of silence. */
+function probeWav(): Buffer {
+  const n = 3200;
+  const h = Buffer.alloc(44 + n);
+  h.write("RIFF", 0);
+  h.writeUInt32LE(36 + n, 4);
+  h.write("WAVEfmt ", 8);
+  h.writeUInt32LE(16, 16);
+  h.writeUInt16LE(1, 20);
+  h.writeUInt16LE(1, 22);
+  h.writeUInt32LE(16000, 24);
+  h.writeUInt32LE(32000, 28);
+  h.writeUInt16LE(2, 32);
+  h.writeUInt16LE(16, 34);
+  h.write("data", 36);
+  h.writeUInt32LE(n, 40);
+  return h;
+}
+
+async function checkLoopback(): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
   try {
-    await port();
-    return true;
-  } catch {
+    const run = (async () => {
+      const p = await port();
+      if (!hub.check) return true;
+      hub.probe ??= randomBytes(16).toString("hex");
+      return hub.check(`http://127.0.0.1:${p}/${hub.probe}/0/input.wav`, CHECK_MS);
+    })();
+    const ok = await Promise.race([run, new Promise<boolean>((r) => (timer = setTimeout(() => r(false), CHECK_MS + 1_000)))]);
+    if (!ok) console.warn("loopback server unreachable, large files go through temporary files");
+    return ok;
+  } catch (err) {
+    console.warn("loopback server unavailable, large files go through temporary files", err instanceof Error ? err.message : err);
     return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
+
+/** Whether ffmpeg can read through the loopback server on this host. */
+export async function loopbackWorks(): Promise<boolean> {
+  if (hub.forced) return false;
+  if (hub.checked && Date.now() - hub.checked.at > RECHECK_MS) {
+    const was = hub.checked;
+    if (!(await was.ok) && hub.checked === was) hub.checked = undefined;
+  }
+  hub.checked ??= { ok: checkLoopback(), at: Date.now() };
+  return hub.checked.ok;
+}
+
+const noDisk = (size: number) =>
+  new DiarizeError(
+    `Le serveur ne peut pas ouvrir ce fichier de ${Math.round(size / (1024 * 1024))} Mo pour le moment (espace disque temporaire insuffisant). Exportez-le en MP3, qui se lit par morceaux, ou découpez-le en fichiers de moins de ${WHOLE_COPY_BYTES / (1024 * 1024)} Mo.`,
+    422,
+    false,
+    "no_disk",
+  );
 
 const gone = () => new DiarizeError("Fichier audio expiré sur le serveur. Réimportez-le.", 410, false, "expired");
 
@@ -63,6 +149,10 @@ class StagedSource {
   busy = 0;
   used = Date.now();
   failure: unknown = null;
+  /** Requests ffmpeg made to the loopback server. */
+  hits = 0;
+  /** Set when reads go through temporary files. */
+  disk: { dir: string; whole: string; copied: number; copying: Promise<void> | null; parts: string[]; seq: number } | null = null;
   index: FrameIndex | null = null;
   scanning: Promise<unknown> = Promise.resolve();
   private indexed = false;
@@ -156,6 +246,100 @@ class StagedSource {
     return parts.length === 1 ? parts[0]! : Buffer.concat(parts);
   };
 
+  /** Free temporary disk for `bytes` more, or fail clearly. */
+  async needDisk(bytes: number) {
+    const free = async () => {
+      if (hub.disk !== undefined) return hub.disk;
+      const st = await fs.statfs(this.disk!.dir).catch(() => null);
+      return st ? Number(st.bavail) * Number(st.bsize) : Infinity;
+    };
+    const margin = hub.disk !== undefined ? 0 : DISK_MARGIN;
+    if ((await free()) >= bytes + margin) return;
+    for (const [k, s] of hub.byKey) if (s !== this && s.disk) await dropStagedSource(k);
+    if ((await free()) < bytes + margin) throw noDisk(this.size);
+  }
+
+  /** Append slices from `first` to the file until `until`; returns the next slice. */
+  async copySlices(file: string, first: number, last: number, from: number, to: number, until: number, progress?: (next: number) => void): Promise<number> {
+    const fh = await fs.open(file, first > 0 && progress ? "a" : "w");
+    try {
+      let i = first;
+      while (i <= last) {
+        const spans: [number, number][] = [];
+        for (let a = i; a <= last && spans.length < COPY_LANES; ) {
+          let b = a;
+          while (b < last && this.endOf(b) - this.offsets[a]! < FETCH_BYTES) b++;
+          spans.push([a, b]);
+          a = b + 1;
+        }
+        const got = await Promise.all(
+          spans.map(async ([a, b]) => {
+            const rows = await sql<{ bytes: unknown }>(
+              `select bytes from audio_stage_parts where sub = $1 and upload_id = $2 and chunk_index between $3 and $4 order by chunk_index`,
+              [this.sub, this.id, a, b],
+            );
+            if (rows.length !== b - a + 1) throw gone();
+            const base = this.offsets[a]!;
+            return Buffer.concat(rows.map((r) => buf(r.bytes))).subarray(Math.max(0, from - base), to - base);
+          }),
+        );
+        await fh.writeFile(Buffer.concat(got));
+        i = spans[spans.length - 1]![1] + 1;
+        progress?.(i);
+        if (Date.now() > until) break;
+      }
+      return i;
+    } finally {
+      await fh.close();
+    }
+  }
+
+  /** Copy the whole file to disk. False when `deadline` came first. */
+  async copyWhole(deadline: number): Promise<boolean> {
+    const d = this.disk!;
+    while (d.copied < this.offsets.length) {
+      if (!d.copying) {
+        if (d.copied && Date.now() > deadline) return false;
+        d.copying = (async () => {
+          try {
+            if (!d.copied) await this.needDisk(this.size);
+            await this.copySlices(d.whole, d.copied, this.offsets.length - 1, 0, this.size, deadline, (n) => (d.copied = n));
+          } catch (err) {
+            d.copied = 0;
+            await fs.rm(d.whole, { force: true }).catch(() => undefined);
+            throw diskError(err, this.size);
+          }
+        })().finally(() => (d.copying = null));
+      }
+      await d.copying;
+      if (d.copied < this.offsets.length && Date.now() > deadline) return false;
+    }
+    return true;
+  }
+
+  /** Copy [from, to) to a file of its own. */
+  async copyPart(from: number, to: number): Promise<string> {
+    const d = this.disk!;
+    // Earlier stretches of this request are no longer read.
+    if (this.busy <= 1) await this.dropParts();
+    const dir = join(d.dir, `part-${++d.seq}`);
+    const file = join(dir, `input.${this.ext}`);
+    try {
+      await this.needDisk(to - from);
+      await fs.mkdir(dir, { recursive: true });
+      d.parts.push(file);
+      await this.copySlices(file, this.sliceAt(from), this.sliceAt(to - 1), from, to, Infinity);
+      return file;
+    } catch (err) {
+      throw diskError(err, this.size);
+    }
+  }
+
+  async dropParts() {
+    const parts = this.disk?.parts.splice(0) ?? [];
+    await Promise.all(parts.map((f) => fs.rm(join(f, ".."), { recursive: true, force: true }).catch(() => undefined)));
+  }
+
   async serve(res: ServerResponse, from: number, to: number) {
     let closed = false;
     res.on("close", () => (closed = true));
@@ -222,13 +406,25 @@ class StagedSource {
   }
 }
 
+function diskError(err: unknown, size: number): unknown {
+  if (err instanceof DiarizeError) return err;
+  const code = (err as NodeJS.ErrnoException)?.code;
+  return code && ["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EROFS", "EFBIG", "EMFILE"].includes(code) ? noDisk(size) : err;
+}
+
 function handle(req: IncomingMessage, res: ServerResponse) {
   const m = req.url?.match(/^\/([0-9a-f]{32})\/(\d+)\/input\.\w+$/);
+  if (m && hub.probe && m[1] === hub.probe) {
+    const wav = probeWav();
+    res.writeHead(200, { "content-type": "audio/wav", "content-length": wav.length }).end(wav);
+    return;
+  }
   const src = m && hub.sources.get(m[1]!);
   if (!m || !src || (req.method !== "GET" && req.method !== "HEAD")) {
     res.writeHead(404).end();
     return;
   }
+  src.hits++;
   const base = Number(m[2]);
   const size = src.size - base;
   const range = req.headers.range?.match(/^bytes=(\d+)-(\d*)$/);
@@ -263,11 +459,21 @@ function port(): Promise<number> {
   return hub.server;
 }
 
-export function dropStagedSource(key: string) {
+export async function dropStagedSource(key: string): Promise<void> {
   const s = hub.byKey.get(key);
   if (!s || s.busy) return;
   hub.byKey.delete(key);
   hub.sources.delete(s.token);
+  if (s.disk) await fs.rm(s.disk.dir, { recursive: true, force: true }).catch(() => undefined);
+}
+
+async function extend(s: StagedSource, sec: number, deadline = Infinity): Promise<boolean> {
+  const idx = s.index;
+  if (!idx) return true;
+  const scan = s.scanning.then(() => extendFrameIndex(s.read, s.size, idx, sec, deadline));
+  s.scanning = scan.catch(() => undefined);
+  await scan;
+  return idx.done || Boolean(idx.broken) || idx.sample >= sec * idx.rate + idx.delay;
 }
 
 export type StagedInput = {
@@ -275,6 +481,10 @@ export type StagedInput = {
   path: string;
   /** Make sure moments up to `sec` can be reached quickly. False when `deadline` came first. */
   reach: (sec: number, deadline?: number) => Promise<boolean>;
+  /** Get ready to read from `sec` on, copying to disk where needed. False when `deadline` came first. */
+  prepare: (sec: number, deadline?: number) => Promise<boolean>;
+  /** Length of a raw stream whose head alone was probed, or null. */
+  guessSec: () => number | null;
   /** Bytes of the whole frames of an MP3 between two moments, or null. "wait" when `deadline` came first. */
   mp3Frames: (fromSec: number, toSec: number | null, deadline?: number) => Promise<{ at: number; end: number } | "wait" | null>;
 };
@@ -285,14 +495,23 @@ export async function withStagedSource<T>(
   fn: (input: StagedInput) => Promise<T>,
 ): Promise<T> {
   const key = `${o.sub}/${o.id}`;
-  for (const [k, s] of hub.byKey) if (k !== key && (Date.now() - s.used > IDLE_MS || hub.byKey.size > 2)) dropStagedSource(k);
+  for (const [k, s] of hub.byKey) if (k !== key && (Date.now() - s.used > IDLE_MS || hub.byKey.size > 2)) void dropStagedSource(k);
   let src = hub.byKey.get(key);
   if (!src) {
-    const [{ offsets, size }, p] = await Promise.all([o.layout(), port()]);
+    const [{ offsets, size }, p] = await Promise.all([o.layout(), loopbackWorks().then((ok) => (ok ? port() : 0))]);
+    const ext = /^\w{1,8}$/.test(o.ext) ? o.ext : "bin";
+    const dir = p ? "" : await fs.mkdtemp(join(tmpdir(), "interlocuteurs-norm-")).catch((err) => {
+      throw diskError(err, size);
+    });
     src = hub.byKey.get(key);
+    if (src && dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
     if (!src) {
-      src = new StagedSource(key, o.sub, o.id, offsets, size, o.ext);
-      src.url = `http://127.0.0.1:${p}/${src.token}/0/input.${/^\w{1,8}$/.test(o.ext) ? o.ext : "bin"}`;
+      src = new StagedSource(key, o.sub, o.id, offsets, size, ext);
+      if (p) src.url = `http://127.0.0.1:${p}/${src.token}/0/input.${ext}`;
+      else {
+        src.url = `staged://${src.token}/input.${ext}`;
+        src.disk = { dir, whole: join(dir, `input.${ext}`), copied: 0, copying: null, parts: [], seq: 0 };
+      }
       hub.byKey.set(key, src);
       hub.sources.set(src.token, src);
     }
@@ -300,19 +519,23 @@ export async function withStagedSource<T>(
   const s = src;
   s.busy++;
   s.failure = null;
+  const hits = s.hits;
   try {
     await s.openIndex();
-    const reach = async (sec: number, deadline = Infinity) => {
-      const idx = s.index;
-      if (!idx) return true;
-      const scan = s.scanning.then(() => extendFrameIndex(s.read, s.size, idx, sec, deadline));
-      s.scanning = scan.catch(() => undefined);
-      await scan;
-      return idx.done || Boolean(idx.broken) || idx.sample >= sec * idx.rate + idx.delay;
-    };
+    const reach = (sec: number, deadline = Infinity) => extend(s, sec, deadline);
     const out = await fn({
       path: s.url,
       reach,
+      prepare: async (sec, deadline = Infinity) => {
+        if (!(await reach(sec, deadline))) return false;
+        return !s.disk || (s.index && !s.index.broken) ? true : s.copyWhole(deadline);
+      },
+      guessSec: () => {
+        const idx = s.index;
+        if (!s.disk || !idx || idx.done || idx.broken) return null;
+        const scanned = idx.at - idx.points[1]!;
+        return scanned > 0 ? (idx.sample / idx.rate) * ((s.size - idx.points[1]!) / scanned) : null;
+      },
       mp3Frames: async (fromSec, toSec, deadline) => {
         const idx = s.index;
         if (idx?.kind !== "mp3") return null;
@@ -330,19 +553,63 @@ export async function withStagedSource<T>(
   } catch (err) {
     if (s.failure) throw s.failure;
     await s.saveIndex().catch(() => undefined);
+    // ffmpeg failed without reaching the server: the host may have closed the way since the check.
+    if (!s.disk && s.hits === hits && err instanceof DiarizeError && (err.status === 422 || err.retryable) && hub.check) {
+      const ok = checkLoopback();
+      hub.checked = { ok, at: Date.now() };
+      if (!(await ok)) {
+        hub.byKey.delete(key);
+        hub.sources.delete(s.token);
+        throw new DiarizeError("Lecture du fichier interrompue sur le serveur. Nouvel essai dans un instant.", 503, true);
+      }
+    }
     throw err;
   } finally {
     s.busy--;
+    if (s.disk && !s.busy) await s.dropParts();
     const used = (s.used = Date.now());
     setTimeout(() => {
-      if (hub.byKey.get(key)?.used === used) dropStagedSource(key);
+      if (hub.byKey.get(key)?.used === used) void dropStagedSource(key);
     }, IDLE_MS).unref();
   }
 }
 
 const STAGED = /^(http:\/\/127\.0\.0\.1:\d+)\/([0-9a-f]{32})\/0\/(input\.\w+)$/;
 
-export const isStagedInput = (path: string) => /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{32}\/\d+\/input\.\w+$/.test(path);
+const ON_DISK = /^staged:\/\/([0-9a-f]{32})\/input\.\w+$/;
+
+export const isStagedInput = (path: string) => ON_DISK.test(path) || /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{32}\/\d+\/input\.\w+$/.test(path);
+
+/**
+ * Input arguments that open `path` at `seekSec` for `lenSec` seconds
+ * (Infinity: to the end; 0: only to learn the format).
+ */
+export async function stagedInput(path: string, seekSec: number, lenSec: number, decode = false): Promise<string[]> {
+  const m = path.match(ON_DISK);
+  if (!m) return stagedInputArgs(path, seekSec, decode);
+  const s = hub.sources.get(m[1]!);
+  if (!s?.disk) throw gone();
+  const open = (file: string, seek: number, after: boolean) => {
+    const ss = seek > 0 ? ["-ss", seek.toFixed(4)] : [];
+    const i = ["-i", file];
+    return ["-protocol_whitelist", "file", "-format_whitelist", MEDIA_DEMUXERS, ...(after ? [...i, ...ss] : [...ss, ...i])];
+  };
+  const idx = s.index;
+  if (idx && !idx.broken) {
+    const end = seekSec + lenSec + TAIL_SEC;
+    await extend(s, lenSec > 0 ? end : seekSec + 10);
+    if (!idx.broken) {
+      const p = seekPoint(idx, seekSec - LEAD_SEC);
+      const from = p ? p.at : 0;
+      let to = lenSec > 0 ? await frameAt(s.read, s.size, idx, end) : Math.min(s.size, idx.points[1]! + PROBE_BYTES);
+      if (idx.done && to >= idx.at) to = s.size;
+      const file = await s.copyPart(from, Math.max(to, Math.min(s.size, from + 64 * 1024)));
+      return open(file, p ? seekSec - p.sec : seekSec, Boolean(p) && decode);
+    }
+  }
+  await s.copyWhole(Infinity);
+  return open(s.disk.whole, seekSec, false);
+}
 
 /**
  * Input arguments that open `path` at `seekSec`. When decoding from an index

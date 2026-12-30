@@ -483,8 +483,11 @@ async function main() {
     const long = await import("../src/lib/long-assembly");
     const { resliceParts } = await import("../src/lib/client-audio-chunk");
     const { validatePlaudAudioFile } = await import("../src/lib/plaud-audio");
-    assert.ok(limits.MAX_AUDIO_SECONDS >= 12 * 3600 && limits.STAGE_TOTAL_BYTES >= 2 * 1024 ** 3);
-    assert.equal(limits.sizeCap(limits.STAGE_TOTAL_BYTES), "2 Go");
+    assert.ok(limits.MAX_AUDIO_SECONDS >= 6 * 3600 && limits.STAGE_TOTAL_BYTES >= 256 * 1024 ** 2);
+    assert.equal(limits.sizeCap(limits.STAGE_TOTAL_BYTES), "256 Mo");
+    assert.equal(limits.sizeCap(2 * 1024 ** 3), "2 Go");
+    assert.equal(parseSpeakerCount("20"), 20);
+    assert.equal(parseSpeakerCount("21"), undefined);
     assert.equal(limits.sizeCap(128 * 1024 * 1024), "128 Mo");
     assert.equal(parseVocabulary(Array.from({ length: 300 }, (_, i) => `terme${i}`).join(",")).length, 200);
     assert.equal(parseVocabulary("x".repeat(150))[0]!.length, 100);
@@ -529,6 +532,18 @@ async function main() {
       assert.equal(new Set(out.map((s) => s.speaker)).size, 3);
     }
     assert.equal(new Set(long.assemblePieces(hours, 2).map((s) => s.speaker)).size, 2);
+    // Twenty voices spread over a meeting stay apart.
+    const crowd: Piece[] = Array.from({ length: 40 }, (_, i) => {
+      const who = [i % 20, (i + 7) % 20];
+      return {
+        offset: i * 40,
+        length: 42,
+        raw: who.map((k, j) => ({ speaker: `0_${i}:${j}`, text: `voix${k}`, start: 5 + j * 15, end: 15 + j * 15 })),
+        voices: Object.fromEntries(who.map((k, j) => [`0_${i}:${j}`, { vec: Array.from({ length: 20 }, (_, d) => (d === k ? 1 : 0)) }])),
+      };
+    });
+    assert.equal(new Set(linkSpeakers(crowd, 20).flatMap((p) => p.raw.map((s) => s.speaker))).size, 20);
+    assert.equal(new Set(linkSpeakers(crowd, 15).flatMap((p) => p.raw.map((s) => s.speaker))).size, 15);
     assert.deepEqual(long.assemblePieces(hours.slice(0, 20)), assemblePieces(hours.slice(0, 20)));
     const many = buildDiarizationResult({ title: "t", method: "m", raw: Array.from({ length: 3000 }, (_, i) => ({ speaker: i === 1000 ? "S2" : "S1", text: "mot.", start: i * 0.5, end: i === 1000 ? 510 : i * 0.5 + 0.4 })) });
     assert.equal(many.segments.filter((s) => s.overlap).length, 20);
@@ -593,8 +608,28 @@ async function main() {
     assert.ok(Buffer.from(await piece.blob.arrayBuffer()).equals(source));
     assert.equal(got.size, 2);
     for (const list of got.values()) assert.ok(Buffer.concat(list).equals(source));
+
+    // A large piece is fetched while it is cut, and the server is told what arrived.
+    let freed = 0;
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = init!.body as FormData;
+      const framed = (head: unknown, body: Uint8Array) => new Response(cut.encodeFrame(head, body) as BodyInit, { headers: { "content-type": "application/octet-stream" } });
+      if (form.get("phase") === "cut") {
+        assert.equal(form.get("stream"), "1");
+        const step = Number(form.get("step"));
+        freed = Number(form.get("have"));
+        const ready = Math.min(source.length, (step + 1) * 300_000);
+        return framed({ done: ready === source.length, step: step + 1, share: ready / source.length, ext: "wav", mime: "audio/wav", size: ready === source.length ? ready : 0, ready }, new Uint8Array(0));
+      }
+      const o = Number(form.get("offset"));
+      assert.ok(o >= freed);
+      return framed({ ok: true }, source.subarray(o, o + Number(form.get("len"))));
+    }) as typeof fetch;
+    const streamedPiece = await session.cut(0, 5000, "wav", () => undefined);
+    assert.equal(freed, 600_000);
+    assert.ok(Buffer.from(await streamedPiece.blob.arrayBuffer()).equals(source));
     globalThis.fetch = realFetch;
-    console.log("ok decoupe cut points, time parsing, slices and re-upload");
+    console.log("ok decoupe cut points, time parsing, slices, re-upload and streamed exports");
   }
 }
 

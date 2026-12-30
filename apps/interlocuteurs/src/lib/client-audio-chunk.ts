@@ -152,7 +152,7 @@ async function reduceToSpool(
 /**
  * PCM WAV → 16 kHz mono WAV slices, streamed in small windows.
  * Anything longer than one slice is stored as 4-bit ADPCM, which needs a
- * quarter of the uploads and lets twelve hours fit the staging cap.
+ * quarter of the uploads and lets many hours fit the staging cap.
  * Plain JS on the samples: no Web Audio, no full-file decode in memory.
  */
 async function reduceWavToSlices(
