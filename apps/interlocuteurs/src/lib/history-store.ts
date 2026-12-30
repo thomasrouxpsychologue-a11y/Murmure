@@ -15,8 +15,10 @@ import {
   isHistoryId,
   type HistoryEntry,
   type HistorySummary,
+  type MarkdownSummary,
 } from "./history-types";
 import { parsePeople } from "./import-options";
+import { buildMarkdownFile } from "./markdown-file";
 
 const UPLOAD_TTL_MS = 20 * 60 * 1000;
 const LISTED_SPEAKERS = 6;
@@ -138,6 +140,7 @@ function summaryOf(row: SummaryRow): HistorySummary {
 }
 
 export async function listHistory(sub: string, offset = 0): Promise<{ entries: HistorySummary[]; more: boolean }> {
+  await fillMarkdownFiles(sub).catch((err) => console.warn("markdown fill failed", err instanceof Error ? err.message : "unknown"));
   const rows = await sql<SummaryRow>(
     `select ${SUMMARY_COLUMNS} from diarization_history
      where sub = $1 order by started_at desc, id desc limit $2 offset $3`,
@@ -170,6 +173,16 @@ function asBuffer(value: unknown): Buffer {
   throw new DiarizeError("Données d’historique illisibles.", 500);
 }
 
+/** The Markdown file is written by the same statement as its entry. */
+const SAVE_FILE = `, file as (
+           insert into diarization_markdown (sub, id, filename, content, size_bytes, revision, updated_at)
+           select sub, id, $12::text, $13::text, $14::int, revision, updated_at from saved
+           on conflict (sub, id) do update set
+             filename = excluded.filename, content = excluded.content, size_bytes = excluded.size_bytes,
+             revision = excluded.revision, updated_at = excluded.updated_at
+         )
+         select ${SUMMARY_COLUMNS} from saved`;
+
 async function commit(sub: string, entry: HistoryEntry, transferId: string, create: boolean): Promise<HistorySummary> {
   const { result } = entry;
   const values = [
@@ -188,9 +201,11 @@ async function commit(sub: string, entry: HistoryEntry, transferId: string, crea
     JSON.stringify(entry),
     transferId,
   ];
+  const file = buildMarkdownFile(entry);
+  values.push(file.filename, file.content, Buffer.byteLength(file.content));
   const rows = create
     ? await sql<SummaryRow>(
-        `insert into diarization_history
+        `with saved as (insert into diarization_history
            (sub, id, title, started_at, method, precision_engine, duration_sec, speakers_json, segment_count, payload, transfer_id)
          values ($1, $2, $3, $4::timestamptz, $5, $6, $7, $8, $9, $10, $11)
          on conflict (sub, id) do update set
@@ -199,16 +214,16 @@ async function commit(sub: string, entry: HistoryEntry, transferId: string, crea
            speakers_json = excluded.speakers_json, segment_count = excluded.segment_count,
            payload = excluded.payload, transfer_id = excluded.transfer_id,
            revision = diarization_history.revision + 1, updated_at = now()
-         returning ${SUMMARY_COLUMNS}`,
+         returning sub, revision, ${SUMMARY_COLUMNS})${SAVE_FILE}`,
         values,
       )
     : await sql<SummaryRow>(
-        `update diarization_history set
+        `with saved as (update diarization_history set
            title = $3, started_at = $4::timestamptz, method = $5, precision_engine = $6, duration_sec = $7,
            speakers_json = $8, segment_count = $9, payload = $10, transfer_id = $11,
            revision = revision + 1, updated_at = now()
          where sub = $1 and id = $2
-         returning ${SUMMARY_COLUMNS}`,
+         returning sub, revision, ${SUMMARY_COLUMNS})${SAVE_FILE}`,
         values,
       );
   if (!rows[0]) throw new DiarizeError("Cette diarisation n’est plus dans l’historique.", 404, false, "not_found");
@@ -290,4 +305,100 @@ export async function writeHistoryChunk(opts: {
 
 export async function deleteHistory(sub: string, id: string): Promise<void> {
   await sql(`delete from diarization_history where sub = $1 and id = $2`, [checkSub(sub), checkId(id)]);
+}
+
+/* ---------- Markdown files ---------- */
+
+const FILL_BUDGET_MS = 4_000;
+const FILL_PAGE_BUDGET_MS = 12_000;
+const FILL_BATCH = 10;
+
+/**
+ * Write the file of entries saved before files existed, or by an older
+ * release. Bounded in time; what is left is written on the next call.
+ */
+export async function fillMarkdownFiles(sub: string, id?: string, page?: number): Promise<void> {
+  const started = Date.now();
+  const budget = page === undefined ? FILL_BUDGET_MS : FILL_PAGE_BUDGET_MS;
+  for (;;) {
+    const rows =
+      page === undefined
+        ? await sql<{ id: string; payload: string; revision: number }>(
+            `select h.id, h.payload, h.revision from diarization_history h
+             left join diarization_markdown f on f.sub = h.sub and f.id = h.id
+             where h.sub = $1 and ($2::text is null or h.id = $2::text) and (f.id is null or f.revision <> h.revision)
+             order by h.started_at desc limit $3`,
+            [checkSub(sub), id ?? null, FILL_BATCH],
+          )
+        : // A listed page fills its own entries, however many others wait.
+          await sql<{ id: string; payload: string; revision: number }>(
+            `select h.id, h.payload, h.revision from (
+               select sub, id, payload, revision, started_at from diarization_history
+               where sub = $1 order by started_at desc, id desc limit $2 offset $3
+             ) h
+             left join diarization_markdown f on f.sub = h.sub and f.id = h.id
+             where f.id is null or f.revision <> h.revision
+             order by h.started_at desc limit $4`,
+            [checkSub(sub), HISTORY_PAGE_SIZE + 1, page, FILL_BATCH],
+          );
+    for (const row of rows) {
+      const file = buildMarkdownFile(parseHistoryEntry(row.id, JSON.parse(row.payload)));
+      await sql(
+        `insert into diarization_markdown (sub, id, filename, content, size_bytes, revision, updated_at)
+         select sub, id, $3::text, $4::text, $5::int, revision, updated_at from diarization_history
+         where sub = $1 and id = $2 and revision = $6::int
+         on conflict (sub, id) do update set
+           filename = excluded.filename, content = excluded.content, size_bytes = excluded.size_bytes,
+           revision = excluded.revision, updated_at = excluded.updated_at
+         where diarization_markdown.revision < excluded.revision`,
+        [sub, row.id, file.filename, file.content, Buffer.byteLength(file.content), row.revision],
+      ).catch((err: { code?: string }) => {
+        // Deleted meanwhile.
+        if (err?.code !== "23503") throw err;
+      });
+    }
+    if (rows.length < FILL_BATCH || Date.now() - started > budget) return;
+  }
+}
+
+type MarkdownRow = SummaryRow & { filename: string; size_bytes: number };
+
+const MARKDOWN_COLUMNS =
+  "h.id, h.title, h.started_at, h.method, h.precision_engine, h.duration_sec, h.speakers_json, h.segment_count, h.updated_at, f.filename, f.size_bytes";
+
+function markdownSummaryOf(row: MarkdownRow): MarkdownSummary {
+  const { id, title, startedAt, durationSec, speakers, speakerCount, updatedAt } = summaryOf(row);
+  return { id, filename: row.filename, title, startedAt, durationSec, speakers, speakerCount, size: Number(row.size_bytes), updatedAt };
+}
+
+export async function listMarkdownFiles(sub: string, offset = 0): Promise<{ files: MarkdownSummary[]; more: boolean }> {
+  await fillMarkdownFiles(sub, undefined, offset);
+  const rows = await sql<MarkdownRow>(
+    `select ${MARKDOWN_COLUMNS} from diarization_history h
+     left join diarization_markdown f on f.sub = h.sub and f.id = h.id
+     where h.sub = $1 order by h.started_at desc, h.id desc limit $2 offset $3`,
+    [checkSub(sub), HISTORY_PAGE_SIZE + 1, offset],
+  );
+  const files = rows.slice(0, HISTORY_PAGE_SIZE).filter((r) => r.filename !== null).map(markdownSummaryOf);
+  return { files, more: rows.length > HISTORY_PAGE_SIZE };
+}
+
+export async function readMarkdownChunk(
+  sub: string,
+  id: string,
+  index: number,
+): Promise<{ revision: number; index: number; total: number; data: string; file: MarkdownSummary }> {
+  if (index === 0) await fillMarkdownFiles(sub, checkId(id));
+  const rows = await sql<MarkdownRow & { revision: number; bytes: number; chunk: unknown }>(
+    `select ${MARKDOWN_COLUMNS}, f.revision, octet_length(f.content) as bytes,
+            substring(convert_to(f.content, 'UTF8') from $3::int for $4::int) as chunk
+     from diarization_history h join diarization_markdown f on f.sub = h.sub and f.id = h.id
+     where h.sub = $1 and h.id = $2`,
+    [checkSub(sub), checkId(id), index * HISTORY_READ_BYTES + 1, HISTORY_READ_BYTES],
+  );
+  const row = rows[0];
+  if (!row) throw new DiarizeError("Cette diarisation n’est plus dans l’historique.", 404, false, "not_found");
+  const total = Math.max(1, Math.ceil(Number(row.bytes) / HISTORY_READ_BYTES));
+  if (index >= total) throw invalid("Index de morceau hors limites.");
+  return { revision: Number(row.revision), index, total, data: asBuffer(row.chunk).toString("base64"), file: markdownSummaryOf(row) };
 }

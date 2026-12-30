@@ -74,11 +74,55 @@ export function getReportTemplate(kind: ReportKind): ReportTemplate {
   return REPORT_TEMPLATES[kind];
 }
 
+/** Same zone as the Markdown files of Interlocuteurs; the server runs in UTC. */
+const SESSION_DATE_FORMAT = new Intl.DateTimeFormat("fr-FR", { dateStyle: "full", timeStyle: "short", timeZone: "Europe/Paris" });
+const FILE_DATE = /^(?:#?[^\n]*\n+)?(?:\*\*)?Date(?:\*\*)?\s*:\s*([^\n]+)\n+(?:\*\*)?Durée(?:\*\*)?\s*:[^\n]*\n+(?:\*\*)?Locuteurs(?:\*\*)?\s*:/;
+
+/** One short line, or "" when there is no usable date. */
+export function cleanSessionDate(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const line = value.replace(/[#*_`<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 120);
+  return /\d/.test(line) ? line : "";
+}
+
+/**
+ * When the session took place: the date written in a file of Interlocuteurs,
+ * else the time its handoff gave. Never the time a text was pasted.
+ */
+export function sessionDate(opts: { markdown?: string; transcript?: string; recordedAt?: string }): string {
+  for (const text of [opts.markdown, opts.transcript]) {
+    const written = text?.slice(0, 1000).replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").trimStart().match(FILE_DATE);
+    const date = cleanSessionDate(written?.[1]);
+    if (date) return date;
+  }
+  const at = opts.recordedAt ? new Date(opts.recordedAt) : null;
+  return at && !Number.isNaN(at.getTime()) ? SESSION_DATE_FORMAT.format(at) : "";
+}
+
+const capitalized = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+const NO_DATE = /^(?:$|n\/?a$|.*(?:(?:non|pas) (?:été )?(?:précis|renseign|spécifi|mentionn|indiqu|communiqu|fourni|disponib|défini)|à compléter|inconnue|indéterminée|aucune|pas de date|manquant|absent))/i;
+
+/** Put the session date in a report that lacks it. */
+export function withSessionDate(markdown: string, kind: ReportKind, date: string): string {
+  if (!date) return markdown;
+  const shown = capitalized(date);
+  if (getReportTemplate(kind).sections.includes("Date")) {
+    return markdown.replace(/(^##[ \t]+Date[ \t]*\n)([\s\S]*?)(?=^##[ \t]|(?![\s\S]))/im, (all, head: string, body: string) => {
+      const text = body.replace(/[\s*_\-–—.:]+/g, " ").trim();
+      return NO_DATE.test(text) && !/\d/.test(text) ? `${head}\n${shown}\n\n` : all;
+    });
+  }
+  const top = markdown.split(/^##[ \t]/m)[0]!;
+  if (/^\W*Date\b/im.test(top)) return markdown;
+  return markdown.replace(/^(#[ \t][^\n]*)\n*/, `$1\n\n**Date :** ${shown}\n\n`);
+}
+
 /** Empty structured Markdown skeleton (demo / fallback). */
 export function emptyReportMarkdown(opts: {
   kind: ReportKind;
   title: string;
   createdAt?: string;
+  sessionDate?: string;
   transcriptHint?: string;
 }): string {
   const tpl = getReportTemplate(opts.kind);
@@ -86,7 +130,9 @@ export function emptyReportMarkdown(opts: {
   lines.push(`# ${tpl.label}`);
   lines.push("");
   lines.push(`**Titre :** ${opts.title.trim() || "Note"}`);
-  if (opts.createdAt) {
+  if (opts.sessionDate) {
+    lines.push(`**Date d’enregistrement :** ${capitalized(opts.sessionDate)}`);
+  } else if (opts.createdAt) {
     const d = new Date(opts.createdAt);
     if (!Number.isNaN(d.getTime())) {
       lines.push(
@@ -101,6 +147,11 @@ export function emptyReportMarkdown(opts: {
   for (const section of tpl.sections) {
     lines.push(`## ${section}`);
     lines.push("");
+    if (section === "Date" && opts.sessionDate) {
+      lines.push(capitalized(opts.sessionDate));
+      lines.push("");
+      continue;
+    }
     if (section === "Date" && opts.createdAt) {
       const d = new Date(opts.createdAt);
       if (!Number.isNaN(d.getTime())) {

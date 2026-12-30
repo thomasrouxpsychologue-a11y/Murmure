@@ -11,6 +11,7 @@ export type IngestedText = {
   diarization?: unknown;
   sourceLabel: string;
   fromInterlocuteurs?: boolean;
+  recordedAt?: string;
 };
 
 const TEXT_EXT = /\.(md|markdown|txt|text|json)$/i;
@@ -102,6 +103,7 @@ export function ingestInterlocuteursPayload(
     diarization: handoff.diarization,
     sourceLabel: "Interlocuteurs",
     fromInterlocuteurs: true,
+    recordedAt: handoff.createdAt || undefined,
   };
 }
 

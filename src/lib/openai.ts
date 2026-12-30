@@ -60,6 +60,7 @@ export async function chatReportMarkdown(opts: {
   sections: string[];
   label: string;
   writingHints?: string[];
+  sessionDate?: string;
 }): Promise<string> {
   const key = sanitizeApiKey(process.env.OPENAI_API_KEY);
   if (!key) {
@@ -92,6 +93,9 @@ export async function chatReportMarkdown(opts: {
             sectionList,
             "- Ton professionnel, français soigné ; ne pas inventer de faits absents du texte.",
             "- Si une info manque dans le texte, écris « Non précisé dans le texte ».",
+            ...(opts.sessionDate && opts.sections.includes("Date")
+              ? ["- Section « Date » : reprends la date de l’enregistrement fournie, sauf si le texte donne explicitement une autre date pour cette séance."]
+              : []),
             "- N’ajoute pas d’autres sections H2.",
             ...(hints.length
               ? ["Consignes spécifiques à ce modèle :", ...hints]
@@ -104,6 +108,7 @@ export async function chatReportMarkdown(opts: {
           role: "user",
           content: [
             opts.title?.trim() ? `Titre : ${opts.title.trim()}` : "Titre : Note",
+            ...(opts.sessionDate ? [`Date de l’enregistrement : ${opts.sessionDate}`] : []),
             "",
             "Texte (diarisation / retranscription) :",
             opts.transcript.slice(0, transcriptBudget),

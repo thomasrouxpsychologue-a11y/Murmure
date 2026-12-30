@@ -153,7 +153,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-30c");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-30f");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -606,8 +606,40 @@ async function main() {
     assert.equal((await post({ action: "save", id: entry.id, transferId: "tr_bad_1234", index: 0, total: 1, mode: "create" }, new TextEncoder().encode("{}"))).status, 400);
     assert.equal((await post({ action: "save", id: entry.id, transferId: "tr_big_1234", index: 0, total: 1, mode: "create" }, new Uint8Array(HISTORY_WRITE_BYTES + 1))).status, 413);
 
+    // The Markdown file follows the entry.
+    const markdown = await import("../src/app/api/markdown/route");
+    const { viewerTag } = await import("../src/lib/viewer-tag");
+    const getMd = async (q: string, headers: Record<string, string> = {}) => {
+      const res = await markdown.GET(new Request(`http://local/api/markdown?${q}`, { headers }));
+      return { status: res.status, json: await res.json(), cache: res.headers.get("cache-control") };
+    };
+    const storedMd = async () => (await sql<{ content: string; filename: string }>("select content, filename from diarization_markdown where sub = 'user:dev' and id = $1", [entry.id]))[0];
+    assert.match((await storedMd())!.content, /\*\*Locuteurs\*\* : Alice, Locuteur 2/);
+    const firstMd = await getMd(`id=${entry.id}`);
+    assert.equal(firstMd.cache, "private, no-store");
+    assert.ok(firstMd.json.total > 1);
+    const mdParts = [Buffer.from(firstMd.json.data, "base64")];
+    for (let i = 1; i < firstMd.json.total; i++) mdParts.push(Buffer.from((await getMd(`id=${entry.id}&index=${i}`)).json.data, "base64"));
+    assert.equal(Buffer.concat(mdParts).toString("utf8"), (await storedMd())!.content);
+    const corrected = { ...edited, markdown: "# Séance audit\n\nTexte corrigé\u0000" };
+    assert.equal((await save(corrected, "update")).status, 200);
+    assert.ok((await storedMd())!.content.endsWith("## Diarisation\n\nTexte corrigé\n"));
+    // An entry saved before files existed gets one.
+    await sql("delete from diarization_markdown where id = $1", [entry.id]);
+    assert.ok((await getMd("offset=0")).json.files.some((f: { id: string; filename: string }) => f.id === entry.id && f.filename.endsWith("_Seance_audit.md")));
+    assert.ok(await storedMd());
+    assert.equal((await store.listMarkdownFiles("bob")).files.length, 0);
+    await assert.rejects(store.readMarkdownChunk("bob", entry.id, 0), /historique/);
+    const nonce = "n".repeat(24);
+    assert.equal((await getMd(`n=${nonce}&v=${viewerTag(nonce, "user:dev")}`)).json.viewer, viewerTag(nonce, "user:dev"));
+    assert.equal((await getMd(`n=${nonce}&v=${viewerTag(nonce, "bob")}`)).json.code, "other_viewer");
+    assert.equal((await getMd("offset=0", { "sec-fetch-site": "cross-site" })).status, 403);
+    assert.deepEqual(Object.keys(markdown).filter((k) => /^(GET|POST|PUT|PATCH|DELETE)$/.test(k)), ["GET"]);
+
     assert.equal((await post({ action: "delete", id: entry.id })).status, 200);
     assert.equal((await get(`id=${entry.id}`)).status, 404);
+    assert.equal(await storedMd(), undefined, "deleting the entry deletes its file");
+    assert.equal((await getMd(`id=${entry.id}`)).status, 404);
     assert.equal((await save(entry, "update")).status, 404, "an edit does not bring back a deleted entry");
     console.log("ok history save, edit, viewer scope and delete");
   }

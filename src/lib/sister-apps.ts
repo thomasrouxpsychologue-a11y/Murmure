@@ -1,6 +1,6 @@
 /** Live sister apps on Cursor hosting (same product family). */
 
-export const MURMURE_LIVE_URL = "https://murmure.apps.grok.bot";
+export const MURMURE_LIVE_URL = "https://murmure-5075.apps.grok.bot";
 export const INTERLOCUTEURS_LIVE_URL = "https://interlocuteurs.apps.grok.bot";
 
 export const HANDOFF_TYPE = "murmure-interlocuteurs-handoff-v1" as const;
