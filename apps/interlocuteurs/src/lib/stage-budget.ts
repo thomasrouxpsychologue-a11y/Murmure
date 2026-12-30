@@ -125,6 +125,7 @@ function fullError(budget: number, alone: boolean): DiarizeError {
     507,
     false,
     STAGING_FULL_CODE,
+    alone,
   );
 }
 

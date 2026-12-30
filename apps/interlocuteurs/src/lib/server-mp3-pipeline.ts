@@ -67,12 +67,6 @@ export const STAGE_MAX_PART_BYTES = GATEWAY_MAX_BYTES; // 512 KiB
 export const STAGE_TTL_MS = 60 * 60 * 1000;
 /** Idle time after which an import is dropped. Until then it can be resumed, unless its space is needed. */
 export const IMPORT_TTL_MS = 12 * 60 * 60 * 1000;
-/**
- * Imports one viewer may have open. A two-hour session holds about 60 MiB
- * (55 MiB of prepared audio and its transcribed parts), so eight fill
- * STAGING_BUDGET_BYTES. Longer imports meet that budget sooner.
- */
-export const STAGE_MAX_UPLOADS_PER_VIEWER = 8;
 
 /** Prepared ADPCM rows share the parts table above the upload slice range. */
 const PREPARED_BASE = 100_000;
@@ -203,16 +197,6 @@ export async function assertStageOwner(sub: string, uploadId: string): Promise<S
   return meta;
 }
 
-async function evictOldestUploads(sub: string): Promise<void> {
-  const open = await sql<{ upload_id: string }>(
-    `select upload_id from audio_stage_uploads where sub = $1 order by created_at desc`,
-    [sub],
-  );
-  for (const r of open.slice(STAGE_MAX_UPLOADS_PER_VIEWER - 1)) {
-    await deleteUpload(sub, r.upload_id);
-  }
-}
-
 type StageChunk = {
   sub: string;
   uploadId: string;
@@ -263,8 +247,7 @@ async function storeChunk(opts: StageChunk): Promise<{ staged: number; total: nu
   let meta = await loadUpload(sub, uploadId);
   if (!meta) {
     await sweepStaleStages();
-    await evictOldestUploads(sub);
-    // Refuse a file that cannot fit before it is sent.
+    // No fixed number of open imports: refuse a file that cannot fit before it is sent.
     const whole = chunkIndex < chunkTotal - 1 ? Math.min(STAGE_MAX_TOTAL_BYTES, chunkTotal * bytes.length) : bytes.length;
     await ensureStaging(sub, uploadId, asked ? Math.min(STREAM_AHEAD_BYTES, asked.size) : whole);
     await sql(

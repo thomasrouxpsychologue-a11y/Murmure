@@ -57,6 +57,7 @@ type ApiResponse = {
   detail?: string;
   retryable?: boolean;
   code?: string;
+  alone?: boolean;
   prepared?: boolean;
   prepareStep?: number;
   preparedSec?: number;
@@ -95,6 +96,7 @@ class ApiError extends Error {
     readonly status: number,
     readonly retryable: boolean,
     readonly code?: string,
+    readonly alone = false,
   ) {
     super(message);
     this.name = "ApiError";
@@ -160,6 +162,7 @@ async function postOnce(
       res.status,
       json.retryable ?? isRetryableStatus(res.status),
       json.code,
+      json.alone === true,
     );
   }
   return json;
@@ -216,6 +219,11 @@ const resumable = new WeakMap<Error, "auto" | "manual">();
 /** Whether an import stopped by `err` kept its progress: "auto" carries on by itself, "manual" waits for the user. */
 export function canResume(err: unknown): "auto" | "manual" | null {
   return (err instanceof Error && resumable.get(err)) || null;
+}
+
+/** Whether `err` says the server's temporary storage is taken by other work and may free up later. */
+export function isRoomMissing(err: unknown): boolean {
+  return err instanceof ApiError && (err.code === "database_full" || (err.code === "staging_full" && !err.alone));
 }
 
 function untilAborted(wait: Promise<void>, signal?: AbortSignal): Promise<void> {
@@ -323,6 +331,8 @@ type Callbacks = {
   onResume?: (detail: string) => void;
   /** Remember the import and leave it on the server until `releaseImport`. */
   keepUntilSaved?: boolean;
+  /** The caller owns the device copy behind the slices and frees it itself. */
+  retainSlices?: boolean;
 };
 
 /** An unfinished import as the server knows it. */
@@ -438,12 +448,12 @@ export async function diarizeServerMp3Parts(opts: Callbacks & {
         size,
         streamed,
         fingerprint: again?.job.fingerprint ?? (await fingerprintOf(opts.parts)),
-        spool: spoolOf(opts.parts) ?? again?.job.spool,
+        spool: opts.retainSlices ? undefined : (spoolOf(opts.parts) ?? again?.job.spool),
         at: Date.now(),
       });
-      if (again?.job.spool && spoolOf(opts.parts) && again.job.spool !== spoolOf(opts.parts)) void dropSpool(again.job.spool);
+      if (!opts.retainSlices && again?.job.spool && spoolOf(opts.parts) && again.job.spool !== spoolOf(opts.parts)) void dropSpool(again.job.spool);
       // A copy on the device lets a reloaded page finish the upload by itself.
-      if (total > 1 && !uploaded && opts.parts.length && !pendingImport(uploadId)?.spool) {
+      if (!opts.retainSlices && total > 1 && !uploaded && opts.parts.length && !pendingImport(uploadId)?.spool) {
         void keepOnDevice(opts.parts).then((spool) => {
           if (!spool) return;
           if (uploaded || !pendingImport(uploadId)) void dropSpool(spool);
@@ -519,7 +529,7 @@ export async function diarizeServerMp3Parts(opts: Callbacks & {
     const start = again?.progress?.prepareStep;
     for (let repair = 0; repair < 4 && !prepared; repair++) {
       try {
-        prepared = await run(start, total === 1 ? (opts.parts[0] ?? null) : null, heavy ? 8 : 4);
+        prepared = await run(start, total === 1 && opts.parts[0] ? await loadSlice(opts.parts[0]) : null, heavy ? 8 : 4);
       } catch (err) {
         const missing = err instanceof ApiError ? err.code?.match(/^missing:(\d+)$/) : null;
         if (!missing) throw err;
@@ -736,6 +746,7 @@ export async function diarizePartsParallel(opts: Callbacks & {
         onProgress: opts.onProgress,
         onResume: opts.onResume,
         keepUntilSaved: opts.keepUntilSaved,
+        retainSlices: opts.retainSlices,
         streamed: opts.gateway.streamed,
         uploadId,
         options: opts.options,
@@ -743,12 +754,12 @@ export async function diarizePartsParallel(opts: Callbacks & {
         originalName: opts.gateway.uploadName,
         originalMime: opts.gateway.uploadMime,
       });
-      void dropSlices(parts);
+      if (!opts.retainSlices) void dropSlices(parts);
       return out;
     } catch (err) {
       if (statusOf(err) !== 413 || !size) {
         // After a lost session or a passing failure the same slices are sent again.
-        if (!isAuthSessionError(err) && !(opts.keepUntilSaved && canResume(err))) void dropSlices(parts);
+        if (!opts.retainSlices && !isAuthSessionError(err) && !(opts.keepUntilSaved && canResume(err))) void dropSlices(parts);
         throw err;
       }
       opts.onRemaining?.(null);

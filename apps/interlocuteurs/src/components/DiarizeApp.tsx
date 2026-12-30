@@ -11,6 +11,7 @@ import { useDiarize } from "../lib/use-diarize";
 import { DesktopLayout } from "./DesktopLayout";
 import { DiarizationHistory } from "./DiarizationHistory";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
+import { AddToQueue, ImportQueuePanel } from "./ImportQueuePanel";
 import { PausedImports } from "./PausedImports";
 import { PeopleStep } from "./PeopleStep";
 
@@ -33,9 +34,9 @@ export function DiarizeApp({ surface }: Props) {
    * Byte-copy first, then clear — otherwise import flashes and diarize reads empty.
    */
   function onFileInputChange(input: HTMLInputElement) {
-    const file = input.files?.[0];
-    if (!file) return;
-    void d.importPickedFile(file, () => {
+    const files = Array.from(input.files ?? []);
+    if (!files.length) return;
+    void d.importPickedFiles(files, () => {
       input.value = "";
     });
   }
@@ -54,6 +55,10 @@ export function DiarizeApp({ surface }: Props) {
   // Also block while the private Cursor session is lost (HTML gate).
   const canImport =
     !d.authSessionLost && (openAiOnly ? openaiUp : openaiUp || precisionUp);
+
+  // More files may join the waiting list while an import runs.
+  const adding = d.queue.items.some((i) => i.state === "loading");
+  const pickerOff = adding || d.apiStatus == null || !canImport;
 
   const options = (
     <div className="import-options">
@@ -80,8 +85,13 @@ export function DiarizeApp({ surface }: Props) {
   const step = d.awaiting ? (
     <PeopleStep
       file={d.awaiting}
-      disabled={!canImport}
-      extra={options}
+      disabled={!canImport || d.queueDraft?.count === 0}
+      extra={
+        <>
+          {options}
+          <AddToQueue d={d} disabled={!canImport} />
+        </>
+      }
       autoFocus={surface === "desktop"}
       onStart={(choice) => void d.startImport(choice)}
       onSkip={() => void d.startImport()}
@@ -140,7 +150,7 @@ export function DiarizeApp({ surface }: Props) {
               <>
               <p className="drop-title">Import Plaud (audio)</p>
               <p className="drop-hint">
-                Choisissez un export Plaud (WAV, MP3, M4A, AAC, ALAC, FLAC, OGG, CAF, WEBM…). Sans type MIME (iOS) : détection automatique + conversion serveur.
+                Choisissez un ou plusieurs exports Plaud (WAV, MP3, M4A, AAC, ALAC, FLAC, OGG, CAF, WEBM…). Sans type MIME (iOS) : détection automatique + conversion serveur.
               </p>
               <p className="plaud-badge" role="note">
                 Diarisation · Plaud → texte
@@ -153,23 +163,26 @@ export function DiarizeApp({ surface }: Props) {
                 */}
                 <label
                   className={`solid-btn file-picker-label${
-                    d.busy || d.apiStatus == null || !canImport ? " is-disabled" : ""
+                    pickerOff ? " is-disabled" : ""
                   }`}
-                  aria-disabled={d.busy || d.apiStatus == null || !canImport}
+                  aria-disabled={pickerOff}
                 >
-                  {d.busy
-                    ? "Diarisation…"
-                    : d.apiStatus == null
-                      ? "Vérification…"
-                      : !canImport
-                        ? "OpenAI indisponible"
-                        : "Importer audio Plaud"}
+                  {d.apiStatus == null
+                    ? "Vérification…"
+                    : !canImport
+                      ? d.busy ? "Diarisation…" : "OpenAI indisponible"
+                      : adding
+                        ? "Ajout des fichiers…"
+                        : d.busy || d.queue.active
+                          ? "Ajouter des fichiers"
+                          : "Importer audio Plaud"}
                   <input
                     ref={inputRef}
                     className="file-input"
                     type="file"
+                    multiple
                     accept={PLAUD_FILE_ACCEPT}
-                    disabled={d.busy || d.apiStatus == null || !canImport}
+                    disabled={pickerOff}
                     onChange={(e) => {
                       void onFileInputChange(e.target);
                     }}
@@ -195,6 +208,7 @@ export function DiarizeApp({ surface }: Props) {
               </p>
             ) : null}
             <PausedImports d={d} canImport={canImport} />
+            <ImportQueuePanel d={d} canImport={canImport} />
             {d.authSessionLost ? (
               <div className="auth-reconnect" role="alert">
                 <p className="auth-reconnect-copy">

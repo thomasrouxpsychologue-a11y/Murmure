@@ -14,7 +14,7 @@ import {
   WHOLE_COPY_BYTES,
 } from "./audio-limits";
 import { openFrameIndex } from "./frame-index";
-import { openSpool, resliceLazy, slicesOfBlob, type Spool } from "./slice-store";
+import { closeSlices, openSpool, reopenSpool, resliceLazy, slicesOfBlob, spoolOf, type Spool } from "./slice-store";
 import { canReduceWav, parseWavInfo, Pcm16kReducer, wavHeader16k } from "./wav-split";
 
 export { CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES, sizeCap, UPLOAD_MAX_BYTES } from "./audio-limits";
@@ -65,7 +65,8 @@ async function isStream(blob: Blob): Promise<boolean> {
 }
 
 /** Storage for a large file on Safari, or null to keep it in memory. */
-async function spoolFor(size: number): Promise<Spool | null> {
+async function spoolFor(size: number, aside = false): Promise<Spool | null> {
+  if (aside) return openSpool(size, true);
   if (size <= WHOLE_COPY_BYTES || !isAppleWebKit()) return null;
   try {
     return await openSpool(size);
@@ -171,6 +172,8 @@ async function reduceWavToSlices(
   blob: Blob,
   budget: number,
   onProgress?: ClientChunkProgress,
+  aside = false,
+  guard: <T>(work: () => Promise<T>) => Promise<T> = (work) => work(),
 ): Promise<File[] | null> {
   const head = new Uint8Array(await blob.slice(0, Math.min(blob.size, 256 * 1024)).arrayBuffer());
   const info = parseWavInfo(head);
@@ -192,13 +195,13 @@ async function reduceWavToSlices(
   const total = Math.max(1, Math.ceil(estimate / budget));
   assertStagedSize(estimate);
 
-  const spool = await spoolFor(estimate);
+  const spool = await guard(() => spoolFor(estimate, aside));
   if (spool) {
     try {
-      return await reduceToSpool(blob, info, frames, budget, target, spool, total, onProgress);
+      return await guard(() => reduceToSpool(blob, info, frames, budget, target, spool, total, onProgress));
     } catch (err) {
       await spool.drop().catch(() => undefined);
-      if (err instanceof RangeError || (err instanceof DOMException && /^Not(Readable|Found)Error$/.test(err.name))) throw err;
+      if (aside || err instanceof RangeError || (err instanceof DOMException && /^Not(Readable|Found)Error$/.test(err.name))) throw err;
       noSpool(estimate);
     }
   }
@@ -277,6 +280,130 @@ export async function prepareClientWhisperParts(
     method: "server-mp3",
     uploadName: name,
     uploadMime: blob.type || "application/octet-stream",
+  };
+}
+
+const unreadable = (err: unknown) =>
+  err instanceof RangeError || (err instanceof DOMException && /^Not(Readable|Found)Error$/.test(err.name));
+
+/** Copy bytes to a device copy of their own, a window at a time. */
+async function sealCopy(size: number, windows: AsyncIterable<Uint8Array>): Promise<{ id: string; size: number }> {
+  const spool = await openSpool(size, true);
+  try {
+    for await (const w of windows) await spool.write(w);
+    return await spool.seal();
+  } catch (err) {
+    await spool.drop().catch(() => undefined);
+    throw err;
+  }
+}
+
+async function* blobWindows(blob: Blob, onProgress?: ClientChunkProgress) {
+  const total = Math.ceil(blob.size / CLIENT_UPLOAD_BYTES);
+  for (let off = 0; off < blob.size; off += 1024 * 1024) {
+    const end = Math.min(blob.size, off + 1024 * 1024);
+    const bytes = new Uint8Array(await blob.slice(off, end).arrayBuffer());
+    if (bytes.length !== end - off) throw new RangeError("Lecture du fichier interrompue. Réimportez-le depuis Fichiers.");
+    onProgress?.({ index: Math.min(total, Math.ceil(end / CLIENT_UPLOAD_BYTES)), total });
+    yield bytes;
+  }
+}
+
+async function* partWindows(parts: File[]) {
+  for (const p of parts) {
+    yield new Uint8Array(
+      await p.arrayBuffer().catch(() => {
+        throw new RangeError("Lecture du fichier interrompue. Réimportez-le depuis Fichiers.");
+      }),
+    );
+  }
+}
+
+/** What a waiting file needs to be sent when its turn comes. */
+export type StoredAudio = {
+  uploadName: string;
+  uploadMime: string;
+  streamed?: boolean;
+  /** Bytes to send. */
+  size: number;
+  /** Device copy of those bytes. */
+  spool: string;
+};
+
+/** The device has no room, or no storage, for a waiting file. */
+export class NoDeviceRoom extends Error {}
+
+/**
+ * Keep a waiting file in the device's storage, so that any number of them
+ * costs disk space and almost no memory. Same bytes as prepareClientWhisperParts.
+ */
+export async function storeForLater(blob: Blob, fileName: string, onProgress?: ClientChunkProgress): Promise<StoredAudio> {
+  const budget = sliceBudget(CLIENT_UPLOAD_BYTES);
+  const sniffed = sniffAudioExt(await blob.slice(0, 16).arrayBuffer());
+  if (!blob.size) throw new Error("Fichier audio vide.");
+  const room = async <T>(work: () => Promise<T>): Promise<T> => {
+    try {
+      return await work();
+    } catch (err) {
+      if (unreadable(err)) throw new Error("Lecture du fichier interrompue. Réimportez-le depuis Fichiers.");
+      throw new NoDeviceRoom("storage");
+    }
+  };
+  if (sniffed === "wav" && blob.size > budget) {
+    let refused = false;
+    let reduced: File[] | null = null;
+    try {
+      reduced = await reduceWavToSlices(blob, budget, onProgress, true, (work) =>
+        work().catch((err) => {
+          refused = !unreadable(err);
+          throw err;
+        }),
+      );
+    } catch (err) {
+      if (refused) throw new NoDeviceRoom("storage");
+      throw err;
+    }
+    const id = reduced && spoolOf(reduced);
+    if (reduced && id) {
+      closeSlices(reduced);
+      return { uploadName: "audio.wav", uploadMime: "audio/wav", size: reduced.reduce((n, p) => n + p.size, 0), spool: id };
+    }
+  }
+  const streamed = blob.size > STAGE_TOTAL_BYTES && (sniffed === "mp3" || sniffed === "aac") && (await isStream(blob));
+  assertStagedSize(blob.size, streamed ? STREAM_MAX_BYTES : STAGE_TOTAL_BYTES);
+  const { id, size } = await room(() => sealCopy(blob.size, blobWindows(blob, onProgress)));
+  return { ...(streamed ? { streamed } : {}), uploadName: fileName, uploadMime: blob.type || "application/octet-stream", size, spool: id };
+}
+
+/** Move slices already prepared to a device copy of their own. */
+export async function storePrepared(prepared: ClientChunkResult): Promise<StoredAudio> {
+  const { parts, uploadName, uploadMime, streamed } = prepared;
+  const size = parts.reduce((n, p) => n + p.size, 0);
+  const meta = { ...(streamed ? { streamed } : {}), uploadName, uploadMime, size };
+  const known = spoolOf(parts);
+  if (known) {
+    closeSlices(parts);
+    return { ...meta, spool: known };
+  }
+  try {
+    return { ...meta, spool: (await sealCopy(size, partWindows(parts))).id };
+  } catch (err) {
+    if (unreadable(err)) throw err;
+    throw new NoDeviceRoom("storage");
+  }
+}
+
+/** The slices of a stored file, or null when its copy is gone. */
+export async function loadStored(audio: StoredAudio): Promise<ClientChunkResult | null> {
+  const parts = await reopenSpool(audio.spool, audio.size, sliceBudget(CLIENT_UPLOAD_BYTES));
+  if (!parts) return null;
+  return {
+    ...(audio.streamed ? { streamed: true } : {}),
+    parts,
+    chunked: parts.length > 1,
+    method: "server-mp3",
+    uploadName: audio.uploadName,
+    uploadMime: audio.uploadMime,
   };
 }
 

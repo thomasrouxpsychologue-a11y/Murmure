@@ -414,6 +414,7 @@
 
 .desk .resume-note,
 .desk .paused-import,
+.desk .import-queue,
 .desk .auth-reconnect {
   margin: 0;
 }

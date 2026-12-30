@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { adpcmBytesFor } from "../src/lib/adpcm";
-import { CLIENT_UPLOAD_BYTES, MAX_AUDIO_SECONDS, MIN_UPLOAD_BYTES, PCM_RATE, SESSION_AUDIO_SECONDS, STAGING_BUDGET_BYTES, STREAM_HELD_BYTES, STREAM_MAX_BYTES, STREAM_SLICE_LIMIT } from "../src/lib/audio-limits";
+import { CLIENT_UPLOAD_BYTES, MAX_AUDIO_SECONDS, MIN_UPLOAD_BYTES, PCM_RATE, STAGING_BUDGET_BYTES, STREAM_HELD_BYTES, STREAM_MAX_BYTES, STREAM_SLICE_LIMIT } from "../src/lib/audio-limits";
 import { bundledFfmpegPath } from "../src/lib/ffmpeg-normalize";
 
 const MIB = 1024 * 1024;
@@ -27,27 +27,39 @@ export async function auditResumeServer() {
   assert.ok(MAX_AUDIO_SECONDS >= 8 * 3600);
   assert.ok(8 * 3600 * 40_000 <= STREAM_MAX_BYTES && STREAM_SLICE_LIMIT * MIN_UPLOAD_BYTES >= STREAM_MAX_BYTES);
   assert.ok(STREAM_HELD_BYTES + adpcmBytesFor(MAX_AUDIO_SECONDS * PCM_RATE) + 32 * MIB <= STAGING_BUDGET_BYTES);
-  assert.ok(pipe.STAGE_MAX_UPLOADS_PER_VIEWER > 2);
-  assert.ok(pipe.STAGE_MAX_UPLOADS_PER_VIEWER * adpcmBytesFor(SESSION_AUDIO_SECONDS * PCM_RATE) <= STAGING_BUDGET_BYTES);
 
   await sql(`truncate audio_stage_parts, audio_stage_results, audio_stage_speakers, audio_stage_uploads`);
   const open = async () => (await sql<{ upload_id: string }>(`select upload_id from audio_stage_uploads where sub = 'carol'`)).map((r) => r.upload_id);
-  for (let i = 0; i < pipe.STAGE_MAX_UPLOADS_PER_VIEWER; i++) {
+  // Only the shared budget limits open imports, never a fixed number.
+  const MANY = 40;
+  for (let i = 0; i < MANY; i++) {
     await pipe.stageAudioChunk({ sub: "carol", uploadId: `many_import_${i}`, chunkIndex: 0, chunkTotal: 1, bytes: new Uint8Array(8) });
   }
-  assert.equal((await open()).length, pipe.STAGE_MAX_UPLOADS_PER_VIEWER);
+  assert.equal((await open()).length, MANY);
   await sql(`update audio_stage_uploads set created_at = now() - interval '3 hours' where upload_id = 'many_import_0'`);
   await pipe.sweepStaleStages();
   assert.ok((await open()).includes("many_import_0"), "an import idle for three hours can still be resumed");
   await pipe.stageAudioChunk({ sub: "carol", uploadId: "many_import_x", chunkIndex: 0, chunkTotal: 1, bytes: new Uint8Array(8) });
-  assert.equal((await open()).length, pipe.STAGE_MAX_UPLOADS_PER_VIEWER);
-  assert.ok(!(await open()).includes("many_import_0"), "the longest idle import gives way");
+  assert.equal((await open()).length, MANY + 1);
+  assert.ok((await open()).includes("many_import_0"), "another import evicts none while there is room");
+  const budget = await import("../src/lib/stage-budget");
+  budget.setStagingBudget((MANY + 1) * 8);
+  try {
+    await pipe.stageAudioChunk({ sub: "carol", uploadId: "many_import_y", chunkIndex: 0, chunkTotal: 1, bytes: new Uint8Array(8) });
+    assert.ok(!(await open()).includes("many_import_0"), "the longest idle import gives way when room is short");
+    await assert.rejects(
+      pipe.stageAudioChunk({ sub: "carol", uploadId: "many_import_z", chunkIndex: 0, chunkTotal: 1, bytes: new Uint8Array(8) }),
+      (err: { code?: string; alone?: boolean }) => err.code === "staging_full" && !err.alone,
+    );
+  } finally {
+    budget.setStagingBudget(undefined);
+  }
   assert.equal(await pipe.importProgress("dave", "many_import_1"), null, "progress stays private");
   await sql(`update audio_stage_uploads set created_at = now() - interval '13 hours' where upload_id = 'many_import_1'`);
   await pipe.sweepStaleStages();
   assert.ok(!(await open()).includes("many_import_1"));
   await sql(`truncate audio_stage_parts, audio_stage_uploads`);
-  console.log(`ok ${pipe.STAGE_MAX_UPLOADS_PER_VIEWER} imports open at once, idle imports kept for hours`);
+  console.log(`ok ${MANY + 1} imports open at once within the budget, idle imports kept for hours`);
 
   // The transcript of an 8 h recording is saved with its whole Markdown file.
   {

@@ -14,7 +14,7 @@ const STALE_MS = 24 * 3600 * 1000;
 const TX_MS = 15_000;
 
 type Reader = (from: number, to: number) => Promise<ArrayBuffer>;
-type Source = { size: number; read: Reader; blob?: Blob; drop?: () => Promise<void>; spool?: string };
+type Source = { size: number; read: Reader; blob?: Blob; drop?: () => Promise<void>; close?: () => void; spool?: string };
 
 const sources = new WeakMap<File, { source: Source; from: number; to: number }>();
 
@@ -76,6 +76,11 @@ export function spoolOf(parts: File[]): string | undefined {
   return (parts[0] && sources.get(parts[0]))?.source.spool;
 }
 
+/** Let go of the connection to a device copy and keep its bytes. */
+export function closeSlices(parts: File[]): void {
+  (parts[0] && sources.get(parts[0]))?.source.close?.();
+}
+
 /* ---------- Device storage ---------- */
 
 function within<T>(work: Promise<T>, ms = TX_MS): Promise<T> {
@@ -111,10 +116,14 @@ export type Spool = {
   patch: (head: Uint8Array) => Promise<void>;
   slices: (budget: number) => Promise<File[]>;
   drop: () => Promise<void>;
+  /** Finish the copy and close it; `reopenSpool(id, size, …)` reads it again. */
+  seal: () => Promise<{ id: string; size: number }>;
 };
 
 /** The copy this page made last. A page prepares one import at a time. */
 let latest: (() => Promise<void>) | null = null;
+
+let sweptAt = 0;
 
 const range = (k: string) => IDBKeyRange.bound([k, 0], [k, Infinity]);
 
@@ -174,13 +183,18 @@ function reader(c: ReturnType<typeof connect>, id: string) {
     }
     return out.buffer;
   };
-  return { block, drop, read };
+  const close = () => {
+    cached = null;
+    c.close();
+  };
+  return { block, drop, read, close };
 }
 
 /** Copies that unfinished imports still need. */
-let inUse: () => string[] = () => [];
+const owners: (() => string[])[] = [];
+const inUse = () => owners.flatMap((ids) => ids());
 export function protectSpools(ids: () => string[]) {
-  inUse = ids;
+  owners.push(ids);
 }
 
 /** The slices of a copy made before the page was reloaded, or null when it is gone. */
@@ -194,7 +208,7 @@ export async function reopenSpool(id: string, size: number, budget: number): Pro
       c.close();
       return null;
     }
-    return lazySlices({ size, read: r.read, drop: r.drop, spool: id }, budget);
+    return lazySlices({ size, read: r.read, drop: r.drop, close: r.close, spool: id }, budget);
   } catch {
     return null;
   }
@@ -233,9 +247,14 @@ export async function openSpool(size: number, aside = false): Promise<Spool> {
   const tx = c.tx;
   const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
-  const keys = await tx<IDBValidKey[]>("readonly", (s) => s.getAllKeys());
-  for (const k of new Set(keys.map((key) => String((key as IDBValidKey[])[0])))) {
-    if (Date.now() - parseInt(k, 10) > STALE_MS) await tx("readwrite", (s) => void s.delete(range(k)));
+  // A waiting list opens many copies in a row; one sweep a minute is enough for them.
+  if (!aside || Date.now() - sweptAt > 60_000) {
+    sweptAt = Date.now();
+    const keys = await tx<IDBValidKey[]>("readonly", (s) => s.getAllKeys());
+    const kept = new Set(inUse());
+    for (const k of new Set(keys.map((key) => String((key as IDBValidKey[])[0])))) {
+      if (Date.now() - parseInt(k, 10) > STALE_MS && !kept.has(k)) await tx("readwrite", (s) => void s.delete(range(k)));
+    }
   }
 
   let count = 0;
@@ -249,7 +268,7 @@ export async function openSpool(size: number, aside = false): Promise<Spool> {
     count++;
     fill = 0;
   };
-  const { block, drop, read } = reader(c, id);
+  const { block, drop, read, close } = reader(c, id);
   if (!aside) latest = async () => (inUse().includes(id) ? undefined : drop());
   return {
     write: async (bytes) => {
@@ -271,7 +290,13 @@ export async function openSpool(size: number, aside = false): Promise<Spool> {
     slices: async (budget) => {
       await flush();
       cur = new Uint8Array(0);
-      return lazySlices({ size: total, read, drop, spool: id }, budget);
+      return lazySlices({ size: total, read, drop, close, spool: id }, budget);
+    },
+    seal: async () => {
+      await flush();
+      cur = new Uint8Array(0);
+      close();
+      return { id, size: total };
     },
     drop,
   };
