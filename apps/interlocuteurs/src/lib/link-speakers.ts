@@ -23,8 +23,13 @@ const ANCHOR_SEC = 2.5;
 /** Below this, a voice without a match is attached to the closest group. */
 const MIN_NEW_VOICE_SEC = 4;
 const MIN_ATTACH = 0.3;
-/** With a requested count, clearly identical voices are still kept together. */
-const IDENTICAL_VOICE = 0.65;
+/**
+ * With a requested count, voices this similar are still kept together.
+ * Holding closer ones apart to reach the count mostly cuts one person in two.
+ */
+const IDENTICAL_VOICE = 0.55;
+/** With fewer voices than requested, a voice this brief may found a group when it resembles none. */
+const MIN_FOUNDING_SEC = 1.2;
 
 type Node = {
   piece: number;
@@ -161,6 +166,23 @@ export function linkSpeakers(input: Piece[], speakerCount?: number): Piece[] {
   }
   if (target) {
     while (alive.size > target) merge(...best(true)!.at);
+    // A quiet participant often speaks only briefly in each part.
+    while (alive.size < target) {
+      let pick = -1;
+      let low = MIN_ATTACH;
+      nodes.forEach((n, i) => {
+        if (!n.vec || n.sec >= ANCHOR_SEC || n.sec < MIN_FOUNDING_SEC || anchors.includes(i)) return;
+        const one: Group = { nodes: [i], sec: n.sec };
+        const top = Math.max(...[...alive].map((k) => score(one, groups[k]!)));
+        if (top < low) {
+          low = top;
+          pick = i;
+        }
+      });
+      if (pick < 0) break;
+      alive.add(groups.push({ nodes: [pick], sec: nodes[pick]!.sec }) - 1);
+      anchors.push(pick);
+    }
   } else {
     // A brief voice heard in a single part is far more often a stray split.
     for (const i of [...alive].sort((x, y) => groups[x]!.sec - groups[y]!.sec)) {

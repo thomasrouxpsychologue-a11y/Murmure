@@ -166,7 +166,7 @@ export function DiarizeResultPanel({
         </p>
       ) : null}
 
-      {transcriptFirst ? null : <SpeakerEditor speakers={result.speakers} onRename={onRename} />}
+      {transcriptFirst ? null : <SpeakerEditor speakers={result.speakers} people={result.people} onRename={onRename} />}
 
       <div className="narration" aria-label="Texte diarisé">
         {turns.length === 0 ? (
@@ -189,7 +189,7 @@ export function DiarizeResultPanel({
         )}
       </div>
 
-      {transcriptFirst ? <SpeakerEditor speakers={result.speakers} onRename={onRename} /> : null}
+      {transcriptFirst ? <SpeakerEditor speakers={result.speakers} people={result.people} onRename={onRename} /> : null}
 
       <div className="md-toggle-row result-secondary">
         <button

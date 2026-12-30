@@ -225,3 +225,11 @@
     gap: 0.35rem;
   }
 }
+
+.desk.ipad .people-chip button,
+.desk.ipad .people-link,
+.desk.ipad .people-order .engine-option,
+.desk.ipad .speaker-choice {
+  min-height: 44px;
+  min-width: 44px;
+}

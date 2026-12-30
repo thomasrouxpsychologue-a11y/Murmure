@@ -17,7 +17,9 @@ import { CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES, STAGE_SLICE_LIMIT, STAGE_TOTAL_
 import { prepareClientWhisperParts } from "../src/lib/client-audio-chunk";
 import { buildDiarizationResult, resultToTurns } from "../src/lib/diarization-build";
 import { diarizeServerMp3Parts, stitchPieces } from "../src/lib/diarize-chunks";
-import { parseSpeakerCount, parseVocabulary } from "../src/lib/import-options";
+import { effectiveSpeakerCount, parsePeople, parseSpeakerCount, parseVocabulary, vocabularyWithPeople } from "../src/lib/import-options";
+import { nameSpeakers } from "../src/lib/name-speakers";
+import { forgetPeople, loadPeople, savePeople } from "../src/lib/people-memory";
 import { linkSpeakers } from "../src/lib/link-speakers";
 import { assemblePieces, packVoice, refineTurns, unpackVoice } from "../src/lib/turn-refinement";
 import { withTimedText } from "../src/lib/word-timing";
@@ -269,7 +271,54 @@ async function main() {
   ]);
   assert.equal(flat(assembled), "un deux trois quatre cinq ?");
   assert.equal(flat(assemblePieces(pieces)), flat(stitchPieces(linkSpeakers(pieces))), "untimed parts keep the plain join");
+  // One print per part is missing: with a requested count, the windows keep the second voice apart.
+  const part = (offset: number, tag: string): Piece => ({
+    offset,
+    length: 12,
+    raw: [{ speaker: `${tag}:A`, text: "un", start: 0, end: 6 }, { speaker: `${tag}:B`, text: "deux", start: 6, end: 12 }],
+    voices: { [`${tag}:A`]: { vec: va } },
+    windows: [win(1, va), win(7, vb)],
+  });
+  const partial = [part(0, "0_0"), part(20, "0_20000")];
+  assert.deepEqual(assemblePieces(partial, 2).map((s) => s.speaker), ["S1", "S2", "S1", "S2"]);
+  assert.equal(flat(assemblePieces(partial)), flat(stitchPieces(linkSpeakers(partial))));
   console.log("ok word timing, voice check and boundary review");
+
+  {
+    // The engine gave two clearly different voices one label.
+    const sentence = "Nous reprenons ensemble le planning de la semaine prochaine.";
+    const vc = voice(0, 0, 1, 0).vec;
+    const heard = [va, vb, va, vb, va];
+    const merged = heard.flatMap((_, i) => line("S1", sentence, i * 6, 0)).concat(line("S2", sentence, 30, 1), line("S2", sentence, 36, 1));
+    const over = (v: number[], i: number) => [0, 1, 2].map((t) => win(i * 6 + t, v));
+    const mixed = heard.flatMap(over).concat(over(vc, 5), over(vc, 6));
+    const count = (l: { speaker: string }[]) => new Set(l.map((s) => s.speaker)).size;
+    const seeds = { S1: [va], S2: [vc] };
+    assert.equal(count(refineTurns(merged, mixed, seeds)), 2, "no split without a count");
+    assert.equal(count(refineTurns(merged, mixed, seeds, 2)), 2, "no split once the count is met");
+    const split = refineTurns(merged, mixed, seeds, 3);
+    assert.equal(flat(split), flat(merged));
+    assert.equal(count(split), 3, "a merged voice is split when a voice is missing");
+    const at = (t: number) => split.find((s) => s.start! >= t)!.speaker;
+    assert.equal(at(0), at(12));
+    assert.equal(at(6), at(18));
+    assert.notEqual(at(0), at(6));
+    assert.equal(count(refineTurns(merged, mixed, seeds, 5)), 3, "a listed person who stayed silent adds no voice");
+    const alone = refineTurns(merged.filter((w) => w.speaker === "S1"), mixed.slice(0, 15), { S1: [va] }, 2);
+    assert.equal(count(alone), 2, "a single label can hold two voices");
+    const same = heard.flatMap((_, i) => over(va, i)).concat(over(vc, 5), over(vc, 6));
+    assert.equal(count(refineTurns(merged, same, seeds, 3)), 2);
+
+    // A brief voice unlike the others founds its own group only when one is missing.
+    const quiet: Piece[] = [
+      { offset: 0, length: 20, raw: [{ speaker: "S1", text: "un", start: 0, end: 8 }, { speaker: "S2", text: "deux", start: 8, end: 16 }, { speaker: "0_0:C", text: "trois", start: 16, end: 18 }], voices: { S1: { vec: va }, S2: { vec: vb }, "0_0:C": { vec: vc } } },
+    ];
+    const linked = (c?: number) => count(linkSpeakers(quiet, c)[0]!.raw);
+    assert.equal(linked(), 2);
+    assert.equal(linked(2), 2);
+    assert.equal(linked(3), 3);
+    console.log("ok requested count finds missing voices and invents none");
+  }
 
   const turns = resultToTurns(buildDiarizationResult({ title: "t", method: "m", raw: [
     { speaker: "S1", text: "un", start: 0, end: 2 },
@@ -288,12 +337,93 @@ async function main() {
   assert.equal(parseSpeakerCount(""), undefined);
   assert.equal(parseSpeakerCount("99"), undefined);
   assert.deepEqual(parseVocabulary(" Jean-Marc Thévenet, EMDR;emdr\n<a>b> , -- "), ["Jean-Marc Thévenet", "EMDR", "a b"]);
-  assert.match(app, /id="speaker-count"/);
+  const peopleStep = readFileSync(join(root, "src/components/PeopleStep.tsx"), "utf8");
+  assert.match(peopleStep, /id="speaker-count"/);
+  assert.match(peopleStep, /id="people-skip"/);
   assert.match(app, /id="vocabulary"/);
+  assert.match(app, /<DesktopLayout [^>]*step=\{step\}/);
+  assert.match(app, /onSkip=\{\(\) => void d\.startImport\(\)\}/);
+  assert.match(readFileSync(join(root, "src/components/DesktopLayout.tsx"), "utf8"), /\{step \?\?/);
   console.log("ok optional speaker count and vocabulary");
+
+  // People present: parsing, implied count, reuse and naming.
+  assert.deepEqual(parsePeople(" Claire, julien ;JULIEN\n#Inès, --, Dr Martin (psy)"), ["Claire", "julien", "Inès", "Dr Martin (psy)"]);
+  assert.equal(parsePeople(Array.from({ length: 14 }, (_, i) => `Nom${i}`)).length, 10);
+  assert.equal(effectiveSpeakerCount(undefined, []), undefined);
+  assert.equal(effectiveSpeakerCount(undefined, ["A1"]), undefined, "one name alone does not force a single voice");
+  assert.equal(effectiveSpeakerCount(undefined, ["A1", "B2", "C3"]), 3);
+  assert.equal(effectiveSpeakerCount(4, ["A1", "B2"]), 4);
+  assert.equal(effectiveSpeakerCount(2, []), 2);
+  assert.deepEqual(vocabularyWithPeople(["EMDR"], []), ["EMDR"]);
+  assert.deepEqual(vocabularyWithPeople(["EMDR", "claire"], ["Claire", "Inès"]), ["EMDR", "claire", "Inès"]);
+  const kept = new Map<string, string>();
+  const memory = { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v), removeItem: (k: string) => void kept.delete(k) };
+  assert.equal(loadPeople(memory), null);
+  savePeople({ people: ["Claire", "Julien"], count: 3, inOrder: false }, memory);
+  savePeople({ people: [] }, memory);
+  assert.deepEqual(loadPeople(memory), { people: ["Claire", "Julien"], count: 3, inOrder: false });
+  forgetPeople(memory);
+  assert.equal(loadPeople(memory), null);
+
+  const talkOf = (lines: [string, string][]) =>
+    buildDiarizationResult({ title: "t", method: "m", raw: lines.map(([speaker, text], i) => ({ speaker, text, start: i * 6, end: i * 6 + 5 })) });
+  const named = (lines: [string, string][], people: string[], count: number | undefined = effectiveSpeakerCount(undefined, people), inOrder = false) =>
+    nameSpeakers(talkOf(lines), { people, count, inOrder }).speakers.map((s) => s.label);
+  assert.deepEqual(
+    named([["A", "Bonjour Julien, comment s'est passée votre semaine ?"], ["B", "Plutôt bien, merci Claire. J'ai mieux dormi."]], ["Julien", "Claire"]),
+    ["Claire", "Julien"],
+  );
+  assert.deepEqual(
+    named([["A", "Bonjour à tous, je m'appelle Sophie."], ["B", "Moi, c'est Marc, je gère le budget."], ["C", "Et moi je suis Inès."]], ["Inès", "Marc", "Sophie"]),
+    ["Sophie", "Marc", "Inès"],
+  );
+  assert.deepEqual(
+    named([["A", "Hélène, est-ce que tu peux commencer ?"], ["B", "Oui, je commence par le planning de l'été."], ["C", "Je n'ai rien à ajouter pour le moment."]], ["Nadia", "Paul", "Hélène"]),
+    ["Locuteur 1", "Hélène", "Locuteur 3"],
+    "uncertain voices stay unnamed",
+  );
+  const silent: [string, string][] = [["A", "On commence la réunion maintenant ?"], ["B", "Oui, allons-y tout de suite."]];
+  assert.deepEqual(named(silent, ["Paul", "Nadia"]), ["Locuteur 1", "Locuteur 2"]);
+  assert.deepEqual(named(silent, ["Paul", "Nadia"], 2, true), ["Paul", "Nadia"]);
+  assert.deepEqual(
+    named([["A", "J'ai vu Paul hier avec Nadia."], ["B", "Paul est passé ce matin."], ["C", "Il m'a dit : je m'appelle Hugo."]], ["Paul", "Nadia", "Hugo"]),
+    ["Locuteur 1", "Locuteur 2", "Locuteur 3"],
+  );
+  assert.deepEqual(named([["A", "Je fais le point sur mes notes."]], ["Nadia"], 1), ["Nadia"]);
+  assert.deepEqual(nameSpeakers(talkOf(silent), { people: ["Paul", "Nadia"], count: 2 }).people, ["Paul", "Nadia"]);
+  console.log("ok people present: names, implied count, reuse, reliable naming only");
 
   // A failed import stops its other requests and names the failing step.
   const realFetch = globalThis.fetch;
+  {
+    const sent: Record<string, string>[] = [];
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = init!.body as FormData;
+      const phase = String(form.get("phase"));
+      sent.push(Object.fromEntries([...form.entries()].map(([k, v]) => [k, String(v)])));
+      if (phase === "run") return Response.json({ ok: true, prepared: true, partCount: 1, partStartsSec: [0], durationSec: 12 });
+      if (phase !== "part") return Response.json({ ok: true });
+      return Response.json({ ok: true, offsetSec: 0, lengthSec: 12, raw: [
+        { speaker: "0_0:A", text: "Bonjour, je m'appelle Claire.", start: 0, end: 4 },
+        { speaker: "0_0:B", text: "Enchanté, ravi de vous rencontrer.", start: 5, end: 9 },
+      ] });
+    }) as typeof fetch;
+    const run = (options?: Parameters<typeof diarizeServerMp3Parts>[0]["options"]) =>
+      diarizeServerMp3Parts({ parts: [new File(["x"], "a")], title: "t", engine: "openai", options });
+    const skipped = await run({ speakerCount: undefined, vocabulary: [] });
+    const part = sent.find((s) => s.phase === "part")!;
+    assert.ok(!("speakerCount" in part) && !("vocabulary" in part), "a skipped step sends no hint");
+    assert.deepEqual(skipped.result.speakers.map((s) => s.label), ["Locuteur 1", "Locuteur 2"]);
+    assert.ok(!("people" in skipped.result));
+    sent.length = 0;
+    const withNames = await run({ people: ["Julien", "Claire"], vocabulary: [] });
+    const hinted = sent.find((s) => s.phase === "part")!;
+    assert.equal(hinted.speakerCount, "2");
+    assert.equal(hinted.vocabulary, "Julien, Claire");
+    assert.deepEqual(withNames.result.speakers.map((s) => s.label), ["Claire", "Julien"]);
+    assert.match(withNames.markdown, /### Claire\n[\s\S]*### Julien\n/);
+    console.log("ok names reach the import and the Markdown; skipping sends nothing new");
+  }
   const seen: string[] = [];
   globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
     const form = init!.body as FormData;
@@ -535,6 +665,18 @@ async function main() {
     assert.equal(got.size, 2);
     for (const list of got.values()) assert.ok(Buffer.concat(list).equals(source));
     globalThis.fetch = realFetch;
+    // A piece sent to an import page waits at the people step like a picked file.
+    const handoff = await import("../src/lib/cut-handoff");
+    const sent = new File(["x"], "Seance – morceau 1.mp3");
+    handoff.handOffPiece(sent);
+    assert.ok(handoff.hasPendingPiece());
+    assert.equal(handoff.takePendingPiece(), sent);
+    assert.ok(!handoff.hasPendingPiece());
+    assert.match(app, /takePendingPiece\(\);\s*if \(file\) void importPickedFile\(file/);
+    const hook = readFileSync(join(root, "src/lib/use-diarize.ts"), "utf8");
+    const picked = hook.slice(hook.indexOf("const importPickedFile"), hook.indexOf("const startImport"));
+    assert.match(picked, /setAwaiting\(/);
+    assert.doesNotMatch(picked, /runDiarize\(/);
     console.log("ok decoupe cut points, time parsing, slices and re-upload");
   }
 }
