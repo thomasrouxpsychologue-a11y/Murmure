@@ -39,7 +39,7 @@ export function DiarizeApp({ surface }: Props) {
     });
   }
 
-  // A piece sent from /decoupe goes through the same import as a picked file.
+  // A piece sent from /decoupe goes through the same import, people step included, as a picked file.
   const { apiStatus, importPickedFile } = d;
   useEffect(() => {
     if (!apiStatus || !hasPendingPiece()) return;

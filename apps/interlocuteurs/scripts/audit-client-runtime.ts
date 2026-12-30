@@ -284,6 +284,42 @@ async function main() {
   assert.equal(flat(assemblePieces(partial)), flat(stitchPieces(linkSpeakers(partial))));
   console.log("ok word timing, voice check and boundary review");
 
+  {
+    // The engine gave two clearly different voices one label.
+    const sentence = "Nous reprenons ensemble le planning de la semaine prochaine.";
+    const vc = voice(0, 0, 1, 0).vec;
+    const heard = [va, vb, va, vb, va];
+    const merged = heard.flatMap((_, i) => line("S1", sentence, i * 6, 0)).concat(line("S2", sentence, 30, 1), line("S2", sentence, 36, 1));
+    const over = (v: number[], i: number) => [0, 1, 2].map((t) => win(i * 6 + t, v));
+    const mixed = heard.flatMap(over).concat(over(vc, 5), over(vc, 6));
+    const count = (l: { speaker: string }[]) => new Set(l.map((s) => s.speaker)).size;
+    const seeds = { S1: [va], S2: [vc] };
+    assert.equal(count(refineTurns(merged, mixed, seeds)), 2, "no split without a count");
+    assert.equal(count(refineTurns(merged, mixed, seeds, 2)), 2, "no split once the count is met");
+    const split = refineTurns(merged, mixed, seeds, 3);
+    assert.equal(flat(split), flat(merged));
+    assert.equal(count(split), 3, "a merged voice is split when a voice is missing");
+    const at = (t: number) => split.find((s) => s.start! >= t)!.speaker;
+    assert.equal(at(0), at(12));
+    assert.equal(at(6), at(18));
+    assert.notEqual(at(0), at(6));
+    assert.equal(count(refineTurns(merged, mixed, seeds, 5)), 3, "a listed person who stayed silent adds no voice");
+    const alone = refineTurns(merged.filter((w) => w.speaker === "S1"), mixed.slice(0, 15), { S1: [va] }, 2);
+    assert.equal(count(alone), 2, "a single label can hold two voices");
+    const same = heard.flatMap((_, i) => over(va, i)).concat(over(vc, 5), over(vc, 6));
+    assert.equal(count(refineTurns(merged, same, seeds, 3)), 2);
+
+    // A brief voice unlike the others founds its own group only when one is missing.
+    const quiet: Piece[] = [
+      { offset: 0, length: 20, raw: [{ speaker: "S1", text: "un", start: 0, end: 8 }, { speaker: "S2", text: "deux", start: 8, end: 16 }, { speaker: "0_0:C", text: "trois", start: 16, end: 18 }], voices: { S1: { vec: va }, S2: { vec: vb }, "0_0:C": { vec: vc } } },
+    ];
+    const linked = (c?: number) => count(linkSpeakers(quiet, c)[0]!.raw);
+    assert.equal(linked(), 2);
+    assert.equal(linked(2), 2);
+    assert.equal(linked(3), 3);
+    console.log("ok requested count finds missing voices and invents none");
+  }
+
   const turns = resultToTurns(buildDiarizationResult({ title: "t", method: "m", raw: [
     { speaker: "S1", text: "un", start: 0, end: 2 },
     { speaker: "S1", text: "deux", start: 3.5, end: 5 },
@@ -629,6 +665,18 @@ async function main() {
     assert.equal(got.size, 2);
     for (const list of got.values()) assert.ok(Buffer.concat(list).equals(source));
     globalThis.fetch = realFetch;
+    // A piece sent to an import page waits at the people step like a picked file.
+    const handoff = await import("../src/lib/cut-handoff");
+    const sent = new File(["x"], "Seance – morceau 1.mp3");
+    handoff.handOffPiece(sent);
+    assert.ok(handoff.hasPendingPiece());
+    assert.equal(handoff.takePendingPiece(), sent);
+    assert.ok(!handoff.hasPendingPiece());
+    assert.match(app, /takePendingPiece\(\);\s*if \(file\) void importPickedFile\(file/);
+    const hook = readFileSync(join(root, "src/lib/use-diarize.ts"), "utf8");
+    const picked = hook.slice(hook.indexOf("const importPickedFile"), hook.indexOf("const startImport"));
+    assert.match(picked, /setAwaiting\(/);
+    assert.doesNotMatch(picked, /runDiarize\(/);
     console.log("ok decoupe cut points, time parsing, slices and re-upload");
   }
 }
