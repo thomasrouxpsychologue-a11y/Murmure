@@ -49,6 +49,48 @@ export async function auditResumeServer() {
   await sql(`truncate audio_stage_parts, audio_stage_uploads`);
   console.log(`ok ${pipe.STAGE_MAX_UPLOADS_PER_VIEWER} imports open at once, idle imports kept for hours`);
 
+  // The transcript of an 8 h recording is saved with its whole Markdown file.
+  {
+    const history = await import("../src/app/api/history/route");
+    const markdown = await import("../src/app/api/markdown/route");
+    const { sliceBytes } = await import("../src/lib/history-client");
+    const { HISTORY_WRITE_BYTES } = await import("../src/lib/history-types");
+    const { buildDiarizationResult, resultToTurns } = await import("../src/lib/diarization-build");
+    const { turnsToMarkdown } = await import("../src/lib/diarize-md");
+    const { buildMarkdownFile } = await import("../src/lib/markdown-file");
+    // About 150 words a minute for eight hours, in turns of six seconds.
+    const raw = Array.from({ length: 4800 }, (_, i) => ({
+      speaker: "ABC"[i % 3]!,
+      text: `Passage ${i} : nous avons regardé ensemble les chiffres du trimestre avant de décider de la suite du projet.`,
+      start: i * 6,
+      end: i * 6 + 6,
+    }));
+    const result = buildDiarizationResult({ title: "Journée entière", createdAt: "2026-12-30T08:00:00.000Z", method: "gpt-4o-transcribe-diarize", raw });
+    const turns = resultToTurns(result).map((t) => ({ speaker: t.speaker, text: t.text }));
+    const entry = { id: `audio_${Date.now()}`, result, markdown: turnsToMarkdown({ title: result.title, createdAt: result.createdAt, turns }), precision: false, uploadParts: 4700 };
+    const chunks = sliceBytes(new TextEncoder().encode(JSON.stringify(entry)), HISTORY_WRITE_BYTES);
+    assert.ok(chunks.length > 4);
+    for (let index = 0; index < chunks.length; index++) {
+      const form = new FormData();
+      for (const [k, v] of Object.entries({ action: "save", id: entry.id, transferId: "tr_eight_hours", index, total: chunks.length, mode: "create" })) form.append(k, String(v));
+      form.append("chunk", new Blob([chunks[index] as BlobPart]), "c.bin");
+      const res = await history.POST(new Request("http://local/api/history", { method: "POST", body: form }));
+      assert.equal(res.status, 200, await res.text());
+    }
+    assert.equal((await call({ uploadId: entry.id, phase: "resume" })).json.saved, true);
+    const read = async (index: number) => (await markdown.GET(new Request(`http://local/api/markdown?id=${entry.id}&index=${index}`))).json();
+    const first = await read(0);
+    assert.ok(first.total > 1);
+    const parts = [Buffer.from(first.data, "base64")];
+    for (let i = 1; i < first.total; i++) parts.push(Buffer.from((await read(i)).data, "base64"));
+    const content = Buffer.concat(parts).toString("utf8");
+    assert.equal(content, buildMarkdownFile(entry).content);
+    assert.match(content, /\*\*Durée\*\* : 8 h 00 min/);
+    assert.ok(content.includes("Passage 0 :") && content.includes("Passage 4799 :"));
+    await sql(`delete from diarization_history where id = $1`, [entry.id]);
+    console.log("ok an 8 h transcript is saved with its Markdown file");
+  }
+
   const dir = mkdtempSync(join(tmpdir(), "audit-resume-"));
   try {
     // Silence, then a tone from 700 s on.

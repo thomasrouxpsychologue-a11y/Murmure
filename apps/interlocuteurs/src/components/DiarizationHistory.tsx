@@ -1,10 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { isAuthSessionError } from "../lib/api-fetch";
 import { formatClockSec } from "../lib/export-diarization";
+import { historyTextFile, type HistoryTextFormat } from "../lib/history-text";
 import type { HistorySummary } from "../lib/history-types";
-import { useHistoryList } from "../lib/use-history";
+import type { MarkdownFile } from "../lib/markdown-file";
+import { readMarkdownFile, useHistoryList } from "../lib/use-history";
+import { HistoryTextView } from "./HistoryTextView";
 
 type Props = {
   activeId: string | null;
@@ -32,12 +35,41 @@ function details(e: HistorySummary, hideEngine?: boolean): string {
     .join(" · ");
 }
 
+function openError(err: unknown): string {
+  if (isAuthSessionError(err)) return "Session Cursor expirée — rouvrez l’app depuis Cursor.";
+  return err instanceof Error && err.name === "HistoryError" ? err.message : "Ouverture impossible. Réessayez.";
+}
+
+type TextView = { id: string; saved: MarkdownFile; format: HistoryTextFormat; version: string };
+
 export function DiarizationHistory({ activeId, disabled, hideEngine, onOpen, onDeleted }: Props) {
   const h = useHistoryList();
   const [opening, setOpening] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [view, setView] = useState<TextView | null>(null);
+  const [loadingText, setLoadingText] = useState<string | null>(null);
+  const file = useMemo(() => (view ? historyTextFile(view.saved, view.format) : null), [view]);
+  const viewId = view?.id;
+  const viewVersion = view?.version;
+  const latestVersion = h.entries?.find((e) => e.id === viewId)?.updatedAt;
+
+  // Follow edits saved while the text is on screen.
+  useEffect(() => {
+    if (!viewId || !latestVersion || latestVersion === viewVersion) return;
+    let stale = false;
+    readMarkdownFile(viewId).then(
+      (saved) => {
+        if (!stale) setView((v) => (v?.id === viewId ? { ...v, saved, version: latestVersion } : v));
+      },
+      () => undefined,
+    );
+    return () => {
+      stale = true;
+    };
+  }, [viewId, viewVersion, latestVersion]);
+
   const locked = disabled || opening !== null || deleting !== null;
 
   async function open(id: string) {
@@ -48,15 +80,25 @@ export function DiarizationHistory({ activeId, disabled, hideEngine, onOpen, onD
         requestAnimationFrame(() => document.querySelector(".result")?.scrollIntoView({ behavior: "smooth", block: "start" }));
       }
     } catch (err) {
-      setActionError(
-        isAuthSessionError(err)
-          ? "Session Cursor expirée — rouvrez l’app depuis Cursor."
-          : err instanceof Error && err.name === "HistoryError"
-            ? err.message
-            : "Ouverture impossible. Réessayez.",
-      );
+      setActionError(openError(err));
     } finally {
       setOpening(null);
+    }
+  }
+
+  async function openText(e: HistorySummary, format: HistoryTextFormat) {
+    setActionError(null);
+    if (view?.id === e.id && view.format === format) {
+      setView(null);
+      return;
+    }
+    setLoadingText(`${e.id}:${format}`);
+    try {
+      setView({ id: e.id, saved: await readMarkdownFile(e.id), format, version: e.updatedAt });
+    } catch (err) {
+      setActionError(openError(err));
+    } finally {
+      setLoadingText(null);
     }
   }
 
@@ -65,6 +107,7 @@ export function DiarizationHistory({ activeId, disabled, hideEngine, onOpen, onD
     setDeleting(id);
     try {
       await h.remove(id);
+      setView((v) => (v?.id === id ? null : v));
       onDeleted(id);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Suppression impossible. Réessayez.");
@@ -133,6 +176,26 @@ export function DiarizationHistory({ activeId, disabled, hideEngine, onOpen, onD
                   Supprimer
                 </button>
               )}
+              <div className="history-actions history-formats">
+                {(["md", "txt"] as const).map((format) => {
+                  const shown = view?.id === e.id && view.format === format;
+                  const name = format === "md" ? "Markdown (.md)" : "texte (.txt)";
+                  return (
+                    <button
+                      key={format}
+                      type="button"
+                      className={`ghost-btn${shown ? " is-active" : ""}`}
+                      disabled={locked || loadingText !== null}
+                      aria-expanded={shown}
+                      aria-label={`Ouvrir ${e.title} en ${name}`}
+                      onClick={() => void openText(e, format)}
+                    >
+                      {loadingText === `${e.id}:${format}` ? "Ouverture…" : `Ouvrir en ${name}`}
+                    </button>
+                  );
+                })}
+              </div>
+              {file && view?.id === e.id ? <HistoryTextView file={file} onClose={() => setView(null)} /> : null}
             </li>
           ))}
         </ul>

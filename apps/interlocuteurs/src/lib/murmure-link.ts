@@ -7,7 +7,7 @@ import { isAppleWebKit } from "./audio-file";
 import { resultToTurns } from "./diarization-build";
 import type { DiarizationResult } from "./diarization-types";
 
-export const MURMURE_LIVE_URL = "https://murmure.apps.grok.bot";
+export const MURMURE_LIVE_URL = "https://murmure-5075.apps.grok.bot";
 export const HANDOFF_TYPE = "murmure-interlocuteurs-handoff-v1" as const;
 export const HANDOFF_READY_TYPE = "murmure-handoff-ready" as const;
 

@@ -909,7 +909,12 @@ function matchesSegments(md: FormattedNotes, seg: FormattedNotes): boolean {
   const extraHeading = md.blocks.some(
     (b) => b.kind === "heading" && !DIARIZATION_SECTION.test(keyOf(b.text)),
   );
-  return !extraHeading && md.meta.length <= 1 && order(md) === order(seg);
+  return !extraHeading && (md.meta.length <= 1 || isFileHeader(md.meta)) && order(md) === order(seg);
+}
+
+/** Details at the top of a Markdown file saved by Interlocuteurs. */
+function isFileHeader(meta: string[]): boolean {
+  return meta.length === 3 && /^Date :/.test(meta[0]!) && /^Durée :/.test(meta[1]!) && /^Locuteurs :/.test(meta[2]!);
 }
 
 /** Same words, ignoring Markdown marks and spacing. */
@@ -920,6 +925,11 @@ export function sameText(a: string, b: string): boolean {
 /** Same words, also when the Markdown only wraps the transcript in a title. */
 export function coversText(md: string, transcript: string): boolean {
   if (!transcript.trim() || sameText(md, transcript)) return true;
+  const saved = md.match(/^# [^\n]*\n\n\*\*Date\*\* : [^\n]*\n\n\*\*Durée\*\* : [^\n]*\n\n\*\*Locuteurs\*\* : [^\n]*\n\n([\s\S]*)$/);
+  if (saved) {
+    const body = saved[1]!.replace(/^##\s+(?:diarisation|narration|transcription|retranscription)\b[^\n]*$/gim, "");
+    if (sameText(body, transcript)) return true;
+  }
   const wrapped = md.match(/^#\s[^\n]*\n+(?:_[^\n]*_\n+)?##\s+Transcription\s*\n([\s\S]*)$/);
   return Boolean(wrapped && sameText(wrapped[1]!, transcript));
 }
@@ -960,7 +970,7 @@ export function resolveNotes(input: {
       !transcript.trim() ||
       spokenText(fromTranscript) === spokenText(seg) ||
       letters(transcript) === spokenText(seg) ||
-      (md !== "" && sameText(md, transcript));
+      (md !== "" && (sameText(md, transcript) || coversText(md, transcript)));
     if (!parsedMd || matchesSegments(parsedMd, seg)) {
       if (parsedMd) {
         seg.title = parsedMd.title ?? seg.title;

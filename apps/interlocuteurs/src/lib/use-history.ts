@@ -4,8 +4,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { isAuthSessionError } from "./api-fetch";
 import { renameSpeaker } from "./diarization-build";
 import { diarizationToMarkdown } from "./export-diarization";
-import { deleteHistoryEntry, HistoryError, listHistory, loadHistoryEntry, saveHistoryEntry } from "./history-client";
+import { deleteHistoryEntry, HistoryError, listHistory, loadHistoryEntry, loadMarkdownFile, saveHistoryEntry } from "./history-client";
 import { newHistoryId, type HistoryEntry, type HistorySummary } from "./history-types";
+import { buildMarkdownFile } from "./markdown-file";
 
 const EDIT_DELAY_MS = 700;
 
@@ -103,6 +104,14 @@ if (typeof window !== "undefined") {
     flushAll(document.visibilityState === "hidden");
   });
   window.addEventListener("online", () => flushAll());
+}
+
+/** The stored Markdown file of an entry, once its pending edits are saved. */
+export async function readMarkdownFile(id: string) {
+  await flush(id);
+  const local = pending.get(id);
+  // Saving failed: show what is on screen.
+  return local ? buildMarkdownFile(local.entry) : loadMarkdownFile(id).then(({ file, content }) => ({ filename: file.filename, content }));
 }
 
 /** The result on screen, kept in sync with its history entry. */

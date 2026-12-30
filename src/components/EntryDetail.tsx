@@ -15,6 +15,7 @@ import {
   emptyReportMarkdown,
   getReportTemplate,
   isReportKind,
+  sessionDate,
   type ReportKind,
 } from "../lib/report-templates";
 import { readJsonResponse } from "../lib/http-json";
@@ -250,6 +251,13 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     );
   }
 
+  const dateOfSession = () =>
+    sessionDate({
+      markdown: diarizationMd,
+      transcript,
+      recordedAt: entry.recordedAt || entry.diarization?.createdAt,
+    });
+
   async function generateReportMarkdown(force: boolean): Promise<string> {
     const body = transcript.trim();
     if (!body) throw new Error("Aucun texte brut pour la rédaction.");
@@ -265,6 +273,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         transcript: body,
         title: title.trim() || entry.title,
         createdAt: entry.createdAt,
+        sessionDate: dateOfSession(),
         kind: reportKind,
       }),
       cache: "no-store",
@@ -282,6 +291,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         kind: reportKind,
         title: title.trim() || entry.title,
         createdAt: entry.createdAt,
+        sessionDate: dateOfSession(),
         transcriptHint: body,
       });
     setReportMd(md);
@@ -324,6 +334,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         kind: reportKind,
         title: title.trim() || entry.title,
         createdAt: entry.createdAt,
+        sessionDate: dateOfSession(),
         transcriptHint: transcript.trim(),
       });
       if (transcript.trim()) {

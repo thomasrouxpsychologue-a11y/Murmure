@@ -34,6 +34,19 @@ export type HistorySummary = {
   updatedAt: string;
 };
 
+/** A saved Markdown file, without its content. */
+export type MarkdownSummary = {
+  id: string;
+  filename: string;
+  title: string;
+  startedAt: string;
+  durationSec: number;
+  speakers: string[];
+  speakerCount: number;
+  size: number;
+  updatedAt: string;
+};
+
 export function isHistoryId(id: string): boolean {
   return /^[a-zA-Z0-9_-]{8,80}$/.test(id);
 }

@@ -90,29 +90,41 @@ type Finished = Awaited<ReturnType<typeof diarizeServerMp3Parts>>;
 const READY = "Narration prête — ouvrez Murmure pour le résumé.";
 const PAUSED = "Import en pause — la progression est gardée. Il reprendra au retour sur la page ou de la connexion.";
 
+const lockName = (uploadId: string) => `interlocuteurs-import-${uploadId}`;
+/** Imports this tab drives. */
+const driven = new Set<string>();
+
 /** Only one tab drives a given import. False when another one does. */
 async function alone(uploadId: string, run: () => Promise<void>): Promise<boolean> {
   if (typeof navigator === "undefined" || !navigator.locks) {
     await run();
     return true;
   }
-  return navigator.locks.request(`interlocuteurs-import-${uploadId}`, { ifAvailable: true }, async (lock) => {
-    if (lock) await run();
-    return Boolean(lock);
+  return navigator.locks.request(lockName(uploadId), { ifAvailable: true }, async (lock) => {
+    if (!lock) return false;
+    driven.add(uploadId);
+    try {
+      await run();
+    } finally {
+      driven.delete(uploadId);
+    }
+    return true;
   });
 }
 
 /** Hold the lock of an import until the returned function is called. */
-function claim(uploadId: string): Promise<() => void> {
+function claim(uploadId: string): Promise<() => Promise<void>> {
   return new Promise((resolve) => {
-    alone(uploadId, () => new Promise<void>((free) => resolve(free))).catch(() => resolve(() => undefined));
+    const held = alone(uploadId, () => new Promise<void>((free) => resolve(() => (free(), held.then(() => undefined)))));
+    held.catch(() => resolve(async () => undefined));
   });
 }
 
 async function heldElsewhere(uploadId: string): Promise<boolean> {
+  if (driven.has(uploadId)) return false;
   try {
     const q = await navigator.locks?.query();
-    return Boolean(q?.held?.some((l) => l.name === `interlocuteurs-import-${uploadId}`));
+    return Boolean(q?.held?.some((l) => l.name === lockName(uploadId)));
   } catch {
     return false;
   }
@@ -540,13 +552,13 @@ export function useDiarize(
 
         step = "import";
         pendingRetryRef.current = null;
-        const attempt = { id: "", parts, free: () => undefined as void };
+        const attempt = { id: "", parts, free: async () => undefined as void };
         try {
           await save(
             await diarizePartsParallel({
               ...callbacks,
               onStart: async (id, sent) => {
-                attempt.free();
+                await attempt.free();
                 attempt.id = id;
                 attempt.parts = sent;
                 attempt.free = await claim(id);
@@ -562,7 +574,7 @@ export function useDiarize(
           slicesRef.current.set(attempt.id, attempt.parts);
           pause(err);
         } finally {
-          attempt.free();
+          await attempt.free();
         }
       } catch (err) {
         if (isAuthSessionError(err)) {
@@ -608,6 +620,22 @@ export function useDiarize(
     if (hasPendingPiece() || busyRef.current) void listPaused();
     else void resumeImport(undefined, true);
   }, [ready, resumeImport, listPaused]);
+
+  // An import another tab drives becomes available here once that tab lets go.
+  const elsewhere = paused.filter((p) => p.elsewhere).map((p) => p.uploadId).join(" ");
+  useEffect(() => {
+    if (!elsewhere || !navigator.locks) return;
+    const stop = new AbortController();
+    for (const id of elsewhere.split(" ")) {
+      navigator.locks
+        .request(lockName(id), { signal: stop.signal }, () => undefined)
+        .then(() => {
+          if (!stop.signal.aborted) void listPaused();
+        })
+        .catch(() => undefined);
+    }
+    return () => stop.abort();
+  }, [elsewhere, listPaused]);
 
   const beginImport = useCallback((message: string) => {
     start();
