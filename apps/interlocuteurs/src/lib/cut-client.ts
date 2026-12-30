@@ -8,15 +8,18 @@ import {
   MAX_AUDIO_SECONDS,
   MAX_AUDIO_TOLERANCE_SECONDS,
   MIN_UPLOAD_BYTES,
+  sizeCap,
   STAGE_TOTAL_BYTES,
   UPLOAD_MAX_BYTES,
   UPLOAD_PARALLEL,
   UPLOAD_PARALLEL_WEBKIT,
+  WHOLE_COPY_BYTES,
 } from "./audio-limits";
 import { prepareClientWhisperParts } from "./client-audio-chunk";
 import { detectSurface } from "./cut-handoff";
 import { CUT_DESKTOP_EXPORT_BYTES, CUT_MIN_READ_BYTES, CUT_MOBILE_EXPORT_BYTES, CUT_READ_BYTES, decodeFrame, type CutProgress, type CutSourceInfo, type CutTarget } from "./cut-plan";
 import { newHistoryId } from "./history-types";
+import { dropSlices } from "./slice-store";
 import { GatewayError, readJsonResponse } from "./http-json";
 import { backoff, isRetryableStatus, isTransientNetworkError } from "./transient-network";
 import { canReduceWav, parseWavInfo, type WavInfo } from "./wav-split";
@@ -67,7 +70,7 @@ async function call<T = { ok: boolean }>(
       if (opts.signal?.aborted) throw aborted();
       const again = !isAuthSessionError(err) && (err instanceof CutError ? err.retryable : isTransientNetworkError(err));
       const limited = statusOf(err) === 429;
-      if (!again || attempt >= (limited ? Math.max(max, 10) : max)) throw err;
+      if (!again || attempt >= (limited ? Math.max(max + 5, 10) : max)) throw err;
       opts.onRetry?.(err);
       await backoff(attempt, limited ? 3_000 : 600);
     }
@@ -101,7 +104,7 @@ export function exportBudget(): number {
 }
 
 /** Bytes to upload, read one slice at a time. */
-type Upload = { size: number; read: (from: number, to: number) => Promise<ArrayBuffer> };
+type Upload = { size: number; read: (from: number, to: number) => Promise<ArrayBuffer>; drop?: () => Promise<void> };
 
 const uploadOf = (blob: Blob): Upload => ({ size: blob.size, read: (a, b) => blob.slice(a, b).arrayBuffer() });
 
@@ -183,11 +186,11 @@ function reducedWav(file: Blob, info: WavInfo, frames: number, rate: number): Up
  */
 export async function fitForUpload(file: Blob, name: string, onProgress?: (share: number) => void): Promise<{ upload: Upload; note: string | null }> {
   const mb = Math.round(file.size / (1024 * 1024));
-  const cap = STAGE_TOTAL_BYTES / (1024 * 1024);
+  const cap = sizeCap(STAGE_TOTAL_BYTES);
   if (file.size <= STAGE_TOTAL_BYTES) return { upload: uploadOf(file), note: null };
   const info = parseWavInfo(new Uint8Array(await file.slice(0, 256 * 1024).arrayBuffer()));
   if (!canReduceWav(info) || file.size > UPLOAD_MAX_BYTES) {
-    throw new Error(`Fichier trop volumineux (${mb} Mo, max ${cap} Mo). Exportez-le en MP3 ou M4A avant de l’ouvrir.`);
+    throw new Error(`Fichier trop volumineux (${mb} Mo, max ${cap}). Exportez-le en MP3 ou M4A avant de l’ouvrir.`);
   }
   const available = file.size - info.dataStart;
   const frames = Math.floor((info.dataSize > 0 && info.dataSize <= available ? info.dataSize : available) / info.blockAlign);
@@ -197,17 +200,33 @@ export async function fitForUpload(file: Blob, name: string, onProgress?: (share
   const rate = [48000, 44100, 32000, 24000, 22050, 16000].find((r) => r <= info.sampleRate && seconds * r * 2 + 44 <= STAGE_TOTAL_BYTES);
   if (!rate) {
     const r = await prepareClientWhisperParts(file, name, { onProgress: (p) => onProgress?.(p.index / p.total) });
-    return { upload: uploadOf(new Blob(r.parts, { type: "audio/wav" })), note: `WAV de ${mb} Mo réduit en 16 kHz mono compressé pour tenir sous ${cap} Mo.` };
+    const each = r.parts[0]!.size;
+    const upload: Upload = {
+      size: r.parts.reduce((n, p) => n + p.size, 0),
+      drop: () => dropSlices(r.parts),
+      read: async (from, to) => {
+        const out = new Uint8Array(to - from);
+        for (let at = from; at < to; ) {
+          const i = Math.floor(at / each);
+          const b = new Uint8Array(await r.parts[i]!.arrayBuffer()).subarray(at - i * each, to - i * each);
+          if (!b.length) break;
+          out.set(b, at - from);
+          at += b.length;
+        }
+        return out.buffer;
+      },
+    };
+    return { upload, note: `WAV de ${mb} Mo réduit en 16 kHz mono compressé pour tenir sous ${cap}.` };
   }
 
-  return { upload: reducedWav(file, info, frames, rate), note: `WAV de ${mb} Mo réduit en ${String(rate / 1000).replace(".", ",")} kHz mono pour tenir sous ${cap} Mo.` };
+  return { upload: reducedWav(file, info, frames, rate), note: `WAV de ${mb} Mo réduit en ${String(rate / 1000).replace(".", ",")} kHz mono pour tenir sous ${cap}.` };
 }
 
 /* ---------- Session ---------- */
 
 export type Progress = (message: string, share: number | null) => void;
 
-type Analyzed = { done: false; step: number; analyzedSec: number; guessSec: number | null; wait?: boolean } | { done: true; info: CutSourceInfo };
+type Analyzed = { done: false; step: number; analyzedSec: number; guessSec: number | null; wait?: boolean; indexing?: boolean } | { done: true; info: CutSourceInfo };
 
 function fromBase64(b64: string): Uint8Array {
   const s = atob(b64);
@@ -269,7 +288,7 @@ export class CutSession {
         return await this.send(size, onProgress, signal);
       } catch (err) {
         if (statusOf(err) !== 413 || size === MIN_UPLOAD_BYTES) throw err;
-        this.close();
+        this.release();
       }
     }
   }
@@ -279,13 +298,14 @@ export class CutSession {
     const total = Math.ceil(this.blob.size / size);
     let lanes = lanesFor();
     let sent = 0;
+    const attempts = this.blob.size > WHOLE_COPY_BYTES ? 10 : undefined;
     const stage = async (i: number) => {
       const a = i * size;
       const bytes = await this.blob.read(a, Math.min(this.blob.size, a + size));
       if (bytes.byteLength !== Math.min(size, this.blob.size - a)) throw new Error("Lecture du fichier interrompue. Rouvrez-le.");
       await call(
         { phase: "stage", uploadId, chunkIndex: i, chunkTotal: total, name: this.name },
-        { audio: new Blob([bytes], { type: "application/octet-stream" }), signal, onRetry: () => (lanes = 1) },
+        { audio: new Blob([bytes], { type: "application/octet-stream" }), signal, attempts, onRetry: () => (lanes = 1) },
       );
     };
     const one = async (i: number) => {
@@ -315,7 +335,7 @@ export class CutSession {
         this.info = r.info;
         return;
       }
-      waits = r.wait ? waits + 1 : 0;
+      waits = r.wait && !r.indexing ? waits + 1 : 0;
       force = waits > 6 ? 1 : 0;
       step = r.step;
       onProgress(`Calcul de la forme d’onde · ${Math.round(r.analyzedSec / 60)} min…`, r.guessSec ? Math.min(0.99, r.analyzedSec / r.guessSec) : null);
@@ -350,44 +370,17 @@ export class CutSession {
     const maxBytes = batch?.maxBytes ?? exportBudget();
     const fields: Fields = {
       ...base, phase: "cut", startMs: Math.round(startMs), endMs: Math.round(endMs), format,
-      spanMs: Math.round(batch?.spanMs ?? endMs - startMs), maxBytes, len: this.readBytes, force: 0,
+      spanMs: Math.round(batch?.spanMs ?? endMs - startMs), maxBytes, len: this.readBytes, force: 0, stream: 1, have: 0,
     };
-    onProgress("Découpe…", null);
-    let step = 0;
-    let waits = 0;
-    let r: Reply<CutProgress>;
-    for (;;) {
-      r = await call<CutProgress>(Object.assign(fields, { step }), {
-        signal,
-        attempts: 4,
-        onRetry: (err) => {
-          if (codeOf(err) === "slow" || statusOf(err) === 504 || (err instanceof Error && err.name === "TimeoutError")) fields.careful = 1;
-          else if (err instanceof GatewayError) {
-            this.shrink(err);
-            fields.len = this.readBytes;
-          }
-        },
-      });
-      if (r.head.done) break;
-      waits = r.head.step === step ? waits + 1 : 0;
-      if (waits > 20) throw new Error("La découpe n’avance plus. Relancez l’export.");
-      if (waits > 1) await backoff(1, 500);
-      fields.force = waits > 6 ? 1 : 0;
-      step = r.head.step;
-      onProgress(`Découpe ${Math.round(r.head.share * 100)} %…`, r.head.share);
-    }
-    // Copies keep the source's size, which may sit right at the limit.
-    if (format !== "import" && r.head.size > (batch?.left ?? maxBytes) + 8 * 1024 * 1024) {
-      throw new Error(`Export trop volumineux pour cet appareil (max ${Math.round(maxBytes / (1024 * 1024))} Mo). Exportez les morceaux un par un ou choisissez MP3.`);
-    }
-    const { size, header, mime, ext, note } = r.head;
-    const parts: BlobPart[] = header ? [fromBase64(header) as BlobPart] : [];
-    parts.push(new Blob([r.body as BlobPart]));
-    const first = r.body.length;
-    if (first < size) {
+    const checkSize = (size: number) => {
+      // Copies keep the source's size, which may sit right at the limit.
+      if (format !== "import" && size > (batch?.left ?? maxBytes) + 8 * 1024 * 1024) {
+        throw new Error(`Export trop volumineux pour cet appareil (max ${sizeCap(maxBytes)}). Exportez les morceaux un par un ou choisissez MP3.`);
+      }
+    };
+    const fetchRange = async (first: number, size: number, onBytes: (n: number) => void): Promise<Blob[]> => {
       const span = CUT_READ_BYTES;
       const got: Blob[] = [];
-      let received = first;
       let lanes = lanesFor();
       await pool(Math.ceil((size - first) / span), () => lanes, async (i) => {
         const from = first + i * span;
@@ -397,6 +390,7 @@ export class CutSession {
           const ask = { ...base, phase: "read", offset: off, len: Math.min(this.readBytes, to - off) };
           const { body } = await call(ask, {
             signal,
+            attempts: size > WHOLE_COPY_BYTES ? 10 : undefined,
             onRetry: (err) => {
               lanes = 1;
               this.shrink(err);
@@ -406,12 +400,61 @@ export class CutSession {
           if (!body.length) throw new Error("Téléchargement incomplet. Relancez l’export.");
           bits.push(new Blob([body as BlobPart]));
           off += body.length;
-          received += body.length;
-          onProgress(`Récupération ${Math.round((received / size) * 100)} %…`, received / size);
+          onBytes(body.length);
         }
         got[i] = bits.length === 1 ? bits[0]! : new Blob(bits);
       });
-      parts.push(...got);
+      return got;
+    };
+    onProgress("Découpe…", null);
+    let step = 0;
+    let waits = 0;
+    let r: Reply<CutProgress>;
+    // Large pieces arrive while they are cut, so the server holds only a stretch of them.
+    const streamed: Blob[] = [];
+    let have = 0;
+    for (;;) {
+      r = await call<CutProgress>(Object.assign(fields, { step, have }), {
+        signal,
+        attempts: have ? 6 : 4,
+        onRetry: (err) => {
+          if (codeOf(err) === "slow" || statusOf(err) === 504 || (err instanceof Error && err.name === "TimeoutError")) fields.careful = 1;
+          else if (err instanceof GatewayError) {
+            this.shrink(err);
+            fields.len = this.readBytes;
+          }
+        },
+      });
+      if (r.head.done) break;
+      const ready = r.head.ready ?? 0;
+      if (ready > have) {
+        checkSize(ready);
+        const share = r.head.share;
+        streamed.push(new Blob(await fetchRange(have, ready, () => undefined)));
+        have = ready;
+        onProgress(`Découpe ${Math.round(share * 100)} %…`, share);
+      }
+      waits = r.head.step === step && !r.head.indexing ? waits + 1 : 0;
+      if (waits > 20) throw new Error("La découpe n’avance plus. Relancez l’export.");
+      if (waits > 1) await backoff(1, 500);
+      fields.force = waits > 6 ? 1 : 0;
+      step = r.head.step;
+      onProgress(`Découpe ${Math.round(r.head.share * 100)} %…`, r.head.share);
+    }
+    checkSize(r.head.size);
+    const { size, header, mime, ext, note } = r.head;
+    const parts: BlobPart[] = header ? [fromBase64(header) as BlobPart] : [];
+    if (have) parts.push(...streamed);
+    else parts.push(new Blob([r.body as BlobPart]));
+    const first = have || r.body.length;
+    if (first < size) {
+      let received = first;
+      parts.push(
+        ...(await fetchRange(first, size, (n) => {
+          received += n;
+          onProgress(`Récupération ${Math.round((received / size) * 100)} %…`, received / size);
+        })),
+      );
     }
     const blob = new Blob(parts, { type: mime });
     if (blob.size < size) throw new Error("Téléchargement incomplet. Relancez l’export.");
@@ -427,7 +470,12 @@ export class CutSession {
     if (this.id) void once({ phase: "ping", uploadId: this.id }, null).catch(() => undefined);
   }
 
-  close() {
+  private release() {
     if (this.id) void once({ phase: "done", uploadId: this.id }, null).catch(() => undefined);
+  }
+
+  close() {
+    this.release();
+    void this.blob.drop?.();
   }
 }

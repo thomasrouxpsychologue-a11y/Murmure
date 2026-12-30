@@ -2,14 +2,12 @@
 
 import { spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { CUT_MAX_OUTPUT_BYTES, type CutTarget } from "./cut-plan";
 import { DiarizeError } from "./diarize-error";
 import { resolveFfmpegBin } from "./ffmpeg-normalize";
-
-/** Real media containers only: playlists and scripts could make ffmpeg open other files. */
-const DEMUXERS =
-  "mp3,wav,w64,mov,aac,loas,ogg,flac,matroska,caf,aiff,amr,asf,ac3,eac3,au,avi,flv,mpeg,mpegts,wv,ape,tta,mpc,mpc8,rm,gsm,voc,dsf,oma,mxf,dts,qcp,xwma";
+import { isStagedInput, MEDIA_DEMUXERS, stagedEnv, stagedInput } from "./staged-source";
 
 export const PEAK_RATE = 8000;
 
@@ -39,7 +37,10 @@ async function run(args: string[], timeoutMs: number, sink?: (c: Buffer) => void
   const b = await bin();
   if (timeoutMs < 300) throw slowError();
   return new Promise((resolve, reject) => {
-    const child = spawn(b, ["-hide_banner", "-nostdin", "-loglevel", level, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(b, ["-hide_banner", "-nostdin", "-loglevel", level, ...args], {
+      stdio: ["ignore", "pipe", "pipe"],
+      ...(args.some(isStagedInput) ? { env: stagedEnv() } : {}),
+    });
     let stderr = "";
     let late = false;
     const timer = setTimeout(() => {
@@ -62,11 +63,11 @@ async function run(args: string[], timeoutMs: number, sink?: (c: Buffer) => void
   });
 }
 
-const input = (path: string, seekSec = 0) => [
+const input = async (path: string, seekSec = 0, decode = false, lenSec = 0) => isStagedInput(path) ? stagedInput(path, seekSec, lenSec, decode) : [
   "-protocol_whitelist",
   "file",
   "-format_whitelist",
-  DEMUXERS,
+  MEDIA_DEMUXERS,
   ...(seekSec > 0 ? ["-ss", seekSec.toFixed(4)] : []),
   "-i",
   path,
@@ -107,7 +108,7 @@ export function parseProbe(stderr: string): Probe | null {
 }
 
 export async function probeFile(path: string, timeoutMs: number): Promise<Probe> {
-  const { stderr } = await run(input(path), timeoutMs, undefined, "info");
+  const { stderr } = await run(await input(path), timeoutMs, undefined, "info");
   const p = parseProbe(stderr);
   if (!p || !(p.rate > 0)) throw unreadable();
   return p;
@@ -126,7 +127,7 @@ export async function decodePcm(
 ): Promise<void> {
   const fmt = codec.replace("pcm_", "");
   const { code, stderr } = await run(
-    [...input(path, startSec), ...AUDIO_ONLY, "-t", lenSec.toFixed(5), "-ac", String(channels), "-ar", String(rate), "-c:a", codec, "-f", fmt, "pipe:1"],
+    [...(await input(path, startSec, true, lenSec)), ...AUDIO_ONLY, "-t", lenSec.toFixed(5), "-ac", String(channels), "-ar", String(rate), "-c:a", codec, "-f", fmt, "pipe:1"],
     timeoutMs,
     sink,
   );
@@ -179,6 +180,8 @@ export class PeakMeter {
 
 export type OutputPlan =
   | { kind: "copy"; ext: string; mime: string; mux: string; label: string }
+  /** The same stream copied a window at a time, for pieces too large for one pass. */
+  | { kind: "frames"; ext: string; mime: string; mux: "mp3" | "adts" | "flac"; label: string; note?: string }
   | { kind: "lossless"; ext: string; mime: string; mux: string; codec: string; label: string }
   | { kind: "pcm"; ext: "wav"; mime: "audio/wav"; rate: number; channels: number; bits: number; float: boolean; label: string; note?: string }
   | { kind: "mp3"; ext: "mp3"; mime: "audio/mpeg"; rate: number; channels: number; kbps: number; label: string; note?: string }
@@ -247,6 +250,28 @@ export function mp3Plan(p: Probe, fit?: Fit): OutputPlan {
   return { kind: "mp3", ext: "mp3", mime: "audio/mpeg", rate, channels, kbps, label: "MP3", note: `MP3 réduit à ${kbps} kbit/s pour limiter la taille de l’export.` };
 }
 
+/** A copy of the source stream that can be built in windows, or null. */
+export function framesPlan(p: Probe): OutputPlan | null {
+  if (p.codec === "mp3" && (p.container === "mp3" || p.container === "mov")) return { kind: "frames", ext: "mp3", mime: "audio/mpeg", mux: "mp3", label: "MP3" };
+  if (p.codec === "flac" && p.container === "flac") return { kind: "frames", ext: "flac", mime: "audio/flac", mux: "flac", label: "FLAC" };
+  if (p.codec === "aac" && (p.container === "mov" || p.container === "aac")) {
+    return { kind: "frames", ext: "aac", mime: "audio/aac", mux: "adts", label: "AAC", note: "Morceau volumineux : le son AAC d’origine est exporté tel quel dans un fichier .aac." };
+  }
+  return null;
+}
+
+/** What replaces a one-pass cut that is too large or too slow. */
+export function windowedPlan(plan: OutputPlan, p: Probe, fit: Fit): OutputPlan {
+  const frames = framesPlan(p);
+  if (frames) return frames;
+  if (/^(pcm_|flac|alac|wavpack|ape|tta)/.test(p.codec)) {
+    const w = pcmPlan(Math.min(p.rate, 48000), Math.min(2, p.channels), 16, false, fit.seconds, fit);
+    if (w.kind === "pcm" && !w.note) return { ...w, note: `Morceau volumineux : le format ${plan.label} est remplacé par du WAV.` };
+  }
+  const mp3 = mp3Plan(p, fit);
+  return mp3.kind === "mp3" ? { ...mp3, note: `Le format ${plan.label} n’a pas pu être conservé : export en MP3.` } : mp3;
+}
+
 /** How to keep the source format, or null when it cannot be kept. */
 export function originalPlan(p: Probe, name: string, seconds: number, fit?: Fit, careful = false): OutputPlan | null {
   const named = name.match(/\.([a-z0-9]{2,5})$/i)?.[1]?.toLowerCase() ?? "";
@@ -283,6 +308,16 @@ export function planFor(target: CutTarget, p: Probe, name: string, seconds: numb
   if (target === "import") return { kind: "adpcm", ext: "wav", mime: "audio/wav", label: "WAV" };
   const room = { seconds: Math.max(seconds, fit?.seconds ?? 0), bytes: fit?.bytes ?? Infinity };
   const own = { seconds, bytes: Math.min(CUT_MAX_OUTPUT_BYTES, (room.bytes * seconds) / room.seconds) };
+  const plan = wantedPlan(target, p, name, seconds, own, careful);
+  // Many hours of WAV outgrow a phone even at the lowest rate.
+  if (plan.kind === "pcm" && plan.note && ((seconds * plan.rate * plan.channels * plan.bits) / 8) > own.bytes) {
+    const mp3 = mp3Plan(p, own);
+    return mp3.kind === "mp3" ? { ...mp3, note: `Export trop long pour du WAV sur cet appareil : converti en MP3 ${mp3.kbps} kbit/s.` } : mp3;
+  }
+  return plan;
+}
+
+function wantedPlan(target: CutTarget, p: Probe, name: string, seconds: number, own: Fit, careful: boolean): OutputPlan {
   if (target === "wav") {
     const o = originalPlan(p, name, seconds, own);
     return o?.kind === "pcm" ? o : pcmPlan(Math.min(p.rate, 48000), Math.min(2, p.channels), 16, false, seconds, own);
@@ -321,7 +356,7 @@ export function playMime(p: Probe): string {
 
 let seq = 0;
 async function withOut<T>(path: string, ext: string, fn: (out: string) => Promise<T>): Promise<T> {
-  const out = join(dirname(path), `out-${process.pid}-${++seq}.${ext}`);
+  const out = join(isStagedInput(path) ? tmpdir() : dirname(path), `interlocuteurs-out-${process.pid}-${++seq}.${ext}`);
   try {
     return await fn(out);
   } finally {
@@ -357,7 +392,7 @@ function fixFlacLength(b: Buffer, samples: number) {
   b.fill(0, 26, 42);
 }
 
-/** Cut a whole piece in one pass. `toEnd` keeps everything after the start. */
+/** Cut a whole piece in one pass into the file `keepAt` and return its size. `toEnd` keeps everything after the start. */
 export async function cutWhole(
   path: string,
   plan: Extract<OutputPlan, { kind: "copy" | "lossless" }>,
@@ -366,7 +401,8 @@ export async function cutWhole(
   lenSec: number,
   toEnd: boolean,
   timeoutMs: number,
-): Promise<Buffer> {
+  keepAt: string,
+): Promise<number> {
   return withOut(path, plan.ext, async (out) => {
     const len = toEnd ? [] : ["-t", lenSec.toFixed(4)];
     let args: string[];
@@ -374,21 +410,86 @@ export async function cutWhole(
       // Seeking after the input trims on the nearest frame; a short lead-in keeps it quick.
       const pre = Math.max(0, startSec - 3);
       const post = startSec - pre;
-      args = [...input(path, pre), ...(post > 0 ? ["-ss", post.toFixed(4)] : []), ...len, ...AUDIO_ONLY, "-c:a", "copy"];
+      args = [...(await input(path, pre, false, toEnd ? Infinity : lenSec + post)), ...(post > 0 ? ["-ss", post.toFixed(4)] : []), ...len, ...AUDIO_ONLY, "-c:a", "copy"];
     } else {
-      args = [...input(path, startSec), ...len, ...AUDIO_ONLY, "-c:a", plan.codec, ...(plan.codec === "flac" ? ["-compression_level", "2"] : [])];
+      args = [...(await input(path, startSec, true, toEnd ? Infinity : lenSec)), ...len, ...AUDIO_ONLY, "-c:a", plan.codec, ...(plan.codec === "flac" ? ["-compression_level", "2"] : [])];
     }
     const fast = plan.mux === "ipod" || plan.mux === "mp4" ? ["-movflags", "+faststart"] : [];
     // Bit-exact output, so another instance rebuilding the same piece gets the same bytes.
     const { code, stderr } = await run(["-y", ...args, ...fast, "-fflags", "+bitexact", "-f", plan.mux, out], timeoutMs);
-    const bytes = code === 0 ? await fs.readFile(out) : Buffer.alloc(0);
-    if (code !== 0 || bytes.length < 64) {
+    const size = code === 0 ? (await fs.stat(out)).size : 0;
+    if (code !== 0 || size < 64) {
       console.warn("decoupe cut failed", stderr.slice(0, 300));
       throw new DiarizeError("Découpe impossible dans ce format.", 422, false, "cut");
     }
-    if (plan.kind === "copy" && plan.mux === "flac") fixFlacLength(bytes, Math.round(lenSec * p.rate));
-    return bytes;
+    if (plan.kind === "copy" && plan.mux === "flac") {
+      const fh = await fs.open(out, "r+");
+      try {
+        const head = Buffer.alloc(42);
+        await fh.read(head, 0, 42, 0);
+        fixFlacLength(head, Math.round(lenSec * p.rate));
+        await fh.write(head, 0, 42, 0);
+      } finally {
+        await fh.close();
+      }
+    }
+    await fs.rename(out, keepAt);
+    return size;
   });
+}
+
+/** Offset of the first audio frame after the FLAC metadata blocks. */
+function flacFrames(b: Buffer): number {
+  if (b.toString("latin1", 0, 4) !== "fLaC") return -1;
+  for (let o = 4; o + 4 <= b.length; ) {
+    const last = b[o]! & 0x80;
+    o += 4 + b.readUIntBE(o + 1, 3);
+    if (last) return o <= b.length ? o : -1;
+  }
+  return -1;
+}
+
+/** Copy one window of the source stream. `totalSec` is the length of the whole piece, given with its first window only. */
+export async function copyFrames(
+  path: string,
+  plan: Extract<OutputPlan, { kind: "frames" }>,
+  p: Probe,
+  startSec: number,
+  lenSec: number,
+  toEnd: boolean,
+  totalSec: number | null,
+  timeoutMs: number,
+): Promise<Buffer> {
+  const pre = Math.max(0, startSec - 3);
+  const post = startSec - pre;
+  const chunks: Buffer[] = [];
+  const { code, stderr } = await run(
+    [
+      ...(await input(path, pre, false, toEnd ? Infinity : lenSec + post)),
+      ...(post > 0 ? ["-ss", post.toFixed(4)] : []),
+      ...(toEnd ? [] : ["-t", lenSec.toFixed(4)]),
+      ...AUDIO_ONLY,
+      "-c:a", "copy",
+      ...(plan.mux === "mp3" ? ["-write_xing", "0", "-id3v2_version", "0"] : []),
+      "-fflags", "+bitexact",
+      "-f", plan.mux,
+      "pipe:1",
+    ],
+    timeoutMs,
+    (c) => chunks.push(c),
+  );
+  const failed = () => {
+    console.warn("decoupe copy failed", stderr.slice(0, 300));
+    return new DiarizeError("Découpe impossible dans ce format.", 422, false, "cut");
+  };
+  if (code !== 0) throw failed();
+  const bytes = Buffer.concat(chunks);
+  if (plan.mux !== "flac" || !bytes.length) return bytes;
+  const at = flacFrames(bytes);
+  if (at < 0) throw failed();
+  if (totalSec === null) return bytes.subarray(at);
+  fixFlacLength(bytes, Math.round(totalSec * p.rate));
+  return bytes;
 }
 
 /** CBR MP3 frames without tags, so consecutive windows can be joined end to end. */
@@ -402,7 +503,7 @@ export async function encodeMp3(
   const chunks: Buffer[] = [];
   const { code, stderr } = await run(
     [
-      ...input(path, startSec),
+      ...(await input(path, startSec, true, lenSec)),
       ...AUDIO_ONLY,
       "-t", lenSec.toFixed(5),
       "-ac", String(plan.channels),

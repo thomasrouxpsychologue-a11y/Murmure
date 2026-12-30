@@ -398,7 +398,7 @@ async function main() {
 
   // People present: parsing, implied count, reuse and naming.
   assert.deepEqual(parsePeople(" Claire, julien ;JULIEN\n#Inès, --, Dr Martin (psy)"), ["Claire", "julien", "Inès", "Dr Martin (psy)"]);
-  assert.equal(parsePeople(Array.from({ length: 14 }, (_, i) => `Nom${i}`)).length, 10);
+  assert.equal(parsePeople(Array.from({ length: 24 }, (_, i) => `Nom${i}`)).length, 20);
   assert.equal(effectiveSpeakerCount(undefined, []), undefined);
   assert.equal(effectiveSpeakerCount(undefined, ["A1"]), undefined, "one name alone does not force a single voice");
   assert.equal(effectiveSpeakerCount(undefined, ["A1", "B2", "C3"]), 3);
@@ -658,6 +658,209 @@ async function main() {
   console.log("ok remaining-time estimate");
 
   {
+    const limits = await import("../src/lib/audio-limits");
+    const slices = await import("../src/lib/slice-store");
+    const long = await import("../src/lib/long-assembly");
+    const { resliceParts } = await import("../src/lib/client-audio-chunk");
+    const { validatePlaudAudioFile } = await import("../src/lib/plaud-audio");
+    assert.ok(limits.MAX_AUDIO_SECONDS >= 6 * 3600 && limits.STAGE_TOTAL_BYTES >= 256 * 1024 ** 2);
+    assert.equal(limits.sizeCap(limits.STAGE_TOTAL_BYTES), "256 Mo");
+    assert.equal(limits.sizeCap(2 * 1024 ** 3), "2 Go");
+    assert.equal(parseSpeakerCount("20"), 20);
+    assert.equal(parseSpeakerCount("21"), undefined);
+    assert.equal(limits.sizeCap(128 * 1024 * 1024), "128 Mo");
+    assert.equal(parseVocabulary(Array.from({ length: 300 }, (_, i) => `terme${i}`).join(",")).length, 200);
+    assert.equal(parseVocabulary("x".repeat(150))[0]!.length, 100);
+    for (const [name, type] of [["a.wma", "audio/x-ms-wma"], ["a.mkv", "video/x-matroska"], ["a.webm", "video/webm"], ["a.mov", "video/quicktime"]]) {
+      assert.ok((await validatePlaudAudioFile(new File([new Uint8Array(200)], name!, { type }))).ok, name);
+    }
+
+    // Large files are sliced as they are sent.
+    const bytes = new Uint8Array(500_000).map((_, i) => i % 253);
+    const lazy = slices.slicesOfBlob(new Blob([bytes]), CLIENT_UPLOAD_BYTES);
+    assert.deepEqual(lazy.map((p) => p.size), [CLIENT_UPLOAD_BYTES, CLIENT_UPLOAD_BYTES, 500_000 - 2 * CLIENT_UPLOAD_BYTES]);
+    const sent: Uint8Array[] = [];
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = init!.body as FormData;
+      if (form.get("phase") === "stage") sent[Number(form.get("chunkIndex"))] = new Uint8Array(await (form.get("audio") as Blob).arrayBuffer());
+      if (form.get("phase") === "run") return Response.json({ error: "Arrêt.", retryable: false }, { status: 422 });
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+    await assert.rejects(diarizeServerMp3Parts({ parts: await resliceParts(lazy, 96 * 1024), title: "t", engine: "openai" }), /Arrêt/);
+    globalThis.fetch = realFetch;
+    assert.equal(sent.length, 6);
+    assert.ok(Buffer.concat(sent).equals(bytes));
+
+    // Many hours keep one label per voice and every word.
+    const prints = [0, 1, 2].map((k) => Array.from({ length: 16 }, (_, i) => (i % 3 === k ? 0.4 : 0)));
+    const hours: Piece[] = [];
+    for (let i = 0; i < 300; i++) {
+      const order = [i % 3, (i + 1) % 3];
+      hours.push({
+        offset: i * 40,
+        length: 42,
+        raw: order.map((k, j) => ({ speaker: `0_${i}:${j}`, text: `voix${k} mot${i}x${j}`, start: 5 + j * 15, end: 15 + j * 15, wordTimes: [5 + j * 15, 9 + j * 15, 10 + j * 15, 15 + j * 15] })),
+        voices: Object.fromEntries(order.map((k, j) => [`0_${i}:${j}`, { vec: prints[k]! }])),
+      });
+    }
+    for (const count of [undefined, 3]) {
+      const out = long.assemblePieces(hours, count);
+      assert.equal(out.length, 600);
+      const who = new Map<string, Set<string>>();
+      for (const s of out) (who.get(s.text.split(" ")[0]!) ?? who.set(s.text.split(" ")[0]!, new Set()).get(s.text.split(" ")[0]!)!).add(s.speaker);
+      assert.ok([...who.values()].every((v) => v.size === 1));
+      assert.equal(new Set(out.map((s) => s.speaker)).size, 3);
+    }
+    assert.equal(new Set(long.assemblePieces(hours, 2).map((s) => s.speaker)).size, 2);
+    // Twenty voices spread over a meeting stay apart.
+    const crowd: Piece[] = Array.from({ length: 40 }, (_, i) => {
+      const who = [i % 20, (i + 7) % 20];
+      return {
+        offset: i * 40,
+        length: 42,
+        raw: who.map((k, j) => ({ speaker: `0_${i}:${j}`, text: `voix${k}`, start: 5 + j * 15, end: 15 + j * 15 })),
+        voices: Object.fromEntries(who.map((k, j) => [`0_${i}:${j}`, { vec: Array.from({ length: 20 }, (_, d) => (d === k ? 1 : 0)) }])),
+      };
+    });
+    assert.equal(new Set(linkSpeakers(crowd, 20).flatMap((p) => p.raw.map((s) => s.speaker))).size, 20);
+    assert.equal(new Set(linkSpeakers(crowd, 15).flatMap((p) => p.raw.map((s) => s.speaker))).size, 15);
+    // A voice split off in every stretch of a long recording stays one voice throughout.
+    const hidden: Piece[] = Array.from({ length: 200 }, (_, i) => {
+      const label = `0_${i}:A`;
+      const turns = [va, vb, va, vb, va, vb];
+      return {
+        offset: i * 45,
+        length: 44,
+        raw: turns.map((v, j) => {
+          const words = `${v === va ? "alpha" : "beta"} reprend ensemble le planning de la semaine.`.split(" ");
+          return { speaker: label, text: words.join(" "), start: j * 7, end: j * 7 + 6, wordTimes: words.flatMap((_, w) => [j * 7 + w * 0.7, j * 7 + w * 0.7 + 0.6]) };
+        }),
+        voices: { [label]: { vec: va.map((x, d) => (x + vb[d]!) / Math.SQRT2) } },
+        windows: turns.flatMap((v, j) => [0, 2, 4].map((t) => win(j * 7 + t, v))),
+      };
+    });
+    const apart = long.assemblePieces(hidden, 2);
+    const voicesOf = (w: string) => new Set(apart.filter((s) => s.text.startsWith(w)).map((s) => s.speaker));
+    assert.equal(voicesOf("alpha").size, 1);
+    assert.equal(voicesOf("beta").size, 1);
+    assert.notEqual([...voicesOf("alpha")][0], [...voicesOf("beta")][0]);
+    assert.deepEqual(long.assemblePieces(hours.slice(0, 20)), assemblePieces(hours.slice(0, 20)));
+    const many = buildDiarizationResult({ title: "t", method: "m", raw: Array.from({ length: 3000 }, (_, i) => ({ speaker: i === 1000 ? "S2" : "S1", text: "mot.", start: i * 0.5, end: i === 1000 ? 510 : i * 0.5 + 0.4 })) });
+    assert.equal(many.segments.filter((s) => s.overlap).length, 20);
+    assert.ok(resultToTurns(many).length > 3);
+    console.log("ok raised limits, lazy slices and assembly of many hours");
+  }
+
+  // An interrupted import carries on where it stopped.
+  {
+    const dc = await import("../src/lib/diarize-chunks");
+    const store = await import("../src/lib/import-store");
+    const { resumePlan } = await import("../src/lib/adaptive-parts");
+    const limits = await import("../src/lib/audio-limits");
+    assert.ok(limits.MAX_AUDIO_SECONDS >= 8 * 3600 && limits.STREAM_MAX_BYTES >= 8 * 3600 * 32_000);
+
+    const plan = resumePlan(
+      [
+        { w: { fromMs: 0, toMs: 20_000 }, r: { lengthSec: 21 } },
+        { w: { fromMs: 40_000, toMs: 60_000 }, r: { lengthSec: 12, resumeMs: 49_000 } },
+        { w: { fromMs: 40_000, toMs: 45_000 }, r: { lengthSec: 7 } },
+      ],
+      100_000,
+    );
+    assert.equal(plan.kept.length, 2);
+    assert.deepEqual(plan.gaps, [{ fromMs: 20_000, toMs: 40_000 }]);
+    assert.deepEqual(plan.rest, { fromMs: 49_000, exactFrom: true });
+    assert.equal(plan.covered, 29);
+
+    type Done = { engine: string; fromMs: number; toMs?: number; part: unknown };
+    const cache: Done[] = [];
+    const staged = new Set<number>();
+    let fail: "none" | "quota" | "gone" = "quota";
+    let asked = 0;
+    let released = 0;
+    const ready = { ok: true, prepared: true, partCount: 5, durationSec: 200, partStartsSec: [0, 40, 80, 120, 160] };
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = init!.body as FormData;
+      const phase = String(form.get("phase"));
+      if (phase === "stage") staged.add(Number(form.get("chunkIndex")));
+      if (phase === "done") released++;
+      if (phase === "run") return Response.json(ready);
+      if (phase === "refs") return Response.json({ ok: true, ready: true });
+      if (phase === "resume") {
+        if (form.get("after")) return Response.json({ ok: true, done: cache.slice(1), next: null });
+        return Response.json({ ok: true, found: true, state: { chunkTotal: 3, staged: [], uploaded: true, streamed: false }, progress: ready, done: cache.slice(0, 1), next: "k" });
+      }
+      if (phase !== "part") return Response.json({ ok: true });
+      asked++;
+      const fromMs = Number(form.get("fromMs"));
+      const toMs = form.get("toMs") ? Number(form.get("toMs")) : undefined;
+      if (fail === "gone") return Response.json({ error: "Expiré.", retryable: false, code: "expired" }, { status: 410 });
+      if (fail === "quota" && cache.length >= 3) return Response.json({ error: "Crédits épuisés.", retryable: false, code: "quota" }, { status: 500 });
+      assert.ok(!cache.some((c) => fromMs >= c.fromMs && fromMs < (c.toMs ?? 200_000)), "nothing is transcribed twice");
+      const part = { ok: true, offsetSec: fromMs / 1000, lengthSec: ((toMs ?? 200_000) - fromMs) / 1000, diarizeMs: 5_000, budgetMs: 23_000, raw: [{ speaker: "S1", text: `mot${fromMs}.`, start: 3, end: 4 }] };
+      cache.push({ engine: "openai", fromMs, ...(toMs ? { toMs } : {}), part });
+      return Response.json(part);
+    }) as typeof fetch;
+    const parts = [0, 1, 2].map((i) => new File([new Uint8Array(1000).fill(i)], "a"));
+    const gateway = { parts, chunked: true, method: "server-mp3" as const, uploadName: "a.mp3", uploadMime: "audio/mpeg" };
+    const err = await dc.diarizePartsParallel({ gateway, title: "Séance", engine: "openai", options: { speakerCount: 2 }, keepUntilSaved: true }).catch((e) => e);
+    assert.equal(dc.canResume(err), "manual");
+    assert.equal(released, 0, "progress is kept");
+    const [job] = store.pendingImports();
+    assert.ok(job && job.held && job.title === "Séance" && job.options.speakerCount === 2);
+    assert.equal(await dc.matchSlices(job, parts), parts);
+    assert.equal(await dc.matchSlices(job, parts.map(() => new File([new Uint8Array(1000)], "b"))), null);
+    const before = cache.length;
+    fail = "none";
+    asked = 0;
+    staged.clear();
+    const notes: string[] = [];
+    const { point } = await dc.findImport(job);
+    const out = await dc.diarizeServerMp3Parts({ parts: [], title: "", engine: "openai", resume: point!, keepUntilSaved: true, onResume: (n) => notes.push(n) });
+    assert.equal(asked, cache.length - before);
+    assert.equal(staged.size, 0);
+    assert.ok(notes.some((n) => /déjà transcrites/.test(n)));
+    assert.equal(out.result.title, "Séance");
+    assert.equal(out.result.createdAt, job.createdAt);
+    assert.equal(out.uploadParts, 3);
+    assert.ok(out.markdown.includes("mot0."));
+    assert.equal(released, 0, "kept until the result is saved");
+    dc.releaseImport(out.uploadId);
+    assert.equal(released, 1);
+    assert.equal(store.pendingImports().length, 0);
+    fail = "gone";
+    const gone = await dc.diarizePartsParallel({ gateway, title: "t", engine: "openai", keepUntilSaved: true }).catch((e) => e);
+    assert.equal(dc.canResume(gone), null);
+    assert.equal(store.pendingImports().length, 0);
+
+    // A very large MP3 is sent as the server converts it.
+    const slice = 1024 * 1024;
+    const blob = new Blob([new Uint8Array(slice)]);
+    const many = Array.from({ length: 80 }, () => new File([blob], "a"));
+    const got = new Set<number>();
+    let most = 0;
+    let stepNo = 0;
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = init!.body as FormData;
+      const phase = String(form.get("phase"));
+      if (phase === "stage" || phase === "run") assert.equal(form.get("streamSize"), String(80 * slice));
+      if (phase === "stage") got.add(Number(form.get("chunkIndex")));
+      if (phase === "run") {
+        if (!stepNo) most = got.size;
+        if (got.size < 80) return Response.json({ ok: true, prepared: false, prepareStep: stepNo++, preparedSec: stepNo * 300, need: got.size });
+        return Response.json({ ok: true, prepared: true, partCount: 1, partStartsSec: [0], durationSec: 20 });
+      }
+      if (phase === "part") return Response.json({ ok: true, offsetSec: 0, lengthSec: 20, raw: [{ speaker: "S1", text: "Bonjour.", start: 1, end: 2 }] });
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+    await dc.diarizeServerMp3Parts({ parts: many, title: "t", engine: "openai", streamed: true });
+    assert.equal(most, limits.STREAM_AHEAD_BYTES / slice);
+    assert.equal(got.size, 80);
+    globalThis.fetch = realFetch;
+    console.log("ok interrupted imports resume and very large files are sent in stretches");
+  }
+
+  {
     const cut = await import("../src/lib/cut-plan");
     const { CutSession } = await import("../src/lib/cut-client");
     const { zipFiles } = await import("../src/lib/zip-store");
@@ -712,6 +915,27 @@ async function main() {
     assert.deepEqual([...session.peaks], [1, 2, 3, 4]);
     const piece = await session.cut(0, 5000, "original", () => undefined);
     assert.ok(Buffer.from(await piece.blob.arrayBuffer()).equals(source));
+    const cutFetch = globalThis.fetch;
+    // A large piece is fetched while it is cut, and the server is told what arrived.
+    let freed = 0;
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = init!.body as FormData;
+      const framed = (head: unknown, body: Uint8Array) => new Response(cut.encodeFrame(head, body) as BodyInit, { headers: { "content-type": "application/octet-stream" } });
+      if (form.get("phase") === "cut") {
+        assert.equal(form.get("stream"), "1");
+        const step = Number(form.get("step"));
+        freed = Number(form.get("have"));
+        const ready = Math.min(source.length, (step + 1) * 300_000);
+        return framed({ done: ready === source.length, step: step + 1, share: ready / source.length, ext: "wav", mime: "audio/wav", size: ready === source.length ? ready : 0, ready }, new Uint8Array(0));
+      }
+      const o = Number(form.get("offset"));
+      assert.ok(o >= freed);
+      return framed({ ok: true }, source.subarray(o, o + Number(form.get("len"))));
+    }) as typeof fetch;
+    const streamedPiece = await session.cut(0, 5000, "wav", () => undefined);
+    assert.equal(freed, 600_000);
+    assert.ok(Buffer.from(await streamedPiece.blob.arrayBuffer()).equals(source));
+    globalThis.fetch = cutFetch;
     assert.equal(got.size, 2);
     for (const list of got.values()) assert.ok(Buffer.concat(list).equals(source));
     globalThis.fetch = realFetch;

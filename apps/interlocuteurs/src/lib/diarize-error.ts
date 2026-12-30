@@ -35,3 +35,25 @@ export function quotaError(): DiarizeError {
 export function isQuotaError(err: unknown): err is DiarizeError {
   return err instanceof DiarizeError && err.code === QUOTA_CODE;
 }
+
+/** The shared budget for temporary audio is used up. */
+export const STAGING_FULL_CODE = "staging_full";
+/** The database itself refused to grow. */
+export const DATABASE_FULL_CODE = "database_full";
+
+export function databaseFullError(): DiarizeError {
+  return new DiarizeError(
+    "La base de données du serveur est pleine. Le traitement est arrêté et son audio temporaire a été effacé. Réessayez plus tard ou supprimez d’anciennes diarisations de l’historique.",
+    507,
+    false,
+    DATABASE_FULL_CODE,
+  );
+}
+
+export function isDatabaseFull(err: unknown): err is DiarizeError {
+  return err instanceof DiarizeError && err.code === DATABASE_FULL_CODE;
+}
+
+export function isStorageFull(err: unknown): err is DiarizeError {
+  return err instanceof DiarizeError && (err.code === DATABASE_FULL_CODE || err.code === STAGING_FULL_CODE);
+}

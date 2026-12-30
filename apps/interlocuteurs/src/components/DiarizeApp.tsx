@@ -11,6 +11,7 @@ import { useDiarize } from "../lib/use-diarize";
 import { DesktopLayout } from "./DesktopLayout";
 import { DiarizationHistory } from "./DiarizationHistory";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
+import { PausedImports } from "./PausedImports";
 import { PeopleStep } from "./PeopleStep";
 
 export type DiarizeSurface = "mobile" | "ipad" | "desktop";
@@ -193,6 +194,7 @@ export function DiarizeApp({ surface }: Props) {
                 ) : null}
               </p>
             ) : null}
+            <PausedImports d={d} canImport={canImport} />
             {d.authSessionLost ? (
               <div className="auth-reconnect" role="alert">
                 <p className="auth-reconnect-copy">
@@ -278,7 +280,8 @@ export function DiarizeApp({ surface }: Props) {
         </p>
         {isMobile ? (
           <p className="install-tip">
-            iPhone : ouvrez toujours Interlocuteurs <strong>depuis Cursor</strong>{" "}
+            Écran verrouillé : iOS met l’import en pause, puis il reprend tout
+            seul au déverrouillage. iPhone : ouvrez toujours Interlocuteurs <strong>depuis Cursor</strong>{" "}
             (pas un vieux favori). L’icône écran d’accueil peut perdre la session
             privée — en cas d’erreur HTML, « Rouvrir la session Cursor ».
           </p>

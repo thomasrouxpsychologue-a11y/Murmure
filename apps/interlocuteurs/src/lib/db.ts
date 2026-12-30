@@ -10,7 +10,7 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import pg from "pg";
-import { DiarizeError } from "./diarize-error";
+import { databaseFullError, DiarizeError } from "./diarize-error";
 
 const published = () => (process.env.CURSOR_APP_ID?.trim() ?? "") !== "";
 
@@ -197,10 +197,29 @@ function isTransientDbError(err: unknown): boolean {
   );
 }
 
+/** Whether the database refused a write for lack of space. */
+export function isDiskFull(err: unknown): boolean {
+  const e = err as { code?: string; message?: string };
+  return (
+    e?.code === "53100" ||
+    /could not extend file|(project|cluster|branch) size limit|no space left on device|disk quota exceeded|storage (quota|limit) (has been )?exceeded/i.test(e?.message ?? "")
+  );
+}
+
 export async function sql<T = Record<string, unknown>>(
   text: string,
   params: unknown[] = [],
 ): Promise<T[]> {
+  try {
+    return await query<T>(text, params);
+  } catch (err) {
+    if (!isDiskFull(err)) throw err;
+    console.error("database full", err instanceof Error ? err.message : err);
+    throw databaseFullError();
+  }
+}
+
+async function query<T>(text: string, params: unknown[]): Promise<T[]> {
   const url = databaseUrl();
   if (url !== "") {
     const started = Date.now();

@@ -126,7 +126,7 @@ export async function ingestTextFile(file: File): Promise<IngestedText> {
   if (!file.size) {
     throw new Error("Fichier vide.");
   }
-  // A handoff JSON holds the text three times; 16 MiB is the largest entry Interlocuteurs keeps.
+  // A handoff JSON holds the text three times; 16 MiB leaves ample room for the longest transcript.
   const MAX = 16 * 1024 * 1024;
   if (file.size > MAX) {
     throw new Error(

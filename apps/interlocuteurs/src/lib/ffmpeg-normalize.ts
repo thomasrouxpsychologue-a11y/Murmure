@@ -14,6 +14,7 @@ import { promisify } from "node:util";
 import { extensionFromName, sniffAudioExt } from "./audio-file";
 import { MAX_AUDIO_SECONDS, MAX_AUDIO_TOLERANCE_SECONDS, PCM_BYTES_PER_SEC, PCM_RATE } from "./audio-limits";
 import { DiarizeError } from "./diarize-error";
+import { isStagedInput, setLoopbackCheck, stagedEnv, stagedInput } from "./staged-source";
 import { canReduceWav, parseWavInfo, Pcm16kReducer, wavPcm, wrapPcm16k } from "./wav-split";
 
 const execFileAsync = promisify(execFile);
@@ -121,6 +122,7 @@ function runFfmpeg(bin: string, args: string[], input: Uint8Array | null, sink: 
   return new Promise((resolve, reject) => {
     const child = spawn(bin, ["-hide_banner", "-loglevel", "error", "-nostdin", ...args], {
       stdio: [input ? "pipe" : "ignore", "pipe", "pipe"],
+      ...(args.some(isStagedInput) ? { env: stagedEnv() } : {}),
     });
     let stderr = "";
     let total = 0;
@@ -161,7 +163,7 @@ function runFfmpeg(bin: string, args: string[], input: Uint8Array | null, sink: 
         if (code !== 0) {
           return reject(
             new DiarizeError(
-              `Impossible de convertir ce fichier audio (ffmpeg). Vérifiez qu’il s’agit bien d’un fichier audio. (${stderr.replace(/\S*interlocuteurs-norm-\S*?input\.\w+:?\s*/g, "").trim().slice(0, 200) || `exit ${code}`})`,
+              `Impossible de convertir ce fichier audio (ffmpeg). Vérifiez qu’il s’agit bien d’un fichier audio. (${stderr.replace(/\S*interlocuteurs-norm-\S*?input\.\w+:?\s*/g, "").replace(/http:\/\/127\.0\.0\.1\S*?input\.\w+:?\s*/g, "").trim().slice(0, 200) || `exit ${code}`})`,
               422,
             ),
           );
@@ -255,7 +257,7 @@ export function inputExtension(head: Uint8Array, name: string): string {
   return sniffAudioExt(head) || extensionFromName(name) || "bin";
 }
 
-/** Decode [startSec, startSec + lengthSec) of a file on disk. Returns PCM bytes produced. */
+/** Decode [startSec, startSec + lengthSec) of a file on disk or read in place. Returns PCM bytes produced. */
 export async function decodeFileWindow(
   path: string,
   startSec: number,
@@ -273,8 +275,54 @@ export async function decodeFileWindow(
   const output = [...OUTPUT_ARGS];
   output[output.indexOf("-t") + 1] = lengthSec.toFixed(4);
   const seek = startSec > 0 ? ["-ss", startSec.toFixed(4)] : [];
-  return runFfmpeg(bin, ["-protocol_whitelist", "file,pipe", ...seek, "-i", path, ...output], null, sink);
+  const input = isStagedInput(path) ? await stagedInput(path, startSec, lengthSec, true) : ["-protocol_whitelist", "file,pipe", ...seek, "-i", path];
+  return runFfmpeg(bin, [...input, ...output], null, sink);
 }
+
+/**
+ * Decode `lengthSec` seconds of a stretch of raw MP3 or AAC frames, `skipSec`
+ * after its start. The lead-in is trimmed after decoding, which leaves no gap.
+ */
+export async function decodeFrames(bytes: Uint8Array, kind: "mp3" | "aac", skipSec: number, lengthSec: number, sink: PcmSink): Promise<number> {
+  const bin = await resolveFfmpegBin();
+  if (!bin) {
+    throw new DiarizeError("ffmpeg indisponible sur le serveur — impossible de convertir cet audio. Exportez en WAV depuis Plaud.", 503, false);
+  }
+  const output = [...OUTPUT_ARGS];
+  output[output.indexOf("-t") + 1] = lengthSec.toFixed(4);
+  const seek = skipSec > 0 ? ["-ss", skipSec.toFixed(4)] : [];
+  let dir: string | null = null;
+  try {
+    let path = "";
+    try {
+      dir = await fs.mkdtemp(join(tmpdir(), "interlocuteurs-norm-"));
+      path = join(dir, `input.${kind}`);
+      await fs.writeFile(path, bytes);
+    } catch {
+      path = "";
+    }
+    if (path) return await runFfmpeg(bin, ["-protocol_whitelist", "file", "-f", kind, "-i", path, ...seek, ...output], null, sink);
+    return await runFfmpeg(bin, ["-protocol_whitelist", "pipe", "-f", kind, "-i", "pipe:0", ...seek, ...output], bytes, sink);
+  } finally {
+    if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+setLoopbackCheck(async (url, ms) => {
+  const bin = await resolveFfmpegBin();
+  if (!bin) return false;
+  try {
+    const { stdout } = await execFileAsync(bin, ["-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "http,tcp", "-i", url, "-f", "s16le", "pipe:1"], {
+      timeout: ms,
+      killSignal: "SIGKILL",
+      env: stagedEnv(),
+      encoding: "buffer",
+    });
+    return stdout.length > 0;
+  } catch {
+    return false;
+  }
+});
 
 /** Decode a whole buffer into one canonical WAV. */
 export async function normalizeToPcmWav16k(

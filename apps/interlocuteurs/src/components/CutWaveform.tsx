@@ -167,11 +167,20 @@ export function CutWaveform(p: Props) {
       }
     }
 
-    // Cut points.
+    // Cut points. Hundreds of them seen from afar are thin lines.
+    const dense = cuts.length > 200 && (cuts.length * view.span) / durationMs > w / 6;
+    let drawn = -Infinity;
     cuts.forEach((c, i) => {
       const px = x(c);
       if (px < -60 || px > w + 60) return;
       const on = i === selected;
+      if (dense && !on) {
+        if (px - drawn < 6) return;
+        drawn = px;
+        g.fillStyle = "rgba(224,123,69,0.4)";
+        g.fillRect(px - 0.5, top, 1, h - top);
+        return;
+      }
       g.fillStyle = on ? "#ffb27a" : "#e07b45";
       g.fillRect(px - (on ? 1.5 : 1), top, on ? 3 : 2, h - top);
       const label = formatTime(c);

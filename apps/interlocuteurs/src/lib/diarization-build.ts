@@ -80,10 +80,12 @@ function intervalsOverlap(
 
 /** Mark overlapping cross-speaker intervals (precision priority for clinical audio). */
 export function markOverlaps(segments: DiarizationSegment[]): void {
+  const sorted = segments.every((s, i) => !i || segments[i - 1]!.start <= s.start);
   for (let i = 0; i < segments.length; i++) {
     const a = segments[i]!;
     for (let j = i + 1; j < segments.length; j++) {
       const b = segments[j]!;
+      if (sorted && b.start >= a.end) break;
       if (a.speakerId === b.speakerId) continue;
       if (intervalsOverlap(a.start, a.end, b.start, b.end)) {
         a.overlap = true;
@@ -179,6 +181,26 @@ export function renameSpeaker(
   };
 }
 
+/** Whether another speaker talks between two moments. Long results are searched by time. */
+function crossTalk(segments: DiarizationSegment[]): (speakerId: string, from: number, to: number) => boolean {
+  const talks = (o: DiarizationSegment, id: string, from: number, to: number) => o.speakerId !== id && o.start < to && o.end > from;
+  if (segments.length < 2000) return (id, from, to) => segments.some((o) => talks(o, id, from, to));
+  const sorted = [...segments].sort((a, b) => a.start - b.start);
+  const reach: number[] = [];
+  sorted.forEach((s, i) => reach.push(Math.max(i ? reach[i - 1]! : -Infinity, s.end)));
+  return (id, from, to) => {
+    let lo = 0;
+    let hi = sorted.length;
+    while (lo < hi) {
+      const m = (lo + hi) >> 1;
+      if (sorted[m]!.start < to) lo = m + 1;
+      else hi = m;
+    }
+    for (let i = lo - 1; i >= 0 && reach[i]! > from; i--) if (talks(sorted[i]!, id, from, to)) return true;
+    return false;
+  };
+}
+
 /** Merge consecutive same-speaker segments for Markdown / readable turns. */
 export function resultToTurns(
   result: DiarizationResult,
@@ -198,6 +220,7 @@ export function resultToTurns(
     end: number;
   }[] = [];
 
+  const between = crossTalk(result.segments);
   for (const seg of result.segments) {
     const speaker = labelOf.get(seg.speakerId) || "Locuteur";
     const last = turns[turns.length - 1];
@@ -206,7 +229,7 @@ export function resultToTurns(
       last.speakerId === seg.speakerId &&
       seg.start - last.end <= (midSentence(last.text, seg.text) ? MID_SENTENCE_GAP_SEC : TURN_MERGE_GAP_SEC) &&
       // Another speaker still talking through the pause keeps the turns apart.
-      !result.segments.some((o) => o.speakerId !== seg.speakerId && o.start < seg.start && o.end > last.end)
+      !between(seg.speakerId, last.end, seg.start)
     ) {
       last.text = `${last.text} ${seg.text}`.trim();
       last.end = Math.max(last.end, seg.end);

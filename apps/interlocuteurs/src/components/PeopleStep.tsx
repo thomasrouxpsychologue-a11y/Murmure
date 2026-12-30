@@ -120,7 +120,7 @@ export function PeopleStep({ file, disabled, extra, autoFocus, onStart, onSkip, 
               type="text"
               value={draft}
               disabled={full}
-              maxLength={400}
+              maxLength={1000}
               placeholder={full ? `${MAX_SPEAKER_COUNT} noms au maximum` : "Ex. Camille"}
               autoComplete="off"
               autoCapitalize="words"
