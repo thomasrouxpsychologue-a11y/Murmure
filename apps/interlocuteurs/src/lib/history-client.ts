@@ -79,10 +79,11 @@ function fromBase64(data: string): Uint8Array {
   return out;
 }
 
-async function loadSliced<C extends Chunk>(url: string): Promise<{ first: C; text: string }> {
+async function loadSliced<C extends Chunk>(url: string, skip?: (first: C) => boolean): Promise<{ first: C; text: string }> {
   const get = (index: number) => request<C>(`${url}&index=${index}`);
   for (let round = 0; round < 3; round++) {
     const first = await get(0);
+    if (skip?.(first)) return { first, text: "" };
     const parts = [fromBase64(first.data)];
     let changed = false;
     for (let i = 1; i < first.total; i++) {
@@ -114,8 +115,12 @@ export function listMarkdownFiles(offset: number, check = "") {
   return request<{ files: MarkdownSummary[]; more: boolean; viewer?: string }>(`/api/markdown?offset=${offset}${check}`, {}, 3);
 }
 
-export async function loadMarkdownFile(id: string, check = ""): Promise<{ file: MarkdownSummary; content: string }> {
-  const { first, text } = await loadSliced<Chunk & { file: MarkdownSummary }>(`/api/markdown?id=${encodeURIComponent(id)}${check}`);
+/** Above `maxBytes`, only the summary is read. */
+export async function loadMarkdownFile(id: string, check = "", maxBytes = Infinity): Promise<{ file: MarkdownSummary; content: string }> {
+  const { first, text } = await loadSliced<Chunk & { file: MarkdownSummary }>(
+    `/api/markdown?id=${encodeURIComponent(id)}${check}`,
+    (c) => c.file.size > maxBytes,
+  );
   return { file: first.file, content: text };
 }
 

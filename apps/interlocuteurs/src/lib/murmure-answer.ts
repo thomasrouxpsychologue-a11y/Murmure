@@ -5,6 +5,7 @@ import { HistoryError, listMarkdownFiles, loadHistoryEntry, loadMarkdownFile } f
 import type { MarkdownSummary } from "./history-types";
 import {
   BRIDGE_MAX_CHARS,
+  BRIDGE_MAX_TEXT,
   sealAnswer,
   type BridgeAnswer,
   type BridgeContent,
@@ -17,8 +18,10 @@ import { MURMURE_LIVE_URL } from "./murmure-link";
 const PRELOAD_FILES = 6;
 const PRELOAD_BYTES = 300 * 1024;
 const PRELOAD_WAIT_MS = 6_000;
-/** Longer text cannot fit in a fragment even compressed. */
-const MAX_FILE_BYTES = 3 * 1024 * 1024;
+/** Markdown marks make a file a little longer than its transcript; Murmure checks the exact length. */
+const MAX_FILE_CHARS = Math.round(BRIDGE_MAX_TEXT * 1.25);
+/** French text takes at most about two bytes a character. */
+const MAX_FILE_BYTES = MAX_FILE_CHARS * 2;
 
 const isLocal = (host: string) => host === "localhost" || host === "127.0.0.1";
 
@@ -43,9 +46,18 @@ export function packSegments(result: DiarizationResult): NonNullable<BridgeConte
   return { method: result.method, speakers, list };
 }
 
+/** Timed turns are a bonus: without them the file still arrives. */
+async function segmentsOf(id: string): Promise<BridgeContent["segments"]> {
+  try {
+    return packSegments((await loadHistoryEntry(id)).result);
+  } catch {
+    return undefined;
+  }
+}
+
 async function loadContent(id: string, check: string): Promise<BridgeContent> {
-  const [{ file, content }, entry] = await Promise.all([loadMarkdownFile(id, check), loadHistoryEntry(id)]);
-  return { file, content, segments: packSegments(entry.result) };
+  const [{ file, content }, segments] = await Promise.all([loadMarkdownFile(id, check), segmentsOf(id)]);
+  return { file, content, segments };
 }
 
 function preloadable(files: MarkdownSummary[]): MarkdownSummary[] {
@@ -94,12 +106,9 @@ export async function answerMurmure(req: BridgeRequest): Promise<string> {
   let answer: BridgeAnswer;
   try {
     if (req.fileId) {
-      const { file, content } = await loadMarkdownFile(req.fileId, check);
-      if (file.size > MAX_FILE_BYTES) answer = { ...base, error: "too_large", contents: [] };
-      else {
-        const entry = await loadHistoryEntry(req.fileId);
-        answer = { ...base, contents: [{ file, content, segments: packSegments(entry.result) }] };
-      }
+      const { file, content } = await loadMarkdownFile(req.fileId, check, MAX_FILE_BYTES);
+      if (file.size > MAX_FILE_BYTES || content.length > MAX_FILE_CHARS) answer = { ...base, error: "too_large", contents: [] };
+      else answer = { ...base, contents: [{ file, content, segments: await segmentsOf(req.fileId) }] };
     } else {
       const page = await listMarkdownFiles(req.offset, check);
       const wanted = preloadable(page.files);

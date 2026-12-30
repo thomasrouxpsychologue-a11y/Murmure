@@ -2,7 +2,9 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import { takeStrayReturn } from "../lib/interlocuteurs-client";
 import { INTERLOCUTEURS_LIVE_URL } from "../lib/sister-apps";
+import "../app/interlocuteurs-files.css";
 
 /**
  * Root entry: choose phone, iPad or desktop for Murmure (résumé).
@@ -11,7 +13,10 @@ import { INTERLOCUTEURS_LIVE_URL } from "../lib/sister-apps";
 export function LaunchChooser() {
   // Interlocuteurs opens `/?from=interlocuteurs…`: carry that to the chosen surface.
   const [handoff, setHandoff] = useState("");
+  const [stray, setStray] = useState<ReturnType<typeof takeStrayReturn>>(null);
   useEffect(() => {
+    const back = takeStrayReturn();
+    if (back) setStray(back);
     const params = new URLSearchParams(window.location.search);
     if (params.get("from") === "interlocuteurs" && params.get("via")) {
       setHandoff(`?${params.toString()}`);
@@ -36,6 +41,24 @@ export function LaunchChooser() {
               Narration Interlocuteurs prête — choisissez votre appareil pour
               continuer.
             </p>
+          ) : null}
+
+          {stray ? (
+            <div className="from-files-problem" style={{ marginBottom: "1.25rem" }}>
+              <p className="from-files-error" role="alert">
+                Les fichiers d’Interlocuteurs ne sont pas arrivés jusqu’à Murmure. Cela peut arriver quand la connexion a dû être
+                renouvelée en route.{" "}
+                {stray.surface ? "Revenez à votre page" : "Choisissez votre appareil ci-dessous"}, puis touchez de nouveau « Depuis
+                Interlocuteurs ».
+              </p>
+              {stray.surface ? (
+                <div className="from-files-actions">
+                  <Link href={`/${stray.surface}`} className="ghost-btn">
+                    Revenir au résumé
+                  </Link>
+                </div>
+              ) : null}
+            </div>
           ) : null}
 
           <div className="chooser-cards">

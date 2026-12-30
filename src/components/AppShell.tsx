@@ -26,6 +26,7 @@ import {
   emptyReportMarkdown,
   ensureReportSections,
   getReportTemplate,
+  sessionDate,
   type ReportKind,
 } from "../lib/report-templates";
 import type {
@@ -140,6 +141,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
           )
             ? (ingested.diarization as DiarizationResult)
             : undefined,
+        recordedAt: handoff.createdAt || undefined,
         source: "upload",
         demoMode: false,
       };
@@ -287,7 +289,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
         await ingestInterlocuteursHandoff({
           type: HANDOFF_TYPE,
           title: ingested.title,
-          createdAt: new Date().toISOString(),
+          createdAt: ingested.recordedAt || new Date().toISOString(),
           transcript: ingested.transcript,
           diarizationMd: ingested.diarizationMd || "",
           diarization: ingested.diarization,
@@ -367,6 +369,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
     announceStepDone(`Étape terminée : plan « ${tpl.shortLabel} » choisi.`);
 
     let markdown = "";
+    const date = sessionDate({ markdown: draft.diarizationMd, transcript: draft.transcript });
     try {
       const rRes = await withBackgroundRetries(
         async () => {
@@ -378,6 +381,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                 transcript: draft.transcript,
                 title: draft.title,
                 createdAt: new Date().toISOString(),
+                sessionDate: date,
                 kind: reportKind,
               }),
               cache: "no-store",
@@ -413,6 +417,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
         kind: reportKind,
         title: draft.title,
         createdAt: new Date().toISOString(),
+        sessionDate: date,
         transcriptHint: draft.transcript,
       });
     }

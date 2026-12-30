@@ -310,22 +310,37 @@ export async function deleteHistory(sub: string, id: string): Promise<void> {
 /* ---------- Markdown files ---------- */
 
 const FILL_BUDGET_MS = 4_000;
+const FILL_PAGE_BUDGET_MS = 12_000;
 const FILL_BATCH = 10;
 
 /**
  * Write the file of entries saved before files existed, or by an older
  * release. Bounded in time; what is left is written on the next call.
  */
-export async function fillMarkdownFiles(sub: string, id?: string): Promise<void> {
+export async function fillMarkdownFiles(sub: string, id?: string, page?: number): Promise<void> {
   const started = Date.now();
+  const budget = page === undefined ? FILL_BUDGET_MS : FILL_PAGE_BUDGET_MS;
   for (;;) {
-    const rows = await sql<{ id: string; payload: string; revision: number }>(
-      `select h.id, h.payload, h.revision from diarization_history h
-       left join diarization_markdown f on f.sub = h.sub and f.id = h.id
-       where h.sub = $1 and ($2::text is null or h.id = $2::text) and (f.id is null or f.revision <> h.revision)
-       order by h.started_at desc limit $3`,
-      [checkSub(sub), id ?? null, FILL_BATCH],
-    );
+    const rows =
+      page === undefined
+        ? await sql<{ id: string; payload: string; revision: number }>(
+            `select h.id, h.payload, h.revision from diarization_history h
+             left join diarization_markdown f on f.sub = h.sub and f.id = h.id
+             where h.sub = $1 and ($2::text is null or h.id = $2::text) and (f.id is null or f.revision <> h.revision)
+             order by h.started_at desc limit $3`,
+            [checkSub(sub), id ?? null, FILL_BATCH],
+          )
+        : // A listed page fills its own entries, however many others wait.
+          await sql<{ id: string; payload: string; revision: number }>(
+            `select h.id, h.payload, h.revision from (
+               select sub, id, payload, revision, started_at from diarization_history
+               where sub = $1 order by started_at desc, id desc limit $2 offset $3
+             ) h
+             left join diarization_markdown f on f.sub = h.sub and f.id = h.id
+             where f.id is null or f.revision <> h.revision
+             order by h.started_at desc limit $4`,
+            [checkSub(sub), HISTORY_PAGE_SIZE + 1, page, FILL_BATCH],
+          );
     for (const row of rows) {
       const file = buildMarkdownFile(parseHistoryEntry(row.id, JSON.parse(row.payload)));
       await sql(
@@ -342,7 +357,7 @@ export async function fillMarkdownFiles(sub: string, id?: string): Promise<void>
         if (err?.code !== "23503") throw err;
       });
     }
-    if (rows.length < FILL_BATCH || Date.now() - started > FILL_BUDGET_MS) return;
+    if (rows.length < FILL_BATCH || Date.now() - started > budget) return;
   }
 }
 
@@ -357,14 +372,15 @@ function markdownSummaryOf(row: MarkdownRow): MarkdownSummary {
 }
 
 export async function listMarkdownFiles(sub: string, offset = 0): Promise<{ files: MarkdownSummary[]; more: boolean }> {
-  await fillMarkdownFiles(sub);
+  await fillMarkdownFiles(sub, undefined, offset);
   const rows = await sql<MarkdownRow>(
     `select ${MARKDOWN_COLUMNS} from diarization_history h
-     join diarization_markdown f on f.sub = h.sub and f.id = h.id
+     left join diarization_markdown f on f.sub = h.sub and f.id = h.id
      where h.sub = $1 order by h.started_at desc, h.id desc limit $2 offset $3`,
     [checkSub(sub), HISTORY_PAGE_SIZE + 1, offset],
   );
-  return { files: rows.slice(0, HISTORY_PAGE_SIZE).map(markdownSummaryOf), more: rows.length > HISTORY_PAGE_SIZE };
+  const files = rows.slice(0, HISTORY_PAGE_SIZE).filter((r) => r.filename !== null).map(markdownSummaryOf);
+  return { files, more: rows.length > HISTORY_PAGE_SIZE };
 }
 
 export async function readMarkdownChunk(

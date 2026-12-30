@@ -3,9 +3,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   askInterlocuteurs,
+  BridgeFailure,
+  checkFile,
   dropInterlocuteursReturn,
   handoffFromFile,
+  interlocuteursOrigin,
+  lostProblem,
+  reopenSession,
   takeInterlocuteursReturn,
+  takePending,
+  type BridgeAsk,
+  type BridgeProblem,
   type FileList,
 } from "../lib/interlocuteurs-client";
 import { formatFileDuration } from "../lib/interlocuteurs-file";
@@ -20,6 +28,8 @@ type Props = {
 };
 
 const PAGE = 50;
+/** Still here this long after leaving: the browser did not open Interlocuteurs. */
+const STUCK_MS = 15_000;
 
 function details(f: BridgeFile): string {
   const extra = f.speakerCount - f.speakers.length;
@@ -27,13 +37,12 @@ function details(f: BridgeFile): string {
   return [date, formatFileDuration(f.durationSec), f.speakers.join(", ") + (extra > 0 ? ` +${extra}` : "")].filter(Boolean).join(" · ");
 }
 
-const messageOf = (err: unknown) => (err instanceof Error && err.message ? err.message : "Lecture impossible. Réessayez.");
-
 /** Pick one of the viewer's Markdown files saved in Interlocuteurs. */
 export function InterlocuteursFiles({ surface, disabled, onPick }: Props) {
   const [list, setList] = useState<FileList | null>(null);
   const [working, setWorking] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [problem, setProblem] = useState<BridgeProblem | null>(null);
+  const [leaving, setLeaving] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const pickRef = useRef(onPick);
   useEffect(() => {
@@ -42,51 +51,78 @@ export function InterlocuteursFiles({ surface, disabled, onPick }: Props) {
 
   const pick = useCallback(async (content: BridgeContent) => {
     setWorking(content.file.id);
-    setError(null);
+    setProblem(null);
     try {
-      await pickRef.current(handoffFromFile(content, surface));
+      const refused = checkFile(content);
+      if (refused) setProblem(refused);
+      else await pickRef.current(handoffFromFile(content, surface));
     } catch (err) {
-      setError(messageOf(err));
+      setProblem({ message: err instanceof Error && err.message ? err.message : "Lecture impossible. Réessayez." });
     } finally {
       setWorking(null);
     }
   }, [surface]);
 
-  async function ask(what: string, opts: { offset?: number; fileId?: string } = {}) {
+  async function ask(what: string, opts: BridgeAsk = {}) {
     setWorking(what);
-    setError(null);
+    setProblem(null);
     try {
       await askInterlocuteurs(surface, opts);
+      setLeaving(true);
     } catch (err) {
-      setError(messageOf(err));
+      setProblem(err instanceof BridgeFailure ? err.problem : { message: "Lecture impossible. Réessayez.", retry: opts, manual: true });
       setWorking(null);
     }
   }
 
   useEffect(() => {
-    const back = takeInterlocuteursReturn();
-    if (back) {
-      setWorking("list");
-      void back.then((r) => {
-        if (!dropInterlocuteursReturn()) return;
-        setWorking(null);
-        if (r.kind === "list") setList(r.list);
-        else if (r.kind === "error") setError(r.message);
-        else void pick(r.content);
-      });
-    }
+    if (!leaving) return;
+    const stop = (tell: boolean) => {
+      // Kept when telling, so that a late navigation still finds it on return.
+      const pending = takePending(tell);
+      setLeaving(false);
+      setWorking(null);
+      if (tell) setProblem(lostProblem(pending));
+    };
     // Coming back with the Back button restores this page as it was left.
     const onShow = (e: PageTransitionEvent) => {
-      if (e.persisted) setWorking(null);
+      if (e.persisted) stop(false);
     };
+    // A home-screen app can open Interlocuteurs in another window and stay here.
+    let hidden = false;
+    const onVisible = () => {
+      if (document.visibilityState === "hidden") hidden = true;
+      else if (hidden) stop(true);
+    };
+    const timer = setTimeout(() => {
+      if (!hidden) stop(true);
+    }, STUCK_MS);
     window.addEventListener("pageshow", onShow);
-    return () => window.removeEventListener("pageshow", onShow);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("pageshow", onShow);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [leaving]);
+
+  useEffect(() => {
+    const back = takeInterlocuteursReturn();
+    if (!back) return;
+    setWorking("list");
+    void back.then((r) => {
+      if (!dropInterlocuteursReturn()) return;
+      setWorking(null);
+      if (r.kind === "list") setList(r.list);
+      else if (r.kind === "error") setProblem(r.problem);
+      else void pick(r.content);
+    });
   }, [pick]);
 
-  const shown = list !== null || error !== null;
+  const shown = list !== null || problem !== null;
   useEffect(() => {
     if (shown) ref.current?.scrollIntoView({ block: "nearest" });
-  }, [shown]);
+  }, [shown, problem]);
 
   const locked = disabled || working !== null;
 
@@ -106,7 +142,7 @@ export function InterlocuteursFiles({ surface, disabled, onPick }: Props) {
                 disabled={locked}
                 onClick={() => {
                   setList(null);
-                  setError(null);
+                  setProblem(null);
                 }}
               >
                 Fermer
@@ -170,10 +206,39 @@ export function InterlocuteursFiles({ surface, disabled, onPick }: Props) {
           </span>
         </button>
       )}
-      {error ? (
-        <p className="from-files-error" role="alert">
-          {error}
-        </p>
+      {problem ? (
+        <div className="from-files-problem">
+          <p className="from-files-error" role="alert">
+            {problem.message}
+          </p>
+          <div className="from-files-actions">
+            {problem.signIn ? (
+              <button type="button" className="solid-btn" onClick={reopenSession}>
+                Rouvrir la session
+              </button>
+            ) : null}
+            {problem.retry ? (
+              <button type="button" className="solid-btn" disabled={locked} onClick={() => void ask("list", problem.retry)}>
+                Réessayer
+              </button>
+            ) : null}
+            {problem.manual ? (
+              <a className="ghost-btn" href={`${interlocuteursOrigin()}/${surface}`} target="_blank" rel="noopener noreferrer">
+                Ouvrir l’historique
+              </a>
+            ) : null}
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => {
+                takePending();
+                setProblem(null);
+              }}
+            >
+              {list ? "Masquer" : "Revenir à l’import"}
+            </button>
+          </div>
+        </div>
       ) : null}
     </div>
   );

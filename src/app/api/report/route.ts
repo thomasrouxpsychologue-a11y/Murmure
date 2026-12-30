@@ -1,10 +1,12 @@
 import { NextResponse } from "next/server";
 import { requireIdentity } from "../../../../cursor/identity";
 import {
+  cleanSessionDate,
   emptyReportMarkdown,
   ensureReportSections,
   getReportTemplate,
   isReportKind,
+  withSessionDate,
   type ReportKind,
 } from "../../../lib/report-templates";
 import {
@@ -44,6 +46,7 @@ export async function POST(request: Request) {
     transcript?: string;
     title?: string;
     createdAt?: string;
+    sessionDate?: string;
     kind?: string;
   };
   try {
@@ -55,6 +58,7 @@ export async function POST(request: Request) {
   const transcript = (body.transcript ?? "").trim();
   const title = (body.title ?? "Note").trim() || "Note";
   const createdAt = body.createdAt;
+  const sessionDate = cleanSessionDate(body.sessionDate);
   const kind: ReportKind = isReportKind(body.kind) ? body.kind : "seance";
   const tpl = getReportTemplate(kind);
 
@@ -65,6 +69,7 @@ export async function POST(request: Request) {
     );
   }
 
+  // BRIDGE_MAX_TEXT in murmure-bridge.ts repeats this limit.
   if (transcript.length > 400_000) {
     return NextResponse.json(
       {
@@ -80,6 +85,7 @@ export async function POST(request: Request) {
       kind,
       title,
       createdAt,
+      sessionDate,
       transcriptHint: transcript,
     });
     return NextResponse.json(
@@ -102,8 +108,9 @@ export async function POST(request: Request) {
       sections: tpl.sections,
       label: tpl.label,
       writingHints: tpl.writingHints,
+      sessionDate,
     });
-    const markdown = ensureReportSections(raw, kind);
+    const markdown = withSessionDate(ensureReportSections(raw, kind), kind, sessionDate);
     return NextResponse.json(
       { markdown, kind, demoMode: false },
       { headers: { "cache-control": "private, no-store" } },
@@ -114,6 +121,7 @@ export async function POST(request: Request) {
       kind,
       title,
       createdAt,
+      sessionDate,
       transcriptHint: transcript,
     });
     return NextResponse.json(

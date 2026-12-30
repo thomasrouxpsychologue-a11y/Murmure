@@ -20,6 +20,8 @@ export type DiaryEntry = {
   /** Structured compte-rendu Markdown for the chosen model. */
   reportMd?: string;
   durationMs?: number;
+  /** When the session took place, as Interlocuteurs gave it. */
+  recordedAt?: string;
   /** Historical "mega" kept for existing IndexedDB rows. */
   source: "upload" | "mega";
   demoMode: boolean;

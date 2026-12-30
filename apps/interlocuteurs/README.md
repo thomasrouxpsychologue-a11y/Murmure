@@ -57,7 +57,7 @@
 - `GET /api/markdown` liste et lit les fichiers de l’utilisateur connecté, en lecture seule et depuis les pages d’Interlocuteurs uniquement.
 - Les deux apps publiées ont chacune leur base, et l’hébergement ne laisse passer entre elles qu’une navigation de l’onglet. « Depuis Interlocuteurs » ouvre donc `/murmure` dans le même onglet ; cette page lit les fichiers puis revient aussitôt vers Murmure.
 - La réponse voyage dans le fragment de l’URL, qu’aucun serveur ne reçoit, chiffrée pour une clé à usage unique gardée par l’onglet de Murmure. Elle ne part que vers `https://murmure-5075.apps.grok.bot`, et seulement si la même personne est connectée aux deux apps.
-- Les fichiers récents accompagnent la liste ; un autre fichier demande un second aller-retour. `src/lib/murmure-bridge.ts` doit rester identique à son double dans Murmure.
+- La liste arrive par pages de 50 fichiers. Les fichiers récents l’accompagnent ; un autre fichier demande un second aller-retour. Au-delà des 400 000 caractères que Murmure sait résumer, le fichier est refusé avec un message clair. `src/lib/murmure-bridge.ts` doit rester identique à son double dans Murmure.
 
 ## Live
 

@@ -5,6 +5,7 @@ import * as theirs from "../apps/interlocuteurs/src/lib/murmure-bridge.ts";
 import { fileDiarization, fileTranscript, isBridgeFile } from "../src/lib/interlocuteurs-file.ts";
 import * as ours from "../src/lib/murmure-bridge.ts";
 import { parseNotes, resolveNotes } from "../src/lib/notes-format.ts";
+import { emptyReportMarkdown, ensureReportSections, sessionDate, withSessionDate } from "../src/lib/report-templates.ts";
 
 const HEAD = "# Séance du jour\n\n**Date** : mercredi 30 décembre 2026 à 16:30\n\n**Durée** : 12 min 30 s\n\n**Locuteurs** : Camille, la voisine du dessus\n\n";
 const MD = `${HEAD}## Diarisation\n\n### Camille\n\nBonjour, comment allez-vous ?\n\n### la voisine du dessus\n\nTrès bien, merci.\n`;
@@ -48,6 +49,7 @@ test("an answer sealed by Interlocuteurs opens only in the tab that asked", asyn
   const answer = { nonce, viewer: ask.viewer, list: { files: [file], more: false, offset: 0 }, contents: [content] };
   const sealed = await theirs.sealAnswer(answer, keys.publicKey);
   assert.match(sealed, /^[A-Za-z0-9_.-]+$/);
+  assert.ok(ours.isSealedAnswer(sealed) && !ours.isSealedAnswer("choix-du-plan"));
   assert.deepEqual(await ours.openAnswer(sealed, nonce, keys.privateKey), answer);
   await assert.rejects(ours.openAnswer(sealed, nonce, (await ours.newBridgeKeys()).privateKey));
   await assert.rejects(ours.openAnswer(sealed, ours.newBridgeNonce(), keys.privateKey));
@@ -86,4 +88,35 @@ test("the file's details show as details and the timed turns are kept", () => {
 test("an edited file shows once", () => {
   const edited = MD.replace("merci", "merci beaucoup");
   assert.ok(resolveNotes({ transcript: fileTranscript(edited), diarizationMd: edited, diarization: fileDiarization(content) }).coversTranscript);
+});
+
+test("the session date comes from the file or the handoff", () => {
+  const date = "mercredi 30 décembre 2026 à 16:30";
+  assert.equal(sessionDate({ markdown: MD }), date);
+  assert.equal(sessionDate({ transcript: MD.replace(/^# |\*\*/gm, "") }), date);
+  assert.equal(sessionDate({ markdown: MD.replace(date, "12 mars 2026"), recordedAt: file.startedAt }), "12 mars 2026");
+  assert.equal(sessionDate({ markdown: "### Alice\n\nBonjour", recordedAt: file.startedAt }), date);
+  assert.equal(sessionDate({ transcript: "Date : 3 mai\n\nAlice : bonjour" }), "");
+  assert.equal(sessionDate({ recordedAt: "hier" }), "");
+});
+
+test("a report without a date gets the session date", () => {
+  const date = "mercredi 30 décembre 2026 à 16:30";
+  const shown = "Mercredi 30 décembre 2026 à 16:30";
+  const report = (d) => `# Compte rendu de séance\n\n## Date\n\n${d}\n\n## Numéro de séance\n\nNon précisé dans le texte\n`;
+  for (const d of ["Non précisé dans le texte", "- Non précisé dans le texte.", "_À compléter_", ""]) {
+    assert.equal(withSessionDate(report(d), "seance", date), report(shown));
+  }
+  assert.equal(withSessionDate(report("12 mars 2026"), "seance", date), report("12 mars 2026"));
+  assert.equal(withSessionDate(report("x"), "seance", ""), report("x"));
+  assert.ok(withSessionDate(ensureReportSections("# CR\n\n## Hypothèses\n\nRien", "seance"), "seance", date).includes(shown));
+  const other = withSessionDate("# Compte rendu de dipôle\n\n## Résumé\n\nTexte\n", "dipole", date);
+  assert.equal(other, `# Compte rendu de dipôle\n\n**Date :** ${shown}\n\n## Résumé\n\nTexte\n`);
+  assert.equal(withSessionDate(other, "dipole", date), other);
+  assert.ok(emptyReportMarkdown({ kind: "seance", title: "t", createdAt: "2020-01-01", sessionDate: date }).includes(`## Date\n\n${shown}`));
+});
+
+test("the size limit matches what Murmure summarizes", () => {
+  const route = readFileSync(new URL("../src/app/api/report/route.ts", import.meta.url), "utf8");
+  assert.equal(Number(route.match(/transcript\.length > ([\d_]+)/)[1].replace(/_/g, "")), ours.BRIDGE_MAX_TEXT);
 });

@@ -31,6 +31,10 @@ Application web (téléphone + ordinateur) pour **résumer** une diarisation **t
 
 Les deux apps publiées ont des bases séparées et ne peuvent pas s’appeler de serveur à serveur. Le bouton ouvre brièvement `/murmure` sur Interlocuteurs dans le même onglet, qui revient avec la liste des fichiers de la même personne connectée. La réponse est chiffrée pour cet onglet et voyage dans le fragment de l’URL. Accès en lecture seule, sans nouvelle connexion ni lien public. Détails dans `apps/interlocuteurs/README.md`.
 
+La liste arrive par pages de 50 fichiers. Un fichier de plus de 400 000 caractères, la limite de rédaction de Murmure, est refusé avec un message qui invite à découper l’enregistrement. Si la réponse se perd en route, Murmure l’explique et propose de réessayer ; il ne repart jamais seul vers Interlocuteurs.
+
+La date du fichier, ou celle transmise par le handoff, est reprise dans le compte rendu. Un texte collé sans date garde « Non précisé dans le texte ».
+
 En local, lancer Murmure sur le port 3000 et Interlocuteurs sur le port 3010.
 
 ## HTTP 413 (Payload Too Large)

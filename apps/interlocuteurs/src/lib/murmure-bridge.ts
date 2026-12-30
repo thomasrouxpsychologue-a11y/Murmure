@@ -13,8 +13,12 @@
 export const BRIDGE_PATH = "/murmure";
 /** Query marker on the way back, so Murmure notices a lost fragment. */
 export const BRIDGE_RETURN = "depuis=interlocuteurs";
+/** Query marker when the reader gives up and goes back. */
+export const BRIDGE_ABANDON = "depuis=abandon";
 /** Longest fragment carried back; browsers accept at least 1 MiB. */
 export const BRIDGE_MAX_CHARS = 900_000;
+/** Longest transcript Murmure summarizes; the same limit as its /api/report. */
+export const BRIDGE_MAX_TEXT = 400_000;
 const MAX_PLAIN_BYTES = 12 * 1024 * 1024;
 
 export type BridgeSurface = "mobile" | "ipad" | "desktop";
@@ -70,6 +74,9 @@ export function bridgeQuery(r: BridgeRequest): string {
   if (r.fileId) q.set("f", r.fileId);
   return q.toString();
 }
+
+/** Whether a fragment looks like a sealed answer. */
+export const isSealedAnswer = (fragment: string) => /^[zp]1\.[A-Za-z0-9_-]{87}\./.test(fragment);
 
 export function parseBridgeQuery(search: string): BridgeRequest | null {
   const q = new URLSearchParams(search);
