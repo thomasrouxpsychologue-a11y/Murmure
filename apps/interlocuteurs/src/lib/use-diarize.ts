@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { parseSpeakerCount, parseVocabulary } from "./import-options";
+import { parseVocabulary, type ImportOptions } from "./import-options";
+import type { PeopleChoice } from "./people-memory";
 import {
   apiFetch,
   AUTH_SESSION_MESSAGE,
@@ -68,6 +69,7 @@ type RunDiarizeFn = (
     titleHint?: string;
     /** Slices already read from picker (before iOS input clear). */
     gatewayPrepared?: GatewayParts;
+    options?: ImportOptions;
   },
 ) => Promise<void>;
 
@@ -99,10 +101,11 @@ export function useDiarize(
     lockOpenAi ? "openai" : defaultEngine,
   );
   const [engineTouched, setEngineTouched] = useState(false);
-  const [speakerCount, setSpeakerCount] = useState("");
+  const [awaiting, setAwaiting] = useState<{ name: string; size: string } | null>(null);
+  const awaitingRef = useRef<{ file: File; gateway: GatewayParts } | null>(null);
   const [vocabulary, setVocabulary] = useState("");
   const [authSessionLost, setAuthSessionLost] = useState(false);
-  const pendingRetryRef = useRef<{ file: File; gateway: GatewayParts } | null>(null);
+  const pendingRetryRef = useRef<{ file: File; gateway: GatewayParts; options?: ImportOptions } | null>(null);
   const retryingRef = useRef(false);
   const busyRef = useRef(false);
   const runDiarizeRef = useRef<RunDiarizeFn | null>(null);
@@ -200,7 +203,7 @@ export function useDiarize(
         pendingRetryRef.current = null;
         setStatusMsg("Session rétablie — reprise de l’import…");
         try {
-          await run(pending.file, { gatewayPrepared: pending.gateway });
+          await run(pending.file, { gatewayPrepared: pending.gateway, options: pending.options });
         } finally {
           retryingRef.current = false;
         }
@@ -313,7 +316,7 @@ export function useDiarize(
           title: entryTitle,
           engine: effectiveEngine,
           onProgress: setStatusMsg,
-          options: { speakerCount: parseSpeakerCount(speakerCount), vocabulary: parseVocabulary(vocabulary) },
+          options: optsRun?.options ?? { vocabulary: parseVocabulary(vocabulary) },
           onRemaining: setRemainingMs,
         });
 
@@ -330,7 +333,7 @@ export function useDiarize(
       } catch (err) {
         if (isAuthSessionError(err)) {
           setAuthSessionLost(true);
-          if (gateway) pendingRetryRef.current = { file, gateway };
+          if (gateway) pendingRetryRef.current = { file, gateway, options: optsRun?.options };
           setStatusMsg(
             withStep(
               err instanceof Error ? err.message : new AuthSessionError().message,
@@ -358,7 +361,7 @@ export function useDiarize(
         setBusy(false);
       }
     },
-    [engine, lockOpenAi, refreshStatus, clearResult, createResult, speakerCount, vocabulary],
+    [engine, lockOpenAi, refreshStatus, clearResult, createResult, vocabulary],
   );
 
   runDiarizeRef.current = runDiarize;
@@ -386,7 +389,12 @@ export function useDiarize(
           setStatusMsg(`Découpage · morceau ${p.index}/${p.total}…`);
         });
         clearInput();
-        await runDiarize(meta, { gatewayPrepared: gateway });
+        // The slices are in memory; diarization waits for the people step.
+        pendingRetryRef.current = null;
+        awaitingRef.current = { file: meta, gateway };
+        setAwaiting({ name: meta.name, size: formatPickSize(meta.size) });
+        setStatusMsg(null);
+        setBusy(false);
       } catch (err) {
         clearInput();
         const raw =
@@ -401,8 +409,32 @@ export function useDiarize(
         setStatusMsg(withStep(msg, "lecture", "erreur locale"));
       }
     },
-    [beginImport, runDiarize],
+    [beginImport],
   );
+
+  /** Start the waiting import; without a choice the people step is skipped. */
+  const startImport = useCallback(
+    async (choice?: PeopleChoice) => {
+      const waiting = awaitingRef.current;
+      if (!waiting) return;
+      awaitingRef.current = null;
+      setAwaiting(null);
+      await runDiarize(waiting.file, {
+        gatewayPrepared: waiting.gateway,
+        options: {
+          speakerCount: choice?.count,
+          vocabulary: parseVocabulary(vocabulary),
+          ...(choice?.people.length ? { people: choice.people, peopleInOrder: choice.inOrder } : {}),
+        },
+      });
+    },
+    [runDiarize, vocabulary],
+  );
+
+  const cancelImport = useCallback(() => {
+    awaitingRef.current = null;
+    setAwaiting(null);
+  }, []);
 
   const reopen = useCallback(
     async (id: string) => {
@@ -438,8 +470,9 @@ export function useDiarize(
     apiStatus,
     engine,
     setEngine: chooseEngine,
-    speakerCount,
-    setSpeakerCount,
+    awaiting,
+    startImport,
+    cancelImport,
     vocabulary,
     setVocabulary,
     showMd: saved.showMd,

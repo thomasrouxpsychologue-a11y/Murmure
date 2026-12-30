@@ -17,7 +17,9 @@ import { CLIENT_UPLOAD_BYTES, GATEWAY_MAX_BYTES, STAGE_SLICE_LIMIT, STAGE_TOTAL_
 import { prepareClientWhisperParts } from "../src/lib/client-audio-chunk";
 import { buildDiarizationResult, resultToTurns } from "../src/lib/diarization-build";
 import { diarizeServerMp3Parts, stitchPieces } from "../src/lib/diarize-chunks";
-import { parseSpeakerCount, parseVocabulary } from "../src/lib/import-options";
+import { effectiveSpeakerCount, parsePeople, parseSpeakerCount, parseVocabulary, vocabularyWithPeople } from "../src/lib/import-options";
+import { nameSpeakers } from "../src/lib/name-speakers";
+import { forgetPeople, loadPeople, savePeople } from "../src/lib/people-memory";
 import { linkSpeakers } from "../src/lib/link-speakers";
 import { assemblePieces, packVoice, refineTurns, unpackVoice } from "../src/lib/turn-refinement";
 import { withTimedText } from "../src/lib/word-timing";
@@ -288,12 +290,93 @@ async function main() {
   assert.equal(parseSpeakerCount(""), undefined);
   assert.equal(parseSpeakerCount("99"), undefined);
   assert.deepEqual(parseVocabulary(" Jean-Marc Thévenet, EMDR;emdr\n<a>b> , -- "), ["Jean-Marc Thévenet", "EMDR", "a b"]);
-  assert.match(app, /id="speaker-count"/);
+  const peopleStep = readFileSync(join(root, "src/components/PeopleStep.tsx"), "utf8");
+  assert.match(peopleStep, /id="speaker-count"/);
+  assert.match(peopleStep, /id="people-skip"/);
   assert.match(app, /id="vocabulary"/);
+  assert.match(app, /<DesktopLayout [^>]*step=\{step\}/);
+  assert.match(app, /onSkip=\{\(\) => void d\.startImport\(\)\}/);
+  assert.match(readFileSync(join(root, "src/components/DesktopLayout.tsx"), "utf8"), /\{step \?\?/);
   console.log("ok optional speaker count and vocabulary");
+
+  // People present: parsing, implied count, reuse and naming.
+  assert.deepEqual(parsePeople(" Claire, julien ;JULIEN\n#Inès, --, Dr Martin (psy)"), ["Claire", "julien", "Inès", "Dr Martin (psy)"]);
+  assert.equal(parsePeople(Array.from({ length: 14 }, (_, i) => `Nom${i}`)).length, 10);
+  assert.equal(effectiveSpeakerCount(undefined, []), undefined);
+  assert.equal(effectiveSpeakerCount(undefined, ["A1"]), undefined, "one name alone does not force a single voice");
+  assert.equal(effectiveSpeakerCount(undefined, ["A1", "B2", "C3"]), 3);
+  assert.equal(effectiveSpeakerCount(4, ["A1", "B2"]), 4);
+  assert.equal(effectiveSpeakerCount(2, []), 2);
+  assert.deepEqual(vocabularyWithPeople(["EMDR"], []), ["EMDR"]);
+  assert.deepEqual(vocabularyWithPeople(["EMDR", "claire"], ["Claire", "Inès"]), ["EMDR", "claire", "Inès"]);
+  const kept = new Map<string, string>();
+  const memory = { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v), removeItem: (k: string) => void kept.delete(k) };
+  assert.equal(loadPeople(memory), null);
+  savePeople({ people: ["Claire", "Julien"], count: 3, inOrder: false }, memory);
+  savePeople({ people: [] }, memory);
+  assert.deepEqual(loadPeople(memory), { people: ["Claire", "Julien"], count: 3, inOrder: false });
+  forgetPeople(memory);
+  assert.equal(loadPeople(memory), null);
+
+  const talkOf = (lines: [string, string][]) =>
+    buildDiarizationResult({ title: "t", method: "m", raw: lines.map(([speaker, text], i) => ({ speaker, text, start: i * 6, end: i * 6 + 5 })) });
+  const named = (lines: [string, string][], people: string[], count: number | undefined = effectiveSpeakerCount(undefined, people), inOrder = false) =>
+    nameSpeakers(talkOf(lines), { people, count, inOrder }).speakers.map((s) => s.label);
+  assert.deepEqual(
+    named([["A", "Bonjour Julien, comment s'est passée votre semaine ?"], ["B", "Plutôt bien, merci Claire. J'ai mieux dormi."]], ["Julien", "Claire"]),
+    ["Claire", "Julien"],
+  );
+  assert.deepEqual(
+    named([["A", "Bonjour à tous, je m'appelle Sophie."], ["B", "Moi, c'est Marc, je gère le budget."], ["C", "Et moi je suis Inès."]], ["Inès", "Marc", "Sophie"]),
+    ["Sophie", "Marc", "Inès"],
+  );
+  assert.deepEqual(
+    named([["A", "Hélène, est-ce que tu peux commencer ?"], ["B", "Oui, je commence par le planning de l'été."], ["C", "Je n'ai rien à ajouter pour le moment."]], ["Nadia", "Paul", "Hélène"]),
+    ["Locuteur 1", "Hélène", "Locuteur 3"],
+    "uncertain voices stay unnamed",
+  );
+  const silent: [string, string][] = [["A", "On commence la réunion maintenant ?"], ["B", "Oui, allons-y tout de suite."]];
+  assert.deepEqual(named(silent, ["Paul", "Nadia"]), ["Locuteur 1", "Locuteur 2"]);
+  assert.deepEqual(named(silent, ["Paul", "Nadia"], 2, true), ["Paul", "Nadia"]);
+  assert.deepEqual(
+    named([["A", "J'ai vu Paul hier avec Nadia."], ["B", "Paul est passé ce matin."], ["C", "Il m'a dit : je m'appelle Hugo."]], ["Paul", "Nadia", "Hugo"]),
+    ["Locuteur 1", "Locuteur 2", "Locuteur 3"],
+  );
+  assert.deepEqual(named([["A", "Je fais le point sur mes notes."]], ["Nadia"], 1), ["Nadia"]);
+  assert.deepEqual(nameSpeakers(talkOf(silent), { people: ["Paul", "Nadia"], count: 2 }).people, ["Paul", "Nadia"]);
+  console.log("ok people present: names, implied count, reuse, reliable naming only");
 
   // A failed import stops its other requests and names the failing step.
   const realFetch = globalThis.fetch;
+  {
+    const sent: Record<string, string>[] = [];
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = init!.body as FormData;
+      const phase = String(form.get("phase"));
+      sent.push(Object.fromEntries([...form.entries()].map(([k, v]) => [k, String(v)])));
+      if (phase === "run") return Response.json({ ok: true, prepared: true, partCount: 1, partStartsSec: [0], durationSec: 12 });
+      if (phase !== "part") return Response.json({ ok: true });
+      return Response.json({ ok: true, offsetSec: 0, lengthSec: 12, raw: [
+        { speaker: "0_0:A", text: "Bonjour, je m'appelle Claire.", start: 0, end: 4 },
+        { speaker: "0_0:B", text: "Enchanté, ravi de vous rencontrer.", start: 5, end: 9 },
+      ] });
+    }) as typeof fetch;
+    const run = (options?: Parameters<typeof diarizeServerMp3Parts>[0]["options"]) =>
+      diarizeServerMp3Parts({ parts: [new File(["x"], "a")], title: "t", engine: "openai", options });
+    const skipped = await run({ speakerCount: undefined, vocabulary: [] });
+    const part = sent.find((s) => s.phase === "part")!;
+    assert.ok(!("speakerCount" in part) && !("vocabulary" in part), "a skipped step sends no hint");
+    assert.deepEqual(skipped.result.speakers.map((s) => s.label), ["Locuteur 1", "Locuteur 2"]);
+    assert.ok(!("people" in skipped.result));
+    sent.length = 0;
+    const withNames = await run({ people: ["Julien", "Claire"], vocabulary: [] });
+    const hinted = sent.find((s) => s.phase === "part")!;
+    assert.equal(hinted.speakerCount, "2");
+    assert.equal(hinted.vocabulary, "Julien, Claire");
+    assert.deepEqual(withNames.result.speakers.map((s) => s.label), ["Claire", "Julien"]);
+    assert.match(withNames.markdown, /### Claire\n[\s\S]*### Julien\n/);
+    console.log("ok names reach the import and the Markdown; skipping sends nothing new");
+  }
   const seen: string[] = [];
   globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
     const form = init!.body as FormData;

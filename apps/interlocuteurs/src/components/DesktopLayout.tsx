@@ -14,7 +14,8 @@ import "./ipad.css";
 type Props = {
   d: ReturnType<typeof useDiarize>;
   canImport: boolean;
-  options: ReactNode;
+  /** People step shown once a file is chosen. */
+  step: ReactNode;
   /** /ipad: same layout adapted to touch, OpenAI only. */
   ipad?: boolean;
 };
@@ -69,7 +70,7 @@ function ImportProgress({ message, remainingMs }: { message: string | null; rema
   );
 }
 
-export function DesktopLayout({ d, canImport, options, ipad = false }: Props) {
+export function DesktopLayout({ d, canImport, step, ipad = false }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = useState(false);
   const precisionUp = Boolean(d.apiStatus?.precisionReady);
@@ -114,64 +115,66 @@ export function DesktopLayout({ d, canImport, options, ipad = false }: Props) {
             </div>
 
             <div className="desk-card desk-import-card">
-              <div
-                className={`desk-drop${dragActive ? " is-active" : ""}${d.busy ? " is-busy" : ""}`}
-                onDragEnter={(e) => {
-                  e.preventDefault();
-                  setDragActive(true);
-                }}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setDragActive(true);
-                }}
-                onDragLeave={(e) => {
-                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragActive(false);
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  setDragActive(false);
-                  const file = e.dataTransfer.files?.[0];
-                  if (file && !d.busy) void d.runDiarize(file);
-                }}
-              >
-                <span className="desk-drop-icon" aria-hidden>
-                  <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                    <path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 11v2" />
-                  </svg>
-                </span>
-                <div className="desk-drop-copy">
-                  <p className="drop-title">Import Plaud (audio)</p>
-                  <p className="drop-hint">
-                    {ipad
-                      ? "Choisissez un export Plaud Note Pro : WAV, MP3, M4A, ALAC, FLAC… Les fichiers sans extension sont reconnus automatiquement."
-                      : "Glissez-déposez un export Plaud Note Pro : WAV, MP3, M4A, ALAC, FLAC… Les fichiers .wave ou sans extension sont reconnus automatiquement."}
-                  </p>
+              {step ?? (
+                <div
+                  className={`desk-drop${dragActive ? " is-active" : ""}${d.busy ? " is-busy" : ""}`}
+                  onDragEnter={(e) => {
+                    e.preventDefault();
+                    setDragActive(true);
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragActive(true);
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragActive(false);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragActive(false);
+                    const file = e.dataTransfer.files?.[0];
+                    if (file && !pickerOff) void d.importPickedFile(file, () => undefined);
+                  }}
+                >
+                  <span className="desk-drop-icon" aria-hidden>
+                    <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                      <path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 11v2" />
+                    </svg>
+                  </span>
+                  <div className="desk-drop-copy">
+                    <p className="drop-title">Import Plaud (audio)</p>
+                    <p className="drop-hint">
+                      {ipad
+                        ? "Choisissez un export Plaud Note Pro : WAV, MP3, M4A, ALAC, FLAC… Les fichiers sans extension sont reconnus automatiquement."
+                        : "Glissez-déposez un export Plaud Note Pro : WAV, MP3, M4A, ALAC, FLAC… Les fichiers .wave ou sans extension sont reconnus automatiquement."}
+                    </p>
+                  </div>
+                  <label className={`solid-btn file-picker-label${pickerOff ? " is-disabled" : ""}`} aria-disabled={pickerOff}>
+                    {d.busy
+                      ? "Diarisation…"
+                      : d.apiStatus == null
+                        ? "Vérification…"
+                        : !canImport
+                          ? ipad ? "OpenAI indisponible" : "Import indisponible"
+                          : "Choisir un fichier audio"}
+                    <input
+                      ref={inputRef}
+                      className="file-input"
+                      type="file"
+                      accept={PLAUD_FILE_ACCEPT}
+                      disabled={pickerOff}
+                      onChange={(e) => {
+                        const input = e.currentTarget;
+                        const file = input.files?.[0];
+                        if (!file) return;
+                        void d.importPickedFile(file, () => {
+                          input.value = "";
+                        });
+                      }}
+                    />
+                  </label>
                 </div>
-                <label className={`solid-btn file-picker-label${pickerOff ? " is-disabled" : ""}`} aria-disabled={pickerOff}>
-                  {d.busy
-                    ? "Diarisation…"
-                    : d.apiStatus == null
-                      ? "Vérification…"
-                      : !canImport
-                        ? ipad ? "OpenAI indisponible" : "Import indisponible"
-                        : "Choisir un fichier audio"}
-                  <input
-                    ref={inputRef}
-                    className="file-input"
-                    type="file"
-                    accept={PLAUD_FILE_ACCEPT}
-                    disabled={pickerOff}
-                    onChange={(e) => {
-                      const input = e.currentTarget;
-                      const file = input.files?.[0];
-                      if (!file) return;
-                      void d.importPickedFile(file, () => {
-                        input.value = "";
-                      });
-                    }}
-                  />
-                </label>
-              </div>
+              )}
 
               {d.busy ? (
                 <ImportProgress message={d.statusMsg} remainingMs={d.remainingMs} />
@@ -200,8 +203,6 @@ export function DesktopLayout({ d, canImport, options, ipad = false }: Props) {
                   {d.apiStatus.setupHint}
                 </p>
               ) : null}
-
-              {options}
 
               {ipad ? null : (
                 <div className="desk-engine">

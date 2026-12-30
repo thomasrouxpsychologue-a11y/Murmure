@@ -153,7 +153,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-30a");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-30b");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -567,6 +567,12 @@ async function main() {
     assert.equal(listed.title, "Séance audit");
     assert.equal(listed.startedAt, result.createdAt);
     assert.equal(listed.segmentCount, 2);
+
+    const withPeople = { ...entry, id: `dia_people_${Date.now()}`, result: { ...result, speakers: result.speakers.map((s, i) => (i ? s : { ...s, label: "Claire" })), people: ["Claire", "Julien"] } };
+    assert.equal((await save(withPeople, "create")).status, 200);
+    assert.deepEqual(await load(withPeople.id), JSON.parse(JSON.stringify(withPeople)));
+    assert.deepEqual((await get("offset=0")).json.entries.find((e: { id: string }) => e.id === withPeople.id).speakers, ["Claire", "Locuteur 2"]);
+    assert.equal((await post({ action: "delete", id: withPeople.id })).status, 200);
 
     // Large edit goes through several slices.
     const edited = {

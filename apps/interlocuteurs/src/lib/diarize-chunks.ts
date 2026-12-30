@@ -25,9 +25,10 @@ import { buildDiarizationResult, resultToTurns } from "./diarization-build";
 import type { DiarizationResult, RawDiarizedSegment } from "./diarization-types";
 import { turnsToMarkdown } from "./diarize-md";
 import { GatewayError, readJsonResponse } from "./http-json";
-import type { ImportOptions } from "./import-options";
+import { effectiveSpeakerCount, parsePeople, vocabularyWithPeople, type ImportOptions } from "./import-options";
 import type { Voice } from "./link-speakers";
 import { guessAudioSeconds, ImportEta, SEED_PARTS } from "./import-eta";
+import { nameSpeakers } from "./name-speakers";
 import { stitchPieces, type Piece } from "./stitch";
 import { assemblePieces, type VoiceWindow } from "./turn-refinement";
 import { backoff, isDocumentHidden, isRetryableStatus, isTransientNetworkError } from "./transient-network";
@@ -277,8 +278,9 @@ export async function diarizeServerMp3Parts(opts: {
     originalName: opts.originalName || "audio.bin",
     originalMime: opts.originalMime || "",
   });
-  const speakerCount = opts.options?.speakerCount;
-  const vocabulary = opts.options?.vocabulary?.join(", ") ?? "";
+  const people = parsePeople(opts.options?.people);
+  const speakerCount = effectiveSpeakerCount(opts.options?.speakerCount, people);
+  const vocabulary = vocabularyWithPeople(opts.options?.vocabulary ?? [], people).join(", ");
   const hints = { ...(speakerCount ? { speakerCount } : {}), ...(vocabulary ? { vocabulary } : {}) };
   const uploadParallel = isAppleWebKit() ? UPLOAD_PARALLEL_WEBKIT : UPLOAD_PARALLEL;
   let uploadLanes = uploadParallel;
@@ -452,7 +454,15 @@ export async function diarizeServerMp3Parts(opts: {
         "Aucune parole détectée (fichier trop court, silence, ou séance trop bruitée). Réessayez avec un autre enregistrement. [assemblage · vide]",
       );
     }
-    const result = buildDiarizationResult({ title: opts.title, createdAt, method, raw });
+    let result = buildDiarizationResult({ title: opts.title, createdAt, method, raw });
+    if (people.length) {
+      try {
+        result = nameSpeakers(result, { people, count: speakerCount, inOrder: opts.options?.peopleInOrder });
+      } catch {
+        // Names are a help: never lose a finished import over them.
+        result = { ...result, people };
+      }
+    }
     const turns = resultToTurns(result).map((t) => ({ speaker: t.speaker, text: t.text }));
     return {
       result,

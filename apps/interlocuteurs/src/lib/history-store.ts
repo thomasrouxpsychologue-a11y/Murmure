@@ -16,6 +16,7 @@ import {
   type HistoryEntry,
   type HistorySummary,
 } from "./history-types";
+import { parsePeople } from "./import-options";
 
 const UPLOAD_TTL_MS = 20 * 60 * 1000;
 const LISTED_SPEAKERS = 6;
@@ -89,6 +90,10 @@ export function parseHistoryEntry(id: string, raw: unknown): HistoryEntry {
     durationSec: num(r.durationSec),
     rawSegmentCount: num(r.rawSegmentCount),
   };
+  if (Array.isArray(r.people)) {
+    const people = parsePeople(r.people);
+    if (people.length) result.people = people;
+  }
   return {
     id,
     result,

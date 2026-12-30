@@ -11,6 +11,14 @@
 | `/ipad` | **OpenAI seul** | Mise en page large et tactile : deux colonnes en paysage, une en portrait |
 | `/desktop` | **pyannote (UI)** + OpenAI secours | Choix moteur + champs `DIARIZE_PRECISION_URL` / `DIARIZE_PRECISION_TOKEN` |
 
+## Personnes présentes
+
+- Après le choix du fichier, une étape facultative demande les noms des personnes présentes et/ou leur nombre (1 à 10). « Passer cette étape » lance l’import sans aucune indication.
+- Le nombre limite les références de voix et contraint le regroupement des voix entre les parties. Deux noms ou plus valent ce nombre ; un nom seul ne le fixe pas.
+- Les noms rejoignent le vocabulaire de transcription. Une voix reçoit un nom quand les paroles le montrent : présentation, interpellation suivie d’une réponse, ou élimination quand tout le monde est listé. Sinon elle reste « Locuteur N » et les noms libres sont proposés dans le résultat.
+- L’option « Noms donnés dans l’ordre de prise de parole » attribue les noms dans cet ordre.
+- La dernière liste est gardée sur l’appareil et peut être reprise ou oubliée.
+
 ## Pipeline anti-502
 
 - Tous les formats, téléphone et ordinateur : le fichier est envoyé en tranches de 192 Kio (`phase=stage`) stockées en SQL. Aucun décodage Web Audio.
@@ -35,7 +43,7 @@
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-30a`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-30b`).
 
 | Secret | Rôle |
 |--------|------|
