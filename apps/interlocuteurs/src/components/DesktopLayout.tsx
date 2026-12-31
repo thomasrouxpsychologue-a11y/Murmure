@@ -73,6 +73,17 @@ function ImportProgress({ message, remainingMs }: { message: string | null; rema
   );
 }
 
+function StopWork({ d }: { d: ReturnType<typeof useDiarize> }) {
+  if (!d.canStop) return null;
+  return (
+    <div className="stop-row">
+      <button type="button" id="stop-work" className="stop-btn" onClick={d.stopWork}>
+        Arrêter
+      </button>
+    </div>
+  );
+}
+
 export function DesktopLayout({ d, canImport, step, ipad = false }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
   const picker = useKeptPicker();
@@ -198,6 +209,7 @@ export function DesktopLayout({ d, canImport, step, ipad = false }: Props) {
                   {d.statusMsg}
                 </p>
               ) : null}
+              <StopWork d={d} />
               <PausedImports d={d} canImport={canImport} />
               <ImportQueuePanel d={d} canImport={canImport} />
               {d.authSessionLost ? (

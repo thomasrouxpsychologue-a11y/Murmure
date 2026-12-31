@@ -18,7 +18,7 @@ import {
 } from "./client-audio-chunk";
 import { isHistoryId, newHistoryId } from "./history-types";
 import { parsePeople, parseSpeakerCount, parseVocabulary, type ImportOptions } from "./import-options";
-import { pendingImport } from "./import-store";
+import { pendingImport, updateImport } from "./import-store";
 import { validatePlaudAudioFile } from "./plaud-audio";
 import { closeSlices, dropSlices, dropSpool, protectSpools, spoolOf } from "./slice-store";
 
@@ -74,6 +74,8 @@ export type QueueRunner = {
   run: (job: { name: string; title: string; gateway: ClientChunkResult; settings: QueueSettings; onStart: (uploadId: string) => void }) => Promise<QueueOutcome>;
   resume: (uploadId: string, gateway: ClientChunkResult | null) => Promise<QueueOutcome>;
   abandon: (uploadId: string) => void;
+  /** Cut the import or the preparation that is running now. */
+  halt: () => void;
   /** Try again to save a result; true once it is stored. */
   save: (uploadId: string) => Promise<boolean>;
 };
@@ -115,7 +117,8 @@ const MAX_FAILURES = 3;
 export const ROOM_MESSAGE =
   "L’espace temporaire du serveur est plein pour le moment. Vos fichiers restent en attente : l’import reprendra tout seul dès que de la place se libère.";
 const RESTORED_MESSAGE = "Ces fichiers attendaient avant la fermeture de la page. Reprenez la file d’attente pour continuer.";
-const STOPPED_MESSAGE = "File d’attente en pause. Les fichiers restent en attente.";
+export const STOPPED_MESSAGE =
+  "Traitement arrêté. Les fichiers déjà terminés restent dans l’historique. Le fichier en cours peut être repris ou abandonné. Les autres restent en attente.";
 
 const RELOADED_MESSAGE = "La page s’est rechargée plusieurs fois pendant ce fichier. Reprenez la file d’attente pour continuer.";
 const LOST_FILE = "Ce fichier n’est plus lisible sur l’appareil. Ajoutez-le de nouveau.";
@@ -220,6 +223,7 @@ export class ImportQueue {
   private carryOn = false;
   private reloads: { entry?: string; n: number } = { n: 0 };
   private full: { size: number; at: number } | null = null;
+  private prep: AbortController | null = null;
 
   constructor(private readonly retryMs: number[] = RETRY_MS) {
     live.push(this);
@@ -518,6 +522,7 @@ export class ImportQueue {
     let shown = 0;
     const parts = await prepareClientWhisperParts(a.file, a.file.name, {
       retained: true,
+      signal: this.prep?.signal,
       onProgress: ({ index, total }) => {
         if (Date.now() - shown < 400) return;
         shown = Date.now();
@@ -602,12 +607,13 @@ export class ImportQueue {
     void this.drive();
   }
 
-  /** Stop once the current file is done. */
+  /** Stop the current file now, and hold the rest of the list. */
   stop() {
-    if (this.driving) {
-      this.stopping = true;
-      this.emit();
-    } else this.pause({ reason: "user", message: STOPPED_MESSAGE });
+    this.stopping = true;
+    this.prep?.abort();
+    this.runner?.halt();
+    if (this.driving) this.emit();
+    else this.pause({ reason: "user", message: STOPPED_MESSAGE });
   }
 
   /** Hold the list for lack of room on the server. */
@@ -670,7 +676,8 @@ export class ImportQueue {
     } else if (o.kind === "paused") {
       e.state = "paused";
       e.uploadId = o.uploadId;
-      this.pause({ reason: "paused", message: o.message });
+      if (this.stopping) updateImport(o.uploadId, { held: true });
+      this.pause({ reason: this.stopping ? "user" : "paused", message: this.stopping ? STOPPED_MESSAGE : o.message });
     } else if (o.kind === "again") {
       e.state = "waiting";
       e.uploadId = undefined;
@@ -722,11 +729,14 @@ export class ImportQueue {
         const resume = e.state === "paused" ? e.uploadId : undefined;
         e.state = "running";
         this.emit();
+        this.prep = new AbortController();
         let gateway: ClientChunkResult | null = null;
         let o: QueueOutcome;
         try {
           gateway = resume ? await this.open(e).catch(() => null) : await this.open(e);
-          if (resume) o = await runner.resume(resume, gateway);
+          if (this.stopping) {
+            o = resume && e.uploadId ? { kind: "paused", uploadId: e.uploadId, message: STOPPED_MESSAGE } : { kind: "again" };
+          } else if (resume) o = await runner.resume(resume, gateway);
           else if (!gateway) {
             e.audio = undefined;
             o = { kind: "failed", message: "La copie de ce fichier n’est plus sur l’appareil. Ajoutez-le de nouveau." };
@@ -743,12 +753,22 @@ export class ImportQueue {
             });
           }
         } catch (err) {
-          o = resume ? { kind: "paused", uploadId: resume, message: textOf(err, "Reprise impossible.") } : { kind: "failed", message: textOf(err, "Diarisation impossible.") };
+          const stopped = this.stopping || (err instanceof Error && err.name === "AbortError");
+          o = stopped
+            ? resume && (e.uploadId || resume)
+              ? { kind: "paused", uploadId: e.uploadId || resume, message: STOPPED_MESSAGE }
+              : { kind: "again" }
+            : resume
+              ? { kind: "paused", uploadId: resume, message: textOf(err, "Reprise impossible.") }
+              : { kind: "failed", message: textOf(err, "Diarisation impossible.") };
+        } finally {
+          this.prep = null;
         }
         if (gateway) closeSlices(gateway.parts);
         this.reloads = { n: 0 };
         this.apply(e, o);
         if (this.stopping && this.active) this.pause({ reason: "user", message: STOPPED_MESSAGE });
+        else if (this.stopping) this.stopping = false;
         this.emit();
       }
     } finally {

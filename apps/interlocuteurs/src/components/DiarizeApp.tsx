@@ -195,6 +195,13 @@ export function DiarizeApp({ surface }: Props) {
                 <span />
               </div>
             ) : null}
+            {d.canStop ? (
+              <div className="stop-row">
+                <button type="button" id="stop-work" className="stop-btn" onClick={d.stopWork}>
+                  Arrêter
+                </button>
+              </div>
+            ) : null}
             {d.statusMsg ? (
               <p
                 className={`status-line${d.authSessionLost ? " status-warn" : ""}`}

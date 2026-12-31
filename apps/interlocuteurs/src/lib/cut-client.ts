@@ -55,7 +55,8 @@ async function once<T>(fields: Fields, audio: Blob | null, signal?: AbortSignal)
 
 const statusOf = (err: unknown) => (err instanceof CutError || err instanceof GatewayError ? err.status : 0);
 const codeOf = (err: unknown) => (err instanceof CutError ? err.code : undefined);
-const aborted = () => new DOMException("Opération annulée.", "AbortError");
+const aborted = () => new DOMException("Découpe arrêtée.", "AbortError");
+
 
 async function call<T = { ok: boolean }>(
   fields: Fields,
@@ -72,17 +73,29 @@ async function call<T = { ok: boolean }>(
       const limited = statusOf(err) === 429;
       if (!again || attempt >= (limited ? Math.max(max + 5, 10) : max)) throw err;
       opts.onRetry?.(err);
-      await backoff(attempt, limited ? 3_000 : 600);
+      await new Promise<void>((resolve, reject) => {
+        const stop = () => reject(aborted());
+        if (opts.signal?.aborted) return stop();
+        opts.signal?.addEventListener("abort", stop, { once: true });
+        void backoff(attempt, limited ? 3_000 : 600).then(() => {
+          opts.signal?.removeEventListener("abort", stop);
+          resolve();
+        }, reject);
+      });
     }
   }
 }
 
-async function pool(count: number, lanes: () => number, fn: (i: number) => Promise<void>) {
+async function pool(count: number, lanes: () => number, fn: (i: number) => Promise<void>, signal?: AbortSignal) {
   let next = 0;
   let failure: { err: unknown } | null = null;
   await Promise.all(
     Array.from({ length: Math.min(lanes(), count) }, async (_, lane) => {
       while (!failure && next < count && lane < lanes()) {
+        if (signal?.aborted) {
+          failure ??= { err: aborted() };
+          return;
+        }
         try {
           await fn(next++);
         } catch (err) {
@@ -315,7 +328,7 @@ export class CutSession {
     };
     onProgress("Envoi du fichier…", 0);
     await one(0);
-    await pool(total - 1, () => lanes, (i) => one(i + 1));
+    await pool(total - 1, () => lanes, (i) => one(i + 1), signal);
 
     onProgress("Calcul de la forme d’onde…", null);
     let step = 0;
@@ -403,7 +416,7 @@ export class CutSession {
           onBytes(body.length);
         }
         got[i] = bits.length === 1 ? bits[0]! : new Blob(bits);
-      });
+      }, signal);
       return got;
     };
     onProgress("Découpe…", null);

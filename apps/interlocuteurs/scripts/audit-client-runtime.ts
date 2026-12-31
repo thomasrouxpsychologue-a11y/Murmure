@@ -498,6 +498,46 @@ async function main() {
   globalThis.fetch = realFetch;
   console.log("ok a failed import stops its other requests and names the step");
 
+  // Arrêter cuts an import in flight and keeps what the server already has.
+  {
+    const dc = await import("../src/lib/diarize-chunks");
+    const store = await import("../src/lib/import-store");
+    let released = 0;
+    let partsAsked = 0;
+    const ac = new AbortController();
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = init!.body as FormData;
+      const phase = String(form.get("phase"));
+      if (phase === "done") released++;
+      if (phase === "run") return Response.json({ ok: true, prepared: true, partCount: 4, durationSec: 160, partStartsSec: [0, 40, 80, 120] });
+      if (phase === "refs") return Response.json({ ok: true, ready: true });
+      if (phase !== "part") return Response.json({ ok: true });
+      partsAsked++;
+      if (partsAsked === 1) {
+        ac.abort();
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      if (init?.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+      await new Promise((r) => setTimeout(r, 400));
+      return Response.json({ ok: true, offsetSec: 0, lengthSec: 40, raw: [{ speaker: "S1", text: "Bonjour.", start: 1, end: 2 }] });
+    }) as typeof fetch;
+    const err = await dc.diarizeServerMp3Parts({
+      parts: [new File([new Uint8Array(1000)], "a")],
+      title: "Séance",
+      engine: "openai",
+      keepUntilSaved: true,
+      signal: ac.signal,
+    }).catch((e) => e);
+    assert.ok(dc.isUserStop(err));
+    assert.equal(dc.canResume(err), "manual");
+    assert.equal(released, 0, "a stopped import keeps its progress");
+    const [job] = store.pendingImports();
+    assert.ok(job?.held);
+    dc.releaseImport(job!.uploadId);
+    globalThis.fetch = realFetch;
+    console.log("ok Arrêter keeps a stopped import so it can be resumed");
+  }
+
   // Calls are sized from the measured speed and a slow call is never repeated whole.
   const simulate = async (rate: number, stream: boolean) => {
     const durationMs = 600_000;
@@ -966,7 +1006,12 @@ async function auditQueue(app: string) {
     assert.match(page, /type="file"\s+multiple/);
     assert.match(page, /importPickedFiles\(files/);
     assert.match(page, /<ImportQueuePanel /);
+    assert.match(page, /Arrêter/);
+    assert.match(page, /id="stop-work"/);
   }
+  const cut = readFileSync(join(root, "src/components/CutApp.tsx"), "utf8");
+  assert.match(cut, /Arrêter/);
+  assert.doesNotMatch(cut, /statusAt === "all" \? status : null\}\s*\{note \?/);
 
   const realFetch = globalThis.fetch;
   const refusal = async (body: object) => {
@@ -1004,6 +1049,7 @@ async function auditQueue(app: string) {
     },
     resume: async (uploadId: string): Promise<Outcome> => ({ kind: "done", uploadId }),
     abandon: () => undefined,
+    halt: () => undefined,
     save: async () => true,
   };
   q.attach(runner);
@@ -1128,6 +1174,46 @@ async function auditQueue(app: string) {
     else delete (globalThis as { navigator?: unknown }).navigator;
   }
   console.log("ok a running list carries on after a reload");
+
+  // Arrêter holds the current file and leaves the others waiting.
+  {
+    const held = new ImportQueue([150]);
+    let started = 0;
+    let hang = true;
+    let release: ((o: Outcome) => void) | null = null;
+    held.attach({
+      idle: () => true,
+      run: async (job) => {
+        started++;
+        const uploadId = `audio_hold_${started}`;
+        job.onStart(uploadId);
+        if (!hang) return { kind: "done", uploadId };
+        return new Promise<Outcome>((resolve) => {
+          release = resolve;
+        });
+      },
+      resume: async (uploadId: string): Promise<Outcome> => ({ kind: "done", uploadId }),
+      abandon: () => undefined,
+      halt: () => {
+        hang = false;
+        release?.({ kind: "paused", uploadId: "audio_hold_1", message: "arrêté" });
+      },
+      save: async () => true,
+    });
+    await held.add(files(3), settings);
+    held.start();
+    await until(() => Boolean(held.snapshot().items[0]?.uploadId));
+    held.stop();
+    await until(() => held.snapshot().hold?.reason === "user");
+    assert.deepEqual(held.snapshot().items.map((i) => i.state), ["paused", "waiting", "waiting"]);
+    assert.match(held.snapshot().hold!.message, /historique/);
+    assert.match(held.snapshot().hold!.message, /repris ou abandonné/);
+    assert.match(held.snapshot().hold!.message, /restent en attente/);
+    held.start();
+    await until(() => !held.hasWork());
+    assert.deepEqual(held.snapshot().items.map((i) => i.state), ["done", "done", "done"]);
+    console.log("ok Arrêter keeps finished work aside and leaves the other files waiting");
+  }
 }
 
 main().catch((err) => {

@@ -38,6 +38,12 @@
   border-color: rgba(243, 239, 228, 0.2);
 }
 
+.desk .stop-btn {
+  border-radius: 0.7rem;
+  padding: 0.6rem 1rem;
+  font-size: 0.92rem;
+}
+
 .desk a:focus-visible,
 .desk button:focus-visible,
 .desk summary:focus-visible,

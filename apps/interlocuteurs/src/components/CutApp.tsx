@@ -63,7 +63,7 @@ function Bar({ busy, onCancel }: { busy: Busy; onCancel: () => void }) {
     <div className="cut-busy">
       <div className="cut-busy-row">
         <p role="status">{busy.message}</p>
-        <button type="button" className="cut-btn" onClick={onCancel}>Annuler</button>
+        <button type="button" id="cut-stop" className="stop-btn" onClick={onCancel}>Arrêter</button>
       </div>
       <div className={`cut-bar${busy.share === null ? " is-idle" : ""}`} aria-hidden>
         <span style={busy.share === null ? undefined : { width: `${Math.max(3, busy.share * 100)}%` }} />
@@ -233,7 +233,14 @@ export function CutApp() {
         .catch(() => undefined);
       await fn((message, share) => !ac.signal.aborted && setBusy({ message, share }), ac.signal);
     } catch (err) {
-      if (!ac.signal.aborted) {
+      if (ac.signal.aborted) {
+        setHint(null);
+        setNote(
+          loaded
+            ? "Découpe arrêtée. Le fichier et vos coupes sont gardés. Les morceaux déjà prêts restent disponibles."
+            : "Découpe arrêtée. Vous pouvez rouvrir le fichier.",
+        );
+      } else {
         setError(messageOf(err));
         setAuthLost(isAuthSessionError(err));
       }
@@ -471,6 +478,7 @@ export function CutApp() {
   const status = (
     <>
       {busy ? <Bar busy={busy} onCancel={() => abort.current?.abort()} /> : null}
+      {!busy && note ? <p className="cut-note" role="status">{note}</p> : null}
       {error ? (
         <div className="cut-error" role="alert">
           <p>{error}</p>
@@ -712,8 +720,7 @@ export function CutApp() {
                   ) : null}
                   {all ? <a className="cut-link" href={all.url} download={all.name}>Télécharger {all.name} ({sizeLabel(all.size)})</a> : null}
                 </div>
-                {statusAt === "all" ? status : null}
-                {note ? <p className="cut-note">{note}</p> : null}
+                {statusAt === "all" ? status : note ? <p className="cut-note">{note}</p> : null}
                 <Pager page={page} total={pieces.length} what="morceaux" onPage={setPageAt} />
                 <ol className="cut-pieces">
                   {pieces.slice(from, from + LIST_PAGE).map((p) => {

@@ -49,6 +49,14 @@ function chunkFile(bits: BlobPart[], i: number): File {
 
 const yieldToUi = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
+function haltIfStopped(signal?: AbortSignal) {
+  if (signal?.aborted) {
+    const err = new Error("Traitement arrêté.");
+    err.name = "AbortError";
+    throw err;
+  }
+}
+
 function assertStagedSize(size: number, cap = STAGE_TOTAL_BYTES) {
   if (size > cap) {
     throw new Error(
@@ -80,12 +88,13 @@ function noSpool(size: number): null {
   throw new Error(`Pas assez d’espace libre sur cet appareil pour préparer ce fichier (${Math.round(size / (1024 * 1024))} Mo). Libérez de l’espace ou découpez l’enregistrement.`);
 }
 
-async function spoolBlob(blob: Blob, budget: number, onProgress?: ClientChunkProgress, retained = false): Promise<File[] | null> {
+async function spoolBlob(blob: Blob, budget: number, onProgress?: ClientChunkProgress, retained = false, signal?: AbortSignal): Promise<File[] | null> {
   const spool = retained ? await openSpool(blob.size, true).catch(() => null) : await spoolFor(blob.size);
   if (!spool) return null;
   const total = Math.ceil(blob.size / budget);
   try {
     for (let off = 0; off < blob.size; off += 1024 * 1024) {
+      haltIfStopped(signal);
       const end = Math.min(blob.size, off + 1024 * 1024);
       const bytes = new Uint8Array(await blob.slice(off, end).arrayBuffer());
       if (bytes.length !== end - off) throw new RangeError("Lecture du fichier interrompue. Réimportez-le depuis Fichiers.");
@@ -95,7 +104,7 @@ async function spoolBlob(blob: Blob, budget: number, onProgress?: ClientChunkPro
     return await spool.slices(budget);
   } catch (err) {
     await spool.drop().catch(() => undefined);
-    if (err instanceof RangeError || (err instanceof DOMException && /^Not(Readable|Found)Error$/.test(err.name))) throw err;
+    if (err instanceof RangeError || (err instanceof Error && (err.name === "AbortError" || /^Not(Readable|Found)Error$/.test(err.name)))) throw err;
     return retained ? null : noSpool(blob.size);
   }
 }
@@ -107,10 +116,12 @@ async function splitOpaqueForServerReassemblyFromBlob(
   onProgress?: ClientChunkProgress,
   cap = STAGE_TOTAL_BYTES,
   retained = false,
+  signal?: AbortSignal,
 ): Promise<File[]> {
   assertStagedSize(blob.size, cap);
+  haltIfStopped(signal);
   if (blob.size > WHOLE_COPY_BYTES) {
-    const lazy = isAppleWebKit() ? ((await spoolBlob(blob, budget, onProgress, retained)) ?? (retained ? slicesOfBlob(blob, budget) : null)) : slicesOfBlob(blob, budget);
+    const lazy = isAppleWebKit() ? ((await spoolBlob(blob, budget, onProgress, retained, signal)) ?? (retained ? slicesOfBlob(blob, budget) : null)) : slicesOfBlob(blob, budget);
     if (lazy) {
       onProgress?.({ index: lazy.length, total: lazy.length });
       return lazy;
@@ -119,6 +130,7 @@ async function splitOpaqueForServerReassemblyFromBlob(
   const parts: File[] = [];
   const total = Math.max(1, Math.ceil(blob.size / budget));
   for (let off = 0; off < blob.size; off += budget) {
+    haltIfStopped(signal);
     const end = Math.min(blob.size, off + budget);
     const ab = await blob.slice(off, end).arrayBuffer();
     if (ab.byteLength !== end - off) {
@@ -141,6 +153,7 @@ async function reduceToSpool(
   spool: Spool,
   total: number,
   onProgress?: ClientChunkProgress,
+  signal?: AbortSignal,
 ): Promise<File[]> {
   const reducer = new Pcm16kReducer(info);
   const encoder = new AdpcmEncoder();
@@ -149,6 +162,7 @@ async function reduceToSpool(
   const window = Math.max(1, Math.floor((1024 * 1024) / info.blockAlign)) * info.blockAlign;
   const end = info.dataStart + frames * info.blockAlign;
   for (let off = info.dataStart; off < end; off += window) {
+    haltIfStopped(signal);
     const stop = Math.min(end, off + window);
     const src = new Uint8Array(await blob.slice(off, stop).arrayBuffer());
     if (src.byteLength !== stop - off) throw new RangeError("Lecture du fichier interrompue. Réimportez-le depuis Fichiers.");
@@ -175,7 +189,9 @@ async function reduceWavToSlices(
   onProgress?: ClientChunkProgress,
   aside = false,
   guard: <T>(work: () => Promise<T>) => Promise<T> = (work) => work(),
+  signal?: AbortSignal,
 ): Promise<File[] | null> {
+  haltIfStopped(signal);
   const head = new Uint8Array(await blob.slice(0, Math.min(blob.size, 256 * 1024)).arrayBuffer());
   const info = parseWavInfo(head);
   if (!canReduceWav(info)) return null;
@@ -199,10 +215,10 @@ async function reduceWavToSlices(
   const spool = await guard(() => spoolFor(estimate, aside));
   if (spool) {
     try {
-      return await guard(() => reduceToSpool(blob, info, frames, budget, target, spool, total, onProgress));
+      return await guard(() => reduceToSpool(blob, info, frames, budget, target, spool, total, onProgress, signal));
     } catch (err) {
       await spool.drop().catch(() => undefined);
-      if (aside || err instanceof RangeError || (err instanceof DOMException && /^Not(Readable|Found)Error$/.test(err.name))) throw err;
+      if (aside || err instanceof RangeError || (err instanceof Error && (err.name === "AbortError" || /^Not(Readable|Found)Error$/.test(err.name)))) throw err;
       noSpool(estimate);
     }
   }
@@ -231,6 +247,7 @@ async function reduceWavToSlices(
   const window = Math.max(1, Math.floor((1024 * 1024) / info.blockAlign)) * info.blockAlign;
   const end = info.dataStart + frames * info.blockAlign;
   for (let off = info.dataStart; off < end; off += window) {
+    haltIfStopped(signal);
     const stop = Math.min(end, off + window);
     const src = new Uint8Array(await blob.slice(off, stop).arrayBuffer());
     if (src.byteLength !== stop - off) {
@@ -259,21 +276,22 @@ export async function prepareClientWhisperParts(
   blob: Blob,
   fileName?: string,
   /** `retained`: the caller keeps `blob` readable, so without device storage a large file is read from it as it is sent. */
-  opts?: { partBytes?: number; onProgress?: ClientChunkProgress; force?: boolean; retained?: boolean },
+  opts?: { partBytes?: number; onProgress?: ClientChunkProgress; force?: boolean; retained?: boolean; signal?: AbortSignal },
 ): Promise<ClientChunkResult> {
   const budget = sliceBudget(opts?.partBytes ?? CLIENT_UPLOAD_BYTES);
   const name = fileName || (blob instanceof File ? blob.name : "audio");
+  haltIfStopped(opts?.signal);
   const head = await blob.slice(0, 16).arrayBuffer();
   const sniffed = sniffAudioExt(head);
 
   if (sniffed === "wav" && blob.size > budget) {
-    const reduced = await reduceWavToSlices(blob, budget, opts?.onProgress);
+    const reduced = await reduceWavToSlices(blob, budget, opts?.onProgress, false, undefined, opts?.signal);
     if (reduced) {
       return { parts: reduced, chunked: reduced.length > 1, method: "server-mp3", uploadName: "audio.wav", uploadMime: "audio/wav" };
     }
   }
   const streamed = blob.size > STAGE_TOTAL_BYTES && (sniffed === "mp3" || sniffed === "aac") && (await isStream(blob));
-  const parts = await splitOpaqueForServerReassemblyFromBlob(blob, budget, opts?.onProgress, streamed ? STREAM_MAX_BYTES : STAGE_TOTAL_BYTES, opts?.retained);
+  const parts = await splitOpaqueForServerReassemblyFromBlob(blob, budget, opts?.onProgress, streamed ? STREAM_MAX_BYTES : STAGE_TOTAL_BYTES, opts?.retained, opts?.signal);
   if (!parts.length) throw new Error("Fichier audio vide.");
   return {
     ...(streamed ? { streamed } : {}),
