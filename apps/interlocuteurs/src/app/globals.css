@@ -1286,6 +1286,16 @@ textarea {
   color: rgba(243, 239, 228, 0.66);
 }
 
+.people-proposal {
+  margin: 0;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid rgba(196, 107, 58, 0.45);
+  border-radius: 0.7rem;
+  background: rgba(196, 107, 58, 0.12);
+  font-size: 0.95rem;
+  line-height: 1.45;
+}
+
 .people-order {
   display: grid;
   gap: 0.35rem;

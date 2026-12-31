@@ -34,6 +34,7 @@ import { guessAudioSeconds, ImportEta, SEED_PARTS } from "./import-eta";
 import { nameSpeakers } from "./name-speakers";
 import { stitchPieces, type Piece } from "./stitch";
 import { assemblePieces } from "./long-assembly";
+import { holdSpeakerCount } from "./speaker-lock";
 import { dropSlices, dropSpool, keepOnDevice, loadSlice, spoolOf } from "./slice-store";
 import { fingerprintOf, forgetImport, pendingImport, rememberImport, updateImport, type PendingImport } from "./import-store";
 import { watchPage, type PageWatch } from "./page-lifecycle";
@@ -82,6 +83,8 @@ type ApiResponse = {
   whole?: boolean;
   found?: boolean;
   saved?: boolean;
+  speakerCount?: number | null;
+  guessed?: boolean;
   state?: ImportState;
   progress?: ApiResponse | null;
   done?: (PartWindow & { engine: DiarizeEngine; part: ApiResponse })[];
@@ -175,6 +178,7 @@ const STEP_NAMES: Record<string, string> = {
   stage: "envoi",
   run: "préparation",
   refs: "préparation",
+  count: "repérage",
   part: "transcription",
   resume: "reprise",
 };
@@ -183,7 +187,7 @@ const STEP_NAMES: Record<string, string> = {
 export function describeFailure(err: unknown, fields: Record<string, string | number>, attempts: number): string {
   const phase = String(fields.phase);
   const step = STEP_NAMES[phase] ?? phase;
-  const where = phase === "run" || phase === "refs" || phase === "resume" ? step : `${step} ${Number(fields.chunkIndex ?? 0) + 1}/${fields.chunkTotal}`;
+  const where = phase === "run" || phase === "refs" || phase === "count" || phase === "resume" ? step : `${step} ${Number(fields.chunkIndex ?? 0) + 1}/${fields.chunkTotal}`;
   const status = statusOf(err);
   const what = status
     ? `HTTP ${status}${err instanceof ApiError && err.code ? ` ${err.code}` : ""}`
@@ -398,7 +402,7 @@ export async function diarizeServerMp3Parts(opts: Callbacks & {
   const createdAt = again?.job.createdAt ?? new Date().toISOString();
   const uploadId = again?.job.uploadId ?? opts.uploadId ?? newImportId();
   const title = again?.job.title ?? opts.title;
-  const options = again?.job.options ?? opts.options;
+  const options = opts.options ?? again?.job.options;
   const uploadName = again?.job.uploadName || opts.originalName || "audio.bin";
   const uploadMime = again?.job.uploadMime ?? opts.originalMime ?? "";
   const total = again?.job.chunkTotal ?? opts.parts.length;
@@ -716,7 +720,8 @@ export async function diarizeServerMp3Parts(opts: Callbacks & {
       await new Promise((r) => setTimeout(r, 50));
       throwIfStopped(opts.signal);
     }
-    const raw = assemblePieces(pieces, speakerCount);
+    let raw = assemblePieces(pieces, speakerCount);
+    if (options?.speakerLock && speakerCount) raw = holdSpeakerCount(raw, speakerCount);
     if (!raw.length) {
       throw new Error(
         "Aucune parole détectée (fichier trop court, silence, ou séance trop bruitée). Réessayez avec un autre enregistrement. [assemblage · vide]",
@@ -768,10 +773,13 @@ export async function diarizePartsParallel(opts: Callbacks & {
   title: string;
   engine: DiarizeEngine;
   options?: ImportOptions;
+  /** Reuse an upload already prepared for the speaker-count proposal. */
+  uploadId?: string;
+  resume?: ResumePoint;
 }) {
   let parts = opts.gateway.parts;
   for (const size of [CHUNK_RETRY_BYTES, MIN_UPLOAD_BYTES, 0]) {
-    const uploadId = newImportId();
+    const uploadId = opts.uploadId ?? newImportId();
     try {
       await opts.onStart?.(uploadId, parts);
       const out = await diarizeServerMp3Parts({
@@ -786,6 +794,7 @@ export async function diarizePartsParallel(opts: Callbacks & {
         signal: opts.signal,
         streamed: opts.gateway.streamed,
         uploadId,
+        resume: opts.resume,
         options: opts.options,
         onRemaining: opts.onRemaining,
         originalName: opts.gateway.uploadName,
@@ -794,7 +803,7 @@ export async function diarizePartsParallel(opts: Callbacks & {
       if (!opts.retainSlices) void dropSlices(parts);
       return out;
     } catch (err) {
-      if (statusOf(err) !== 413 || !size) {
+      if (opts.uploadId || statusOf(err) !== 413 || !size) {
         // After a lost session or a passing failure the same slices are sent again.
         if (!opts.retainSlices && !(opts.keepForRoom && isRoomMissing(err)) && !isAuthSessionError(err) && !(opts.keepUntilSaved && canResume(err)) && !isUserStop(err)) void dropSlices(parts);
         throw err;
@@ -805,6 +814,107 @@ export async function diarizePartsParallel(opts: Callbacks & {
     }
   }
   throw new Error("Envoi audio impossible.");
+}
+
+/**
+ * Upload and prepare a file, then ask the server how many voices it hears.
+ * The prepared import stays on the server so diarization can reuse it.
+ */
+export async function prepareAndPropose(opts: {
+  gateway: GatewayParts;
+  title: string;
+  engine: DiarizeEngine;
+  signal?: AbortSignal;
+  onProgress?: (msg: string) => void;
+}): Promise<{ uploadId: string; speakerCount: number | null }> {
+  const uploadId = newImportId();
+  const parts = opts.gateway.parts;
+  const total = parts.length;
+  if (!total) throw new Error("Aucun morceau audio à envoyer.");
+  const size = parts.reduce((n, p) => n + p.size, 0);
+  const streamed = Boolean(opts.gateway.streamed);
+  const uploadName = opts.gateway.uploadName || "audio.bin";
+  const uploadMime = opts.gateway.uploadMime ?? "";
+  const page = watchPage(() => undefined);
+  const retry = { signal: opts.signal, page };
+  const progress = (msg: string) => {
+    if (!opts.signal?.aborted) opts.onProgress?.(msg);
+  };
+  const base = () => ({ uploadId, engine: opts.engine, originalName: uploadName, originalMime: uploadMime });
+  const feeding: Record<string, number> = streamed ? { streamSize: size, streamSlice: parts[0]!.size } : {};
+  const lanes = () => (isAppleWebKit() ? UPLOAD_PARALLEL_WEBKIT : UPLOAD_PARALLEL);
+  const heavy = size > WHOLE_COPY_BYTES;
+  rememberImport({
+    uploadId,
+    title: opts.title,
+    createdAt: new Date().toISOString(),
+    engine: opts.engine,
+    options: {},
+    uploadName,
+    uploadMime,
+    chunkTotal: total,
+    sliceBytes: parts[0]!.size,
+    size,
+    streamed,
+    fingerprint: await fingerprintOf(parts),
+    at: Date.now(),
+  });
+  const stage = async (i: number) => {
+    throwIfStopped(opts.signal);
+    await post({ ...base(), ...feeding, phase: "stage", chunkIndex: i, chunkTotal: total }, await loadSlice(parts[i]!), STAGE_TIMEOUT_MS, progress, { ...retry, long: heavy });
+  };
+  try {
+    throwIfStopped(opts.signal);
+    if (total > 1) {
+      progress(`Envoi audio 0/${total}…`);
+      if (parts[0]) await stage(0);
+      const rest = Array.from({ length: total - 1 }, (_, i) => i + 1);
+      let sent = 1;
+      const stop = new AbortController();
+      opts.signal?.addEventListener("abort", () => stop.abort(), { once: true });
+      await mapPool(rest, lanes, async (i) => {
+        await stage(i);
+        sent += 1;
+        progress(`Envoi audio ${sent}/${total}…`);
+      }, stop);
+    }
+    progress("Conversion audio sur le serveur…");
+    let waits = 0;
+    const opening = (): Record<string, number> => (heavy && waits < MAX_OPEN_WAITS ? { wait: 1 } : {});
+    const run = (step?: number, audio: File | null = null) =>
+      post({ ...base(), ...feeding, phase: "run", chunkIndex: 0, chunkTotal: total, ...(step != null ? { prepareStep: step } : {}), ...opening() }, audio, RUN_TIMEOUT_MS, progress, { maxAttempts: 8, ...retry });
+    let prepared = await run(undefined, total === 1 ? await loadSlice(parts[0]!) : null);
+    while (prepared.wait && !prepared.prepared) {
+      waits++;
+      progress("Ouverture du fichier sur le serveur…");
+      prepared = await run(prepared.prepareStep ?? 0);
+    }
+    let fed = -1;
+    while (prepared && !prepared.prepared && (prepared.prepareStep || prepared.need != null)) {
+      throwIfStopped(opts.signal);
+      const step = prepared.prepareStep ?? 0;
+      if (prepared.need != null) {
+        if (prepared.need === fed && !prepared.whole) break;
+        fed = prepared.need;
+        const end = prepared.whole ? total : prepared.need + Math.max(1, Math.floor(STREAM_AHEAD_BYTES / parts[0]!.size));
+        for (let i = prepared.need; i < Math.min(total, end); i++) await stage(i);
+        prepared = await run(step);
+        continue;
+      }
+      progress(`Conversion audio sur le serveur · ${Math.round((prepared.preparedSec ?? 0) / 60)} min prêtes…`);
+      prepared = await run(step);
+    }
+    if (!prepared?.prepared) throw new Error("Préparation audio incomplète. Réimportez le fichier. [préparation · incomplète]");
+    progress("Repérage du nombre de personnes…");
+    const counted = await post({ uploadId, phase: "count" }, null, PART_TIMEOUT_MS, progress, { maxAttempts: 4, ...retry });
+    const n = counted.speakerCount;
+    return { uploadId, speakerCount: typeof n === "number" && n >= 1 ? n : null };
+  } catch (err) {
+    releaseImport(uploadId);
+    throw opts.signal?.aborted || isUserStop(err) ? userStopError() : err;
+  } finally {
+    page.stop();
+  }
 }
 
 /** Find the slices of a picked file that match an unfinished upload. */

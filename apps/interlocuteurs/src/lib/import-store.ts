@@ -54,6 +54,7 @@ function parse(raw: string | null): PendingImport | null {
         ...(speakerCount ? { speakerCount } : {}),
         vocabulary: Array.isArray(opts.vocabulary) ? parseVocabulary(opts.vocabulary.join(",")) : [],
         ...(people.length ? { people, peopleInOrder: Boolean(opts.peopleInOrder) } : {}),
+        ...(opts.speakerLock && speakerCount ? { speakerLock: true } : {}),
       },
       uploadName: String(o.uploadName || "audio.bin"),
       uploadMime: String(o.uploadMime || ""),

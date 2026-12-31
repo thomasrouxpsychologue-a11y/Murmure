@@ -389,11 +389,31 @@ async function main() {
   assert.deepEqual(parseVocabulary(" Jean-Marc Thévenet, EMDR;emdr\n<a>b> , -- "), ["Jean-Marc Thévenet", "EMDR", "a b"]);
   const peopleStep = readFileSync(join(root, "src/components/PeopleStep.tsx"), "utf8");
   assert.match(peopleStep, /id="speaker-count"/);
+  assert.match(peopleStep, /id="speaker-proposal"/);
+  assert.match(peopleStep, /Valider et lancer la diarisation/);
   assert.match(peopleStep, /id="people-skip"/);
   assert.match(app, /id="vocabulary"/);
   assert.match(app, /<DesktopLayout [^>]*step=\{step\}/);
   assert.match(app, /onSkip=\{\(\) => void d\.startImport\(\)\}/);
   assert.match(readFileSync(join(root, "src/components/DesktopLayout.tsx"), "utf8"), /\{step \?\?/);
+  const { countSpeakerVoices } = await import("../src/lib/voice-count");
+  const { holdSpeakerCount } = await import("../src/lib/speaker-lock");
+  assert.equal(countSpeakerVoices([]), 1);
+  assert.equal(countSpeakerVoices([[1, 0], [0.99, 0.01], [0, 1], [0.02, 0.98]]), 2);
+  const { searchRanges } = await import("../src/lib/voice-refs");
+  const shortRanges = searchRanges(40 * 16000);
+  assert.ok(shortRanges.length >= 1 && shortRanges.every((r) => r.to - r.from >= 3.5 * 16000), "short recordings still yield voice clips");
+  const held = holdSpeakerCount([
+    { speaker: "S1", text: "un", start: 0, end: 2 },
+    { speaker: "S2", text: "deux", start: 2, end: 4 },
+    { speaker: "S3", text: "trois", start: 4, end: 5 },
+  ], 2);
+  assert.equal(new Set(held.map((s) => s.speaker)).size, 2);
+  const raised = holdSpeakerCount([
+    { speaker: "S1", text: "un", start: 0, end: 2 },
+    { speaker: "S1", text: "deux", start: 2, end: 4 },
+  ], 2);
+  assert.equal(new Set(raised.map((s) => s.speaker)).size, 2);
   console.log("ok optional speaker count and vocabulary");
 
   // People present: parsing, implied count, reuse and naming.

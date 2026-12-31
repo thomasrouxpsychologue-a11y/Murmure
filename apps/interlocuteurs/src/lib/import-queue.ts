@@ -139,6 +139,7 @@ function cleanOptions(raw: unknown): ImportOptions {
     ...(speakerCount ? { speakerCount } : {}),
     vocabulary: Array.isArray(o.vocabulary) ? parseVocabulary(o.vocabulary.join(",")) : [],
     ...(people.length ? { people, peopleInOrder: Boolean(o.peopleInOrder) } : {}),
+    ...(o.speakerLock && speakerCount ? { speakerLock: true } : {}),
   };
 }
 

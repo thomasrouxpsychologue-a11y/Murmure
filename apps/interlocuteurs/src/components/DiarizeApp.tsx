@@ -91,6 +91,7 @@ export function DiarizeApp({ surface }: Props) {
         </>
       }
       autoFocus={surface === "desktop"}
+      proposal={d.proposal}
       onStart={(choice) => void d.startImport(choice)}
       onSkip={() => void d.startImport()}
       onCancel={d.cancelImport}

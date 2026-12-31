@@ -42,7 +42,8 @@ import {
 import { beforeDeadline, startBudget, type RequestBudget } from "../../../lib/request-budget";
 import type { VoiceWindow } from "../../../lib/turn-refinement";
 import { embedClip, scanVoices, voiceEmbeddings, type VoiceScan } from "../../../lib/voice-embedding";
-import { pickVoiceRefs, sameVoice, searchRanges } from "../../../lib/voice-refs";
+import { countSpeakerVoices } from "../../../lib/voice-count";
+import { candidateClips, pickVoiceRefs, sameVoice, searchRanges } from "../../../lib/voice-refs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -63,6 +64,9 @@ const SCAN_EXTRA_MS = 3_000;
 /** Longest search for voice references before transcription starts. */
 const REFS_BUDGET_MS = 5_000;
 const REF_VOICES = "ref-voices";
+const COUNT_VOICES = "count-voices";
+/** Longest search for a speaker-count proposal before diarization. */
+const COUNT_BUDGET_MS = 18_000;
 /** Longest stretch of a reference embedded to compare it. */
 const REF_EMBED_SEC = 3.5;
 
@@ -402,6 +406,26 @@ async function handleRefs(form: FormData, viewerSub: string, uploadId: string, b
   return reply(true, stored);
 }
 
+/** Propose how many people speak, from voice prints of short clips. */
+async function handleCount(viewerSub: string, uploadId: string, budget: RequestBudget) {
+  const cached = await readCachedResult<{ speakerCount: number | null }>(viewerSub, uploadId, COUNT_VOICES);
+  if (cached) return json({ ok: true, phase: "count", speakerCount: cached.speakerCount, guessed: cached.speakerCount == null });
+  await readPreparedWavMeta(viewerSub, uploadId);
+  const ms = Math.min(COUNT_BUDGET_MS, budget.left());
+  const deadline = Date.now() + ms;
+  const stretches = await readStretches(viewerSub, uploadId, searchRanges);
+  const clips = candidateClips(stretches.map((s) => ({ at: s.at, pcm: s.pcm })));
+  const vecs: number[][] = [];
+  for (const clip of clips) {
+    if (Date.now() >= deadline) break;
+    const vec = await embedClip(clip.pcm, deadline - Date.now());
+    if (vec) vecs.push(vec);
+  }
+  const speakerCount = vecs.length ? countSpeakerVoices(vecs) : null;
+  await cacheResult(viewerSub, uploadId, COUNT_VOICES, { speakerCount });
+  return json({ ok: true, phase: "count", speakerCount, guessed: speakerCount == null });
+}
+
 /** Where an interrupted import stands, then its finished parts page by page. */
 async function handleResume(form: FormData, viewerSub: string, uploadId: string) {
   const page = async (after: string) => {
@@ -436,8 +460,8 @@ async function handleResume(form: FormData, viewerSub: string, uploadId: string)
 /**
  * Voice diarization in short, idempotent requests:
  * phase=stage stores one slice, phase=run advances preparation by one bounded step,
- * phase=part runs one OpenAI call, phase=resume tells where an interrupted
- * import stands, phase=done frees the import.
+ * phase=count proposes how many people speak, phase=part runs one OpenAI call,
+ * phase=resume tells where an interrupted import stands, phase=done frees the import.
  */
 export async function POST(request: Request) {
   const budget = startBudget();
@@ -481,7 +505,7 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
     const uploadId = str(form, "uploadId");
     const engine = str(form, "engine").toLowerCase() === "precision" ? "precision" : "openai";
 
-    if (!["stage", "run", "refs", "part", "resume", "done"].includes(phase)) {
+    if (!["stage", "run", "refs", "count", "part", "resume", "done"].includes(phase)) {
       return jsonError("Version de l’app périmée. Rechargez la page puis réimportez le fichier.", 400);
     }
     if (!uploadId) return jsonError("uploadId manquant pour l’envoi audio fragmenté.", 400);
@@ -512,6 +536,18 @@ async function handle(request: Request, budget: RequestBudget): Promise<Response
       } catch (err) {
         await freeAfterFull(viewerSub, uploadId, err);
         return failure(err, "phase=refs");
+      }
+    }
+
+    if (phase === "count") {
+      if (!rateLimit(`diarize-count:${viewerSub}`, 20)) {
+        return jsonError("Trop d’imports audio d’un coup. Nouvel essai dans un instant.", 429, { retryable: true });
+      }
+      try {
+        return await handleCount(viewerSub, uploadId, budget);
+      } catch (err) {
+        await freeAfterFull(viewerSub, uploadId, err);
+        return failure(err, "phase=count");
       }
     }
 

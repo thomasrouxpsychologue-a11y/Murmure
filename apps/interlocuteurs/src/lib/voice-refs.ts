@@ -29,8 +29,10 @@ function dot(a: number[], b: number[]): number {
 
 /** Stretches of the recording, in samples, to search for voice samples. */
 export function searchRanges(samples: number): { from: number; to: number }[] {
-  const width = Math.min(samples / CANDIDATES, 10 * PCM_RATE);
   const n = Math.min(CANDIDATES, Math.floor(samples / (CLIP_SEC * PCM_RATE)));
+  if (n < 1) return [];
+  // Width follows the stretches actually searched, so a clip of CLIP_SEC still fits on a short file.
+  const width = Math.min(samples / n, 10 * PCM_RATE);
   return Array.from({ length: n }, (_, i) => {
     const cell = samples / n;
     const w = Math.floor(Math.min(cell, width));

@@ -153,7 +153,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-31b");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-31d");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 
@@ -278,7 +278,17 @@ async function main() {
       assert.equal(refsSeen, 2);
       await call({ ...ob, phase: "done" });
     }
-    console.log("ok cuts in pauses, voice embeddings, vocabulary keywords");
+    const countedId = `count_${Date.now()}`;
+    const counted = await prepareClientWhisperParts(new File([wav as BlobPart], "count.wav"), "count.wav");
+    for (let i = 0; i < counted.parts.length; i++) await call({ uploadId: countedId, engine: "openai", originalName: "count.wav", chunkTotal: counted.parts.length, phase: "stage", chunkIndex: i }, counted.parts[i]);
+    await call({ uploadId: countedId, engine: "openai", originalName: "count.wav", chunkTotal: counted.parts.length, phase: "run", chunkIndex: 0 });
+    delete process.env.VOICE_EMBEDDINGS;
+    const proposal = await call({ uploadId: countedId, phase: "count" });
+    process.env.VOICE_EMBEDDINGS = "off";
+    assert.equal(proposal.status, 200, JSON.stringify(proposal.json));
+    assert.ok(proposal.json.speakerCount == null || (proposal.json.speakerCount >= 1 && proposal.json.speakerCount <= 20));
+    await call({ uploadId: countedId, phase: "done" });
+    console.log("ok cuts in pauses, voice embeddings, vocabulary keywords, speaker-count proposal");
 
     // Session-length input: preparation advances in bounded, idempotent steps.
     const { PREPARE_MAX_STEPS, PREPARE_STEP_SECONDS, SEGMENT_SECONDS, STAGE_TOTAL_BYTES } = await import("../src/lib/audio-limits");
