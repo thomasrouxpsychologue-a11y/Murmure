@@ -95,6 +95,12 @@ export function LaunchChooser() {
           </div>
 
           <p className="lede sister-lede">
+            <Link href="/parametres">Paramètres</Link>
+            {" — "}
+            relier le compte Plaud.
+          </p>
+
+          <p className="lede sister-lede">
             Pour le résumé, ouvrez{" "}
             <a href={MURMURE_LIVE_URL} target="_blank" rel="noopener noreferrer">
               Murmure

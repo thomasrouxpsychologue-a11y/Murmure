@@ -801,6 +801,23 @@ textarea {
   color: rgba(243, 239, 228, 0.78);
 }
 
+.main-parametres {
+  width: min(560px, calc(100% - 1.5rem));
+}
+
+.settings-card {
+  margin-top: 1.25rem;
+  padding: 1.2rem 1.1rem 1.35rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: rgba(8, 14, 11, 0.35);
+  text-align: left;
+}
+
+.settings-card .drop-hint + .drop-hint {
+  margin-top: 0.55rem;
+}
+
 .sister-lede {
   margin-top: 0.35rem;
   max-width: 40ch;

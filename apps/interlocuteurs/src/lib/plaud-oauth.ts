@@ -30,9 +30,28 @@ export function pkcePair(): { verifier: string; challenge: string } {
   return { verifier, challenge };
 }
 
+const RETURN_PATHS = new Set(["/mobile", "/ipad", "/desktop", "/parametres"]);
+
 export function safeReturnPath(raw: string | null): string {
-  if (raw === "/mobile" || raw === "/ipad" || raw === "/desktop") return raw;
+  if (raw && RETURN_PATHS.has(raw)) return raw;
   return "/mobile";
+}
+
+/** Return path stored with a pending Plaud login, without consuming it. */
+export async function pendingPlaudReturnPath(state: string): Promise<string | null> {
+  if (!state) return null;
+  const rows = await sql<{ return_path: string }>(
+    "select return_path from plaud_oauth_pending where state = $1",
+    [state],
+  );
+  return rows[0] ? safeReturnPath(rows[0].return_path) : null;
+}
+
+/** Drop a pending login (cancel or incomplete callback) and give its return path. */
+export async function abandonPlaudLogin(state: string): Promise<string> {
+  const path = (await pendingPlaudReturnPath(state)) ?? "/mobile";
+  if (state) await sql("delete from plaud_oauth_pending where state = $1", [state]);
+  return path;
 }
 
 export function requestOrigin(request: Request): string {
