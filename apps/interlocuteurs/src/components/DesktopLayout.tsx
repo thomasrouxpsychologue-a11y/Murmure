@@ -6,8 +6,10 @@ import { formatRemaining } from "../lib/import-eta";
 import { MURMURE_LIVE_URL } from "../lib/murmure-link";
 import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
 import type { useDiarize } from "../lib/use-diarize";
+import { useKeptPicker } from "../lib/use-kept-picker";
 import { DiarizationHistory } from "./DiarizationHistory";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
+import { ImportQueuePanel } from "./ImportQueuePanel";
 import { PausedImports } from "./PausedImports";
 import "./desktop.css";
 import "./ipad.css";
@@ -73,11 +75,14 @@ function ImportProgress({ message, remainingMs }: { message: string | null; rema
 
 export function DesktopLayout({ d, canImport, step, ipad = false }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const picker = useKeptPicker();
   const [dragActive, setDragActive] = useState(false);
   const precisionUp = Boolean(d.apiStatus?.precisionReady);
   const openaiUp = Boolean(d.apiStatus?.openaiReady);
   const precisionStuck = Boolean(d.apiStatus?.precisionConfigured) && !precisionUp;
-  const pickerOff = d.busy || d.apiStatus == null || !canImport;
+  // More files may join the waiting list while an import runs.
+  const adding = d.queue.items.some((i) => i.state === "loading");
+  const pickerOff = adding || d.apiStatus == null || !canImport;
   const failed = Boolean(d.statusMsg && /\s\[[^\]]+ · [^\]]+\]$/.test(d.statusMsg));
 
   return (
@@ -115,7 +120,19 @@ export function DesktopLayout({ d, canImport, step, ipad = false }: Props) {
               </p>
             </div>
 
-            <div className="desk-card desk-import-card">
+            <div
+              className="desk-card desk-import-card"
+              onDragOver={step ? (e) => e.preventDefault() : undefined}
+              onDrop={
+                step
+                  ? (e) => {
+                      e.preventDefault();
+                      const files = Array.from(e.dataTransfer.files ?? []);
+                      if (files.length && !pickerOff) void d.importPickedFiles(files, () => undefined);
+                    }
+                  : undefined
+              }
+            >
               {step ?? (
                 <div
                   className={`desk-drop${dragActive ? " is-active" : ""}${d.busy ? " is-busy" : ""}`}
@@ -133,8 +150,8 @@ export function DesktopLayout({ d, canImport, step, ipad = false }: Props) {
                   onDrop={(e) => {
                     e.preventDefault();
                     setDragActive(false);
-                    const file = e.dataTransfer.files?.[0];
-                    if (file && !pickerOff) void d.importPickedFile(file, () => undefined);
+                    const files = Array.from(e.dataTransfer.files ?? []);
+                    if (files.length && !pickerOff) void d.importPickedFiles(files, () => undefined);
                   }}
                 >
                   <span className="desk-drop-icon" aria-hidden>
@@ -146,32 +163,29 @@ export function DesktopLayout({ d, canImport, step, ipad = false }: Props) {
                     <p className="drop-title">Import Plaud (audio)</p>
                     <p className="drop-hint">
                       {ipad
-                        ? "Choisissez un export Plaud Note Pro : WAV, MP3, M4A, ALAC, FLAC… Les fichiers sans extension sont reconnus automatiquement."
-                        : "Glissez-déposez un export Plaud Note Pro : WAV, MP3, M4A, ALAC, FLAC… Les fichiers .wave ou sans extension sont reconnus automatiquement."}
+                        ? "Choisissez un ou plusieurs exports Plaud Note Pro : WAV, MP3, M4A, ALAC, FLAC… Les fichiers sans extension sont reconnus automatiquement."
+                        : "Glissez-déposez un ou plusieurs exports Plaud Note Pro : WAV, MP3, M4A, ALAC, FLAC… Les fichiers .wave ou sans extension sont reconnus automatiquement."}
                     </p>
                   </div>
                   <label className={`solid-btn file-picker-label${pickerOff ? " is-disabled" : ""}`} aria-disabled={pickerOff}>
-                    {d.busy
-                      ? "Diarisation…"
-                      : d.apiStatus == null
-                        ? "Vérification…"
-                        : !canImport
-                          ? ipad ? "OpenAI indisponible" : "Import indisponible"
-                          : "Choisir un fichier audio"}
+                    {d.apiStatus == null
+                      ? "Vérification…"
+                      : !canImport
+                        ? d.busy ? "Diarisation…" : ipad ? "OpenAI indisponible" : "Import indisponible"
+                        : adding
+                          ? "Ajout des fichiers…"
+                          : d.busy || d.queue.active
+                            ? "Ajouter des fichiers"
+                            : "Choisir des fichiers audio"}
                     <input
+                      key={picker.key}
                       ref={inputRef}
                       className="file-input"
                       type="file"
+                      multiple
                       accept={PLAUD_FILE_ACCEPT}
                       disabled={pickerOff}
-                      onChange={(e) => {
-                        const input = e.currentTarget;
-                        const file = input.files?.[0];
-                        if (!file) return;
-                        void d.importPickedFile(file, () => {
-                          input.value = "";
-                        });
-                      }}
+                      onChange={(e) => picker.pick(e.currentTarget, (files, clear) => d.importPickedFiles(files, clear))}
                     />
                   </label>
                 </div>
@@ -185,6 +199,7 @@ export function DesktopLayout({ d, canImport, step, ipad = false }: Props) {
                 </p>
               ) : null}
               <PausedImports d={d} canImport={canImport} />
+              <ImportQueuePanel d={d} canImport={canImport} />
               {d.authSessionLost ? (
                 <div className="auth-reconnect" role="alert">
                   <p className="auth-reconnect-copy">

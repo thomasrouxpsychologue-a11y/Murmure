@@ -106,6 +106,12 @@ if (typeof window !== "undefined") {
   window.addEventListener("online", () => flushAll());
 }
 
+/** Try again to store an entry; true when nothing is left unsaved. */
+export async function storeNow(id: string): Promise<boolean> {
+  await flush(id);
+  return !pending.has(id);
+}
+
 /** The stored Markdown file of an entry, once its pending edits are saved. */
 export async function readMarkdownFile(id: string) {
   await flush(id);

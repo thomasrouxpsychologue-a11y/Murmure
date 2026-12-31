@@ -25,6 +25,7 @@ import {
   type SplitResult,
 } from "../lib/cut-plan";
 import { CutPlayer, type PlayerState } from "../lib/cut-player";
+import { importQueue } from "../lib/import-queue";
 import { PLAUD_FILE_ACCEPT, validatePlaudAudioFile } from "../lib/plaud-audio";
 import { zipFiles } from "../lib/zip-store";
 import { clampView, CutWaveform, MIN_SPAN_MS, type TapMode, type View } from "./CutWaveform";
@@ -412,14 +413,51 @@ export function CutApp() {
     });
   }
 
+  const importFile = (p: Piece, out: CutFile) => {
+    const title = `${fileBase(loaded!.session.name).replace(/[\\/]/g, " ")} – morceau ${p.index + 1}`;
+    return new File([out.blob], `${title}.${out.ext}`, { type: out.mime });
+  };
+
   function importOne(p: Piece) {
     playerRef.current?.pause();
     setStatusAt(p.index);
     void task(`Préparation du morceau ${p.index + 1}…`, async (progress, signal) => {
       forget();
       const out = await loaded!.session.cut(p.startMs, p.endMs, "import", (m, s) => progress(`Morceau ${p.index + 1} · ${m}`, s), signal);
-      const title = `${fileBase(loaded!.session.name).replace(/[\\/]/g, " ")} – morceau ${p.index + 1}`;
-      handOffPiece(new File([out.blob], `${title}.${out.ext}`, { type: out.mime }));
+      handOffPiece(importFile(p, out));
+      router.push(`/${surface}`);
+    });
+  }
+
+  /** Every piece joins the waiting list; each goes to the device's storage as soon as it is cut. */
+  function importAll() {
+    playerRef.current?.pause();
+    setStatusAt("all");
+    void task("Préparation des morceaux…", async (progress, signal) => {
+      forget();
+      const queue = importQueue();
+      await queue.restore();
+      const before = queue.snapshot().items.filter((i) => i.draft).map((i) => i.id);
+      try {
+        for (const p of pieces) {
+          const out = await loaded!.session.cut(
+            p.startMs,
+            p.endMs,
+            "import",
+            (m, s) => progress(`Morceau ${p.index + 1}/${pieces.length} · ${m}`, (p.index + (s ?? 0)) / pieces.length),
+            signal,
+          );
+          if (signal.aborted) throw new DOMException("Annulé.", "AbortError");
+          await queue.add([importFile(p, out)], null);
+          if (signal.aborted) throw new DOMException("Annulé.", "AbortError");
+          if (queue.unstoredBytes() > exportBudget()) {
+            throw new Error("Pas assez d’espace libre sur cet appareil pour préparer tous les morceaux. Libérez de l’espace ou importez-les un par un.");
+          }
+        }
+      } catch (err) {
+        queue.cancelDrafts(before);
+        throw err;
+      }
       router.push(`/${surface}`);
     });
   }
@@ -669,6 +707,9 @@ export function CutApp() {
                   <button type="button" className="solid-btn" disabled={locked} onClick={exportAll}>
                     {pieces.length > 1 ? "Tout exporter (.zip)" : "Exporter le fichier"}
                   </button>
+                  {pieces.length > 1 ? (
+                    <button type="button" id="cut-import-all" className="cut-btn" disabled={locked} onClick={importAll}>Importer les {pieces.length} morceaux</button>
+                  ) : null}
                   {all ? <a className="cut-link" href={all.url} download={all.name}>Télécharger {all.name} ({sizeLabel(all.size)})</a> : null}
                 </div>
                 {statusAt === "all" ? status : null}

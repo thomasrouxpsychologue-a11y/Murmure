@@ -55,7 +55,7 @@ import {
 import { extendPartialIndex, frameAt, openFrameIndex, seekPoint, trimFrameIndex, type FrameIndex } from "./frame-index";
 import type { SpeakerReference } from "./openai";
 import { quietestCut } from "./silence";
-import { claimStaging, ensureStaging, freeOnDatabaseFull, stagingFreed } from "./stage-budget";
+import { claimStaging, ensureStaging, freeOnDatabaseFull, freeSessions, sessionOverhead, stagingFreed } from "./stage-budget";
 import { dropStagedSource, readsInPlace, withStagedSource } from "./staged-source";
 import { canReduceWav, parseWavInfo, Pcm16kReducer, wrapPcm16k } from "./wav-split";
 
@@ -67,12 +67,6 @@ export const STAGE_MAX_PART_BYTES = GATEWAY_MAX_BYTES; // 512 KiB
 export const STAGE_TTL_MS = 60 * 60 * 1000;
 /** Idle time after which an import is dropped. Until then it can be resumed, unless its space is needed. */
 export const IMPORT_TTL_MS = 12 * 60 * 60 * 1000;
-/**
- * Imports one viewer may have open. A two-hour session holds about 60 MiB
- * (55 MiB of prepared audio and its transcribed parts), so eight fill
- * STAGING_BUDGET_BYTES. Longer imports meet that budget sooner.
- */
-export const STAGE_MAX_UPLOADS_PER_VIEWER = 8;
 
 /** Prepared ADPCM rows share the parts table above the upload slice range. */
 const PREPARED_BASE = 100_000;
@@ -186,10 +180,14 @@ export async function sweepStaleStages(): Promise<void> {
   const importCutoff = new Date(Date.now() - IMPORT_TTL_MS).toISOString();
   const stale = await sql<{ sub: string; upload_id: string }>(
     `select sub, upload_id from audio_stage_uploads
-     where created_at < $2::timestamptz or (sub like 'cut:%' and created_at < $1::timestamptz) limit 50`,
+     where created_at < $2::timestamptz or (sub like 'cut:%' and created_at < $1::timestamptz) limit 500`,
     [cutoff, importCutoff],
   );
-  for (const r of stale) await deleteUpload(r.sub, r.upload_id);
+  if (stale.length) await freeSessions(stale);
+  // A write that raced with the end of its import.
+  for (const t of ["audio_stage_results", "audio_stage_speakers"]) {
+    await sql(`delete from ${t} t where not exists (select 1 from audio_stage_uploads u where u.sub = t.sub and u.upload_id = t.upload_id)`);
+  }
 }
 
 export async function assertStageOwner(sub: string, uploadId: string): Promise<StageMeta | null> {
@@ -201,16 +199,6 @@ export async function assertStageOwner(sub: string, uploadId: string): Promise<S
     throw new DiarizeError("Ce dépôt audio appartient à une autre session. Réimportez le fichier.", 403);
   }
   return meta;
-}
-
-async function evictOldestUploads(sub: string): Promise<void> {
-  const open = await sql<{ upload_id: string }>(
-    `select upload_id from audio_stage_uploads where sub = $1 order by created_at desc`,
-    [sub],
-  );
-  for (const r of open.slice(STAGE_MAX_UPLOADS_PER_VIEWER - 1)) {
-    await deleteUpload(sub, r.upload_id);
-  }
 }
 
 type StageChunk = {
@@ -263,10 +251,10 @@ async function storeChunk(opts: StageChunk): Promise<{ staged: number; total: nu
   let meta = await loadUpload(sub, uploadId);
   if (!meta) {
     await sweepStaleStages();
-    await evictOldestUploads(sub);
-    // Refuse a file that cannot fit before it is sent.
+    // No fixed number of open imports: refuse a file that cannot fit before it is sent.
     const whole = chunkIndex < chunkTotal - 1 ? Math.min(STAGE_MAX_TOTAL_BYTES, chunkTotal * bytes.length) : bytes.length;
-    await ensureStaging(sub, uploadId, asked ? Math.min(STREAM_AHEAD_BYTES, asked.size) : whole);
+    await ensureStaging(sub, uploadId, (asked ? Math.min(STREAM_AHEAD_BYTES, asked.size) : whole) + sessionOverhead());
+    if (sessionOverhead()) await claimStaging(sub, uploadId, sessionOverhead());
     await sql(
       `insert into audio_stage_uploads (sub, upload_id, chunk_total, filename, mime, kind, meta_json)
        values ($1, $2, $3, $4, $5, 'upload', $6)
@@ -1195,7 +1183,8 @@ export async function readCachedResult<T>(sub: string, uploadId: string, key: st
 
 export async function cacheResult(sub: string, uploadId: string, key: string, value: unknown) {
   await sql(
-    `insert into audio_stage_results (sub, upload_id, result_key, payload) values ($1, $2, $3, $4)
+    `insert into audio_stage_results (sub, upload_id, result_key, payload)
+     select $1::text, $2::text, $3::text, $4::text where exists (select 1 from audio_stage_uploads where sub = $1 and upload_id = $2)
      on conflict (sub, upload_id, result_key) do update set payload = excluded.payload`,
     [safeSubDir(sub), assertUploadId(uploadId), key, JSON.stringify(value)],
   );
@@ -1219,7 +1208,8 @@ export async function addSpeakerRef(
   for (let i = 1; i <= Math.min(max, MAX_SPEAKER_REFS); i++) {
     const name = `S${i}`;
     const rows = await sql<{ name: string }>(
-      `insert into audio_stage_speakers (sub, upload_id, name, pcm) values ($1, $2, $3, $4)
+      `insert into audio_stage_speakers (sub, upload_id, name, pcm)
+       select $1::text, $2::text, $3::text, $4::bytea where exists (select 1 from audio_stage_uploads where sub = $1 and upload_id = $2)
        on conflict (sub, upload_id, name) do nothing returning name`,
       [safeSubDir(sub), assertUploadId(uploadId), name, buf(pcm)],
     );
@@ -1233,7 +1223,8 @@ export async function claimSpeakerRef(sub: string, uploadId: string, slot: numbe
   if (slot > MAX_SPEAKER_REFS) return null;
   const name = `S${slot}`;
   const rows = await sql<{ name: string }>(
-    `insert into audio_stage_speakers (sub, upload_id, name, pcm) values ($1, $2, $3, $4)
+    `insert into audio_stage_speakers (sub, upload_id, name, pcm)
+       select $1::text, $2::text, $3::text, $4::bytea where exists (select 1 from audio_stage_uploads where sub = $1 and upload_id = $2)
      on conflict (sub, upload_id, name) do nothing returning name`,
     [safeSubDir(sub), assertUploadId(uploadId), name, buf(pcm)],
   );

@@ -19,6 +19,11 @@ const CAPACITY_MS = 60_000;
 const OWN_IDLE_MS = 2 * 60_000;
 const OTHER_IDLE_MS = 20 * 60_000;
 const RECLAIM_MS = 4_000;
+/**
+ * Counted for each open session on top of its bytes. Any number of
+ * sessions may be open, and this keeps very many tiny ones within the budget.
+ */
+export const SESSION_OVERHEAD_BYTES = 256 * 1024;
 
 type State = {
   used: number;
@@ -29,18 +34,25 @@ type State = {
   budgetAt: number;
   override?: number;
   idle?: { own: number; other: number };
+  overhead?: number;
 };
 const state: State = ((globalThis as { stageBudget?: State }).stageBudget ??= { used: 0, since: 0, at: 0, measuring: null, budget: STAGING_BUDGET_BYTES, budgetAt: 0 });
 
 /** Lets audits fill the budget with small files. */
-export function setStagingBudget(bytes: number | undefined, idle?: { own: number; other: number }) {
+export function setStagingBudget(bytes: number | undefined, idle?: { own: number; other: number }, overhead = 0) {
   state.override = bytes;
+  state.overhead = overhead;
   state.idle = idle;
   state.at = 0;
   state.budgetAt = 0;
 }
 
 const num = (v: unknown) => Number(v ?? 0) || 0;
+
+/** Bytes counted for opening one more session. */
+export function sessionOverhead(): number {
+  return state.override !== undefined ? (state.overhead ?? 0) : SESSION_OVERHEAD_BYTES;
+}
 
 /** Bytes in a Postgres size setting such as "1024MB", "1GB" or a bare number of MiB. */
 export function parseDbSize(raw: string | null | undefined): number {
@@ -84,7 +96,8 @@ async function measure(): Promise<void> {
     const [r] = await sql<{ n: string | number }>(
       `select ((select coalesce(sum(octet_length(bytes)), 0) from audio_stage_parts)
              + (select coalesce(sum(pg_column_size(payload)), 0) from audio_stage_results)
-             + (select coalesce(sum(octet_length(pcm)), 0) from audio_stage_speakers))::bigint as n`,
+             + (select coalesce(sum(octet_length(pcm)), 0) from audio_stage_speakers)
+             + (select count(*) from audio_stage_uploads) * ${Math.floor(sessionOverhead())}::bigint)::bigint as n`,
     );
     state.used = num(r?.n);
     state.since = 0;
@@ -125,14 +138,36 @@ function fullError(budget: number, alone: boolean): DiarizeError {
     507,
     false,
     STAGING_FULL_CODE,
+    alone,
   );
+}
+
+/** Free several sessions at once. */
+export async function freeSessions(list: { sub: string; upload_id: string }[]): Promise<void> {
+  for (let i = 0; i < list.length; i += 200) {
+    const some = list.slice(i, i + 200);
+    const gone = `using unnest($1::text[], $2::text[]) as g(sub, upload_id) where t.sub = g.sub and t.upload_id = g.upload_id`;
+    await sql(
+      `with p as (delete from audio_stage_parts t ${gone}),
+            r as (delete from audio_stage_results t ${gone}),
+            s as (delete from audio_stage_speakers t ${gone})
+       delete from audio_stage_uploads t ${gone}`,
+      [some.map((r) => r.sub), some.map((r) => r.upload_id)],
+    );
+  }
+  stagingFreed();
 }
 
 /** Free idle sessions until `need` bytes fit. */
 async function makeRoom(sub: string, id: string, need: number, budget: number): Promise<void> {
   const rows = await sql<{ sub: string; upload_id: string; idle: string | number | null; n: string | number }>(
     `select p.sub, p.upload_id, extract(epoch from (now() - u.created_at)) * 1000 as idle, p.n
-     from (select sub, upload_id, sum(octet_length(bytes))::bigint as n from audio_stage_parts group by sub, upload_id) p
+     from (select sub, upload_id, sum(n)::bigint as n from (
+             select sub, upload_id, octet_length(bytes)::bigint as n from audio_stage_parts
+             union all select sub, upload_id, pg_column_size(payload)::bigint from audio_stage_results
+             union all select sub, upload_id, octet_length(pcm)::bigint from audio_stage_speakers
+             union all select sub, upload_id, ${Math.floor(sessionOverhead())}::bigint from audio_stage_uploads
+           ) held group by sub, upload_id) p
      left join audio_stage_uploads u on u.sub = p.sub and u.upload_id = p.upload_id
      order by u.created_at asc nulls first`,
   );
@@ -147,11 +182,13 @@ async function makeRoom(sub: string, id: string, need: number, budget: number): 
   const spare = [...own, ...rest];
   // Free nothing when even all of it would not be enough.
   if (used - spare.reduce((n, r) => n + num(r.n), 0) + need > budget) throw fullError(budget, false);
+  const freed: typeof spare = [];
   for (const r of spare) {
     if (used + need <= budget) break;
-    await freeSession(r.sub, r.upload_id);
+    freed.push(r);
     used -= num(r.n);
   }
+  await freeSessions(freed);
   if ((await stagingUsed(true)) + need > budget) throw fullError(budget, false);
 }
 
