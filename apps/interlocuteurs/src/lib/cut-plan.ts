@@ -52,6 +52,123 @@ export function piecesOf(cuts: number[], durationMs: number): Piece[] {
   return edges.slice(0, -1).map((startMs, index) => ({ index, startMs, endMs: edges[index + 1]! }));
 }
 
+const indexed = (pieces: { startMs: number; endMs: number }[]): Piece[] =>
+  pieces.map((p, index) => ({ index, startMs: p.startMs, endMs: p.endMs }));
+
+/** Boundaries of the kept pieces, including the edges of a hole left by a deleted piece. */
+export function cutsOf(pieces: Piece[], durationMs: number): number[] {
+  const times = new Set<number>();
+  for (const p of pieces) {
+    if (p.startMs > 0) times.add(p.startMs);
+    if (p.endMs < durationMs) times.add(p.endMs);
+  }
+  return [...times].sort((a, b) => a - b);
+}
+
+export function wholeFile(durationMs: number): Piece[] {
+  return durationMs > 0 ? [{ index: 0, startMs: 0, endMs: durationMs }] : [];
+}
+
+/** Why a cut cannot go at `ms` inside the kept pieces. */
+export function pieceCutRefusal(pieces: Piece[], ms: number, durationMs: number): string | null {
+  if (!Number.isFinite(ms)) return "Temps illisible.";
+  if (ms <= 0 || ms >= durationMs) return `Choisissez un temps entre 0:00 et ${formatTime(durationMs)}.`;
+  if (pieces.length >= MAX_PIECES) return `Maximum ${MAX_PIECES} morceaux.`;
+  const piece = pieces.find((p) => ms > p.startMs && ms < p.endMs);
+  if (!piece) return "Cet endroit n’appartient à aucun morceau.";
+  if (ms - piece.startMs < MIN_PIECE_MS || piece.endMs - ms < MIN_PIECE_MS) return "Trop près du début ou de la fin d’un morceau (0,5 s minimum).";
+  return null;
+}
+
+export function splitPieceAt(pieces: Piece[], ms: number, durationMs: number): { pieces: Piece[] } | { error: string } {
+  const why = pieceCutRefusal(pieces, ms, durationMs);
+  if (why) return { error: why };
+  const at = Math.round(ms);
+  const next: { startMs: number; endMs: number }[] = [];
+  for (const p of pieces) {
+    if (at > p.startMs && at < p.endMs) next.push({ startMs: p.startMs, endMs: at }, { startMs: at, endMs: p.endMs });
+    else next.push(p);
+  }
+  return { pieces: indexed(next) };
+}
+
+/** Why a range cannot become one piece, or null when it can. */
+export function rangeRefusal(startMs: number, endMs: number, durationMs: number): string | null {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return "Temps illisible.";
+  if (startMs < 0 || endMs > durationMs) return `Choisissez des temps entre 0:00 et ${formatTime(durationMs)}.`;
+  if (endMs <= startMs) return "Le début doit être avant la fin.";
+  if (endMs - startMs < MIN_PIECE_MS) return "Chaque morceau doit durer au moins 0,5 s.";
+  return null;
+}
+
+/**
+ * Keep one piece from `startMs` to `endMs`. Pieces outside stay; a piece the
+ * range crosses is trimmed, and a remainder shorter than 0,5 s is refused.
+ */
+export function cutRange(pieces: Piece[], startMs: number, endMs: number, durationMs: number): { pieces: Piece[] } | { error: string } {
+  const why = rangeRefusal(startMs, endMs, durationMs);
+  if (why) return { error: why };
+  const start = Math.round(startMs);
+  const end = Math.round(endMs);
+  if (end > durationMs) return { error: `Choisissez des temps entre 0:00 et ${formatTime(durationMs)}.` };
+  const next: { startMs: number; endMs: number }[] = [];
+  for (const p of pieces) {
+    if (p.endMs <= start || p.startMs >= end) {
+      next.push(p);
+      continue;
+    }
+    if (p.startMs < start) {
+      if (start - p.startMs < MIN_PIECE_MS) return { error: "Trop près du début ou de la fin d’un morceau (0,5 s minimum)." };
+      next.push({ startMs: p.startMs, endMs: start });
+    }
+    if (p.endMs > end) {
+      if (p.endMs - end < MIN_PIECE_MS) return { error: "Trop près du début ou de la fin d’un morceau (0,5 s minimum)." };
+      next.push({ startMs: end, endMs: p.endMs });
+    }
+  }
+  next.push({ startMs: start, endMs: end });
+  next.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  if (next.length > MAX_PIECES) return { error: `Maximum ${MAX_PIECES} morceaux.` };
+  return { pieces: indexed(next) };
+}
+
+export function dropPiece(pieces: Piece[], index: number): Piece[] {
+  return indexed(pieces.filter((_, i) => i !== index));
+}
+
+/** Move every piece edge that sits on `fromMs`. */
+export function movePieceCut(pieces: Piece[], fromMs: number, toMs: number, durationMs: number): Piece[] {
+  if (!Number.isFinite(toMs)) return pieces;
+  const touching = pieces.filter((p) => p.startMs === fromMs || p.endMs === fromMs);
+  if (!touching.length) return pieces;
+  let lo = 0;
+  let hi = durationMs;
+  for (const p of pieces) {
+    if (p.endMs === fromMs) lo = Math.max(lo, p.startMs + MIN_PIECE_MS);
+    if (p.startMs === fromMs) hi = Math.min(hi, p.endMs - MIN_PIECE_MS);
+  }
+  for (const p of pieces) {
+    if (p.startMs === fromMs || p.endMs === fromMs) continue;
+    if (p.endMs <= fromMs) lo = Math.max(lo, p.endMs);
+    if (p.startMs >= fromMs) hi = Math.min(hi, p.startMs);
+  }
+  const at = Math.round(Math.max(lo, Math.min(hi, toMs)));
+  if (at === fromMs || hi < lo) return pieces;
+  return indexed(pieces.map((p) => ({
+    startMs: p.startMs === fromMs ? at : p.startMs,
+    endMs: p.endMs === fromMs ? at : p.endMs,
+  })));
+}
+
+/** Join the two pieces that meet at `cutMs`. A cut beside a hole stays. */
+export function removePieceCut(pieces: Piece[], cutMs: number): Piece[] | null {
+  const left = pieces.findIndex((p) => p.endMs === cutMs);
+  const right = pieces.findIndex((p) => p.startMs === cutMs);
+  if (left < 0 || right < 0 || right !== left + 1) return null;
+  const next = pieces.filter((_, i) => i !== right).map((p, i) => (i === left ? { ...p, endMs: pieces[right]!.endMs } : p));
+  return indexed(next);
+}
+
 /** Why a cut cannot go at `ms`, or null when it can. `ignore` is the index of a cut being moved. */
 export function cutRefusal(cuts: number[], ms: number, durationMs: number, ignore = -1): string | null {
   if (!Number.isFinite(ms)) return "Temps illisible.";

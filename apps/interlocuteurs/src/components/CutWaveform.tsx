@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
-import { formatTime, tickStep } from "../lib/cut-plan";
+import { formatTime, tickStep, type Piece } from "../lib/cut-plan";
 
 export type View = { start: number; span: number };
 export type TapMode = "cut" | "seek";
@@ -11,6 +11,7 @@ type Props = {
   peaksPerSec: number;
   durationMs: number;
   cuts: number[];
+  pieces: Piece[];
   selected: number | null;
   timeMs: number;
   view: View;
@@ -102,7 +103,7 @@ export function CutWaveform(p: Props) {
     };
   }, []);
 
-  const { peaks, peaksPerSec, durationMs, cuts, selected, timeMs, view } = p;
+  const { peaks, peaksPerSec, durationMs, cuts, pieces, selected, timeMs, view } = p;
   const { w, h } = size;
   const zoomed = view.span < durationMs - 1;
 
@@ -114,13 +115,12 @@ export function CutWaveform(p: Props) {
     const mid = top + HANDLE + (h - top - HANDLE - 20) / 2;
     const amp = (h - top - HANDLE - 20) / 2;
 
-    // Alternate shading per piece.
-    const edges = [0, ...cuts, durationMs];
-    for (let i = 0; i < edges.length - 1; i++) {
-      const a = Math.max(0, x(edges[i]!));
-      const b = Math.min(w, x(edges[i + 1]!));
+    // Alternate shading per kept piece. A deleted piece leaves a hole.
+    for (const piece of pieces) {
+      const a = Math.max(0, x(piece.startMs));
+      const b = Math.min(w, x(piece.endMs));
       if (b <= a) continue;
-      g.fillStyle = i % 2 ? "rgba(125,184,138,0.10)" : "rgba(243,239,228,0.03)";
+      g.fillStyle = piece.index % 2 ? "rgba(125,184,138,0.10)" : "rgba(243,239,228,0.03)";
       g.fillRect(a, top, b - a, h - top);
     }
 
@@ -144,25 +144,27 @@ export function CutWaveform(p: Props) {
     }
 
     // Waveform.
-    let piece = 0;
+    let pieceAt = 0;
     for (let px = 0; px < w; px += 2) {
       const a = view.start + (px / w) * view.span;
       const b = a + (2 / w) * view.span;
-      while (piece < cuts.length && cuts[piece]! <= a) piece++;
+      while (pieceAt < pieces.length && pieces[pieceAt]!.endMs <= a) pieceAt++;
+      const piece = pieces[pieceAt];
+      const inside = piece !== undefined && a >= piece.startMs && a < piece.endMs;
       const v = Math.max(1, Math.min(1, peakIn(peaks, peaksPerSec, a, b) * gain.current) * amp);
-      g.fillStyle = piece % 2 ? "#8fc79b" : "#e3d6bb";
+      g.fillStyle = !inside ? "rgba(227,214,187,0.28)" : piece.index % 2 ? "#8fc79b" : "#e3d6bb";
       g.fillRect(px, mid - v, 1.6, v * 2);
     }
 
     // Piece numbers.
     g.font = "600 12px system-ui, sans-serif";
-    for (let i = 0; i < edges.length - 1; i++) {
-      const a = Math.max(0, x(edges[i]!));
-      const b = Math.min(w, x(edges[i + 1]!));
-      if (cuts.length && b - a > 34) {
+    for (const piece of pieces) {
+      const a = Math.max(0, x(piece.startMs));
+      const b = Math.min(w, x(piece.endMs));
+      if (pieces.length > 1 && b - a > 34) {
         g.fillStyle = "rgba(243,239,228,0.65)";
         g.textAlign = "center";
-        g.fillText(b - a > 90 ? `Morceau ${i + 1}` : String(i + 1), (a + b) / 2, h - 11);
+        g.fillText(b - a > 90 ? `Morceau ${piece.index + 1}` : String(piece.index + 1), (a + b) / 2, h - 11);
         g.textAlign = "left";
       }
     }
@@ -208,7 +210,7 @@ export function CutWaveform(p: Props) {
       g.lineTo(tx, AXIS - 2);
       g.fill();
     }
-  }, [w, h, peaks, peaksPerSec, durationMs, cuts, selected, timeMs, view]);
+  }, [w, h, peaks, peaksPerSec, durationMs, cuts, pieces, selected, timeMs, view]);
 
   useEffect(() => {
     if (!zoomed || !w || !mini.current) return;
@@ -330,7 +332,7 @@ export function CutWaveform(p: Props) {
         className={`cut-wave mode-${p.mode}`}
         tabIndex={0}
         role="application"
-        aria-label={`Forme d’onde, ${formatTime(durationMs)}, ${cuts.length} coupe${cuts.length > 1 ? "s" : ""}`}
+        aria-label={`Forme d’onde, ${formatTime(durationMs)}, ${pieces.length} morceau${pieces.length > 1 ? "x" : ""}`}
         data-testid="cut-wave"
         onPointerDown={down}
         onPointerMove={move}
