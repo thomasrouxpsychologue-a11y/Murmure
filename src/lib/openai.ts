@@ -34,7 +34,7 @@ export async function chatSummary(transcript: string): Promise<string> {
           content:
             "Tu résumes une note de journal en français. Une ou deux phrases courtes, ton neutre, sans titre.",
         },
-        { role: "user", content: transcript.slice(0, 6000) },
+        { role: "user", content: transcript },
       ],
     }),
   });
@@ -52,6 +52,7 @@ export async function chatSummary(transcript: string): Promise<string> {
 
 /**
  * Fill a structured compte-rendu Markdown from a French transcript / diarization.
+ * The caller keeps it within DIRECT_MAX_CHARS; longer texts go through long-report.ts.
  */
 export async function chatReportMarkdown(opts: {
   transcript: string;
@@ -69,7 +70,6 @@ export async function chatReportMarkdown(opts: {
   const sectionList = opts.sections.map((s, i) => `${i + 1}. ${s}`).join("\n");
   const hints = (opts.writingHints ?? []).map((h) => `- ${h}`);
   const maxTokens = opts.kind === "reunion" ? 8000 : 4000;
-  const transcriptBudget = opts.kind === "reunion" ? 20000 : 14000;
   const res = await fetch("https://api.openai.com/v1/chat/completions", {
     method: "POST",
     headers: {
@@ -111,7 +111,7 @@ export async function chatReportMarkdown(opts: {
             ...(opts.sessionDate ? [`Date de l’enregistrement : ${opts.sessionDate}`] : []),
             "",
             "Texte (diarisation / retranscription) :",
-            opts.transcript.slice(0, transcriptBudget),
+            opts.transcript,
           ].join("\n"),
         },
       ],
@@ -127,6 +127,90 @@ export async function chatReportMarkdown(opts: {
     choices?: { message?: { content?: string } }[];
   };
   return (data.choices?.[0]?.message?.content ?? "").trim();
+}
+
+export class ChatStepError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * One bounded chat call. The answer is streamed so that, at the deadline,
+ * what was written so far comes back marked `cut`.
+ */
+export async function chatStep(opts: {
+  system: string;
+  user: string;
+  maxTokens: number;
+  deadlineMs: number;
+}): Promise<{ text: string; cut: boolean }> {
+  const key = sanitizeApiKey(process.env.OPENAI_API_KEY);
+  if (!key) throw new Error("OPENAI_API_KEY missing");
+  const stop = new AbortController();
+  let late = false;
+  const timer = setTimeout(() => {
+    late = true;
+    stop.abort();
+  }, opts.deadlineMs);
+  let text = "";
+  let finish: string | null = null;
+  try {
+    const res = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      signal: stop.signal,
+      body: JSON.stringify({
+        model: "gpt-4o-mini",
+        temperature: 0.2,
+        max_tokens: opts.maxTokens,
+        stream: true,
+        messages: [
+          { role: "system", content: opts.system },
+          { role: "user", content: opts.user },
+        ],
+      }),
+    });
+    if (!res.ok || !res.body) {
+      const detail = await res.text().catch(() => "");
+      throw new ChatStepError(`Report step error ${res.status}: ${detail.slice(0, 200)}`, res.status);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const data = line.startsWith("data:") ? line.slice(5).trim() : "";
+        if (!data || data === "[DONE]") continue;
+        const event = JSON.parse(data) as {
+          error?: { message?: string };
+          choices?: { delta?: { content?: string | null }; finish_reason?: string | null }[];
+        };
+        if (event.error) throw new ChatStepError(`Report step error: ${(event.error.message ?? "").slice(0, 200)}`, 502);
+        const choice = event.choices?.[0];
+        text += choice?.delta?.content ?? "";
+        finish = choice?.finish_reason ?? finish;
+      }
+    }
+  } catch (err) {
+    if (!late) throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+  if (late && !finish) {
+    if (text.trim().length < 400) throw new ChatStepError("Report step timed out", 504);
+    return { text: text.trim(), cut: true };
+  }
+  if (!finish) throw new ChatStepError("Report step interrupted", 502);
+  return { text: text.trim(), cut: finish === "length" };
 }
 
 /**

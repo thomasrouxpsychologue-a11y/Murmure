@@ -17,8 +17,8 @@ export const BRIDGE_RETURN = "depuis=interlocuteurs";
 export const BRIDGE_ABANDON = "depuis=abandon";
 /** Longest fragment carried back; browsers accept at least 1 MiB. */
 export const BRIDGE_MAX_CHARS = 900_000;
-/** Longest transcript Murmure summarizes; the same limit as its /api/report. */
-export const BRIDGE_MAX_TEXT = 400_000;
+/** Longest transcript Murmure summarizes (over 8 h of speech); the same limit as its REPORT_MAX_CHARS. */
+export const BRIDGE_MAX_TEXT = 1_000_000;
 const MAX_PLAIN_BYTES = 12 * 1024 * 1024;
 
 export type BridgeSurface = "mobile" | "ipad" | "desktop";

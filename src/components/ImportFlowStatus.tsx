@@ -24,6 +24,7 @@ export type ImportPhase =
       fileName: string;
       planLabel: string;
       writing?: boolean;
+      failed?: boolean;
     }
   | { kind: "save"; fileName: string; planLabel: string }
   | { kind: "done"; fileName: string; planLabel?: string }
@@ -82,7 +83,7 @@ export function ImportFlowStatus({ phase, completedNotice }: Props) {
   if (phase.kind === "idle" && !completedNotice) return null;
 
   const tone =
-    phase.kind === "error"
+    phase.kind === "error" || (phase.kind === "docx" && phase.failed)
       ? "is-error"
       : phase.kind === "done"
         ? "is-done"
@@ -114,6 +115,10 @@ export function ImportFlowStatus({ phase, completedNotice }: Props) {
       detail = "Sélectionnez le modèle de compte rendu, puis lancez la rédaction.";
       break;
     case "docx":
+      if (phase.failed) {
+        headline = `4 — Rédaction « ${phase.planLabel} » interrompue`;
+        break;
+      }
       headline = phase.writing
         ? `4 — Rédaction « ${phase.planLabel} »…`
         : `4 — Affichage du document (« ${phase.planLabel} »)`;

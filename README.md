@@ -27,11 +27,32 @@ Application web (téléphone + ordinateur) pour **résumer** une diarisation **t
 - Persistance IndexedDB (v1 — pas de sync multi-appareil)
 - Export JSON local, export .docx / .md
 
+## Textes longs
+
+Murmure résume le texte entier, quelle que soit sa source, jusqu’à **1 000 000 caractères** (plus de 8 heures d’enregistrement dense). Au-delà, un message invite à découper le texte.
+
+Jusqu’à 14 000 caractères (20 000 pour une réunion), une seule requête `/api/report` rédige le compte rendu. Au-delà, le navigateur pilote des étapes courtes sur `/api/report/step` (`src/lib/long-report.ts`), six à la fois :
+
+1. le texte est découpé en parties de 16 000 caractères au plus, chacune résumée en notes ;
+2. si ces notes dépassent 48 000 caractères, elles sont condensées par groupes ;
+3. les sections du compte rendu sont rédigées en parallèle à partir des notes, puis assemblées.
+
+Chaque étape s’arrête au bout de 20 s et pèse bien moins de 512 Kio. L’avancement s’affiche, une étape en échec est réessayée, une partie trop lente est coupée en deux, et « Réessayer » reprend là où la rédaction s’est arrêtée tant que la page reste ouverte.
+
+Au-delà de 30 000 mots, les notes s’affichent par tranches pour rester fluides sur téléphone ; « Tout afficher » les déplie.
+
+Ordres de grandeur avec `gpt-4o-mini` (0,15 $ / 0,60 $ par million de jetons) :
+
+| Enregistrement | Texte | Durée | Coût |
+|---|---|---|---|
+| 1 h | ~55 000 caractères | 15 à 30 s | moins de 0,01 $ |
+| 8 h | ~450 000 à 700 000 caractères | 30 s à 1 min 30 | 0,03 à 0,05 $ |
+
 ## Depuis Interlocuteurs
 
 Les deux apps publiées ont des bases séparées et ne peuvent pas s’appeler de serveur à serveur. Le bouton ouvre brièvement `/murmure` sur Interlocuteurs dans le même onglet, qui revient avec la liste des fichiers de la même personne connectée. La réponse est chiffrée pour cet onglet et voyage dans le fragment de l’URL. Accès en lecture seule, sans nouvelle connexion ni lien public. Détails dans `apps/interlocuteurs/README.md`.
 
-La liste arrive par pages de 50 fichiers. Un fichier de plus de 400 000 caractères, la limite de rédaction de Murmure, est refusé avec un message qui invite à découper l’enregistrement. Si la réponse se perd en route, Murmure l’explique et propose de réessayer ; il ne repart jamais seul vers Interlocuteurs.
+La liste arrive par pages de 50 fichiers. Un fichier de plus de 1 000 000 caractères, la limite de rédaction de Murmure, est refusé avec un message qui invite à découper l’enregistrement. Si la réponse se perd en route, Murmure l’explique et propose de réessayer ; il ne repart jamais seul vers Interlocuteurs.
 
 La date du fichier, ou celle transmise par le handoff, est reprise dans le compte rendu. Un texte collé sans date garde « Non précisé dans le texte ».
 
@@ -50,7 +71,7 @@ npm run dev
 
 Ouvrir [http://127.0.0.1:3000](http://127.0.0.1:3000) → choisir Téléphone, iPad ou Ordinateur.
 
-Tests de la mise en forme et de l’échange avec Interlocuteurs : `npm test` (Node 22.18+).
+Tests de la mise en forme, des textes longs et de l’échange avec Interlocuteurs : `npm test` (Node 22.18+).
 
 Sans `OPENAI_API_KEY`, l’app fonctionne en mode démo (squelettes Markdown).
 

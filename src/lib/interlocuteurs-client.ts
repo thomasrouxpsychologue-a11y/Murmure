@@ -39,7 +39,7 @@ export type BridgeReturn =
 const ERRORS: Record<BridgeError, string> = {
   other_viewer: "Le compte connecté à Interlocuteurs n’est pas celui de Murmure. Utilisez le même compte dans les deux apps.",
   not_found: "Ce fichier n’est plus dans Interlocuteurs. Actualisez la liste.",
-  too_large: "Ce fichier est trop long pour Murmure, qui résume au plus 400 000 caractères. Découpez l’enregistrement dans Interlocuteurs, puis diarisez chaque morceau.",
+  too_large: "Ce fichier est trop long pour Murmure, qui résume au plus 1 000 000 caractères (plus de 8 heures d’enregistrement). Découpez l’enregistrement dans Interlocuteurs, puis diarisez chaque morceau.",
   unavailable: "Interlocuteurs est indisponible pour le moment. Réessayez.",
 };
 export const LOST_MESSAGE =
