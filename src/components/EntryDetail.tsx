@@ -28,9 +28,11 @@ import { markdownToPlainTranscript } from "../lib/text-ingest";
 import { DiarizationTimeline } from "./DiarizationTimeline";
 import { DocPreview } from "./DocPreview";
 import { EditableNotes } from "./NotesView";
+import { SessionPartsPanel } from "./SessionPartsPanel";
 import { ReportKindPicker } from "./ReportKindPicker";
 import { ReportProgress } from "./ReportProgress";
 import { SpeakerEditor } from "./SpeakerEditor";
+import { sourceForSplit, splitSessions } from "../lib/session-parts";
 
 type Props = {
   entry: DiaryEntry;
@@ -92,6 +94,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
   const [showNotes, setShowNotes] = useState(true);
   const [showRaw, setShowRaw] = useState(true);
   const [showDetails, setShowDetails] = useState(false);
+  const [selectedPart, setSelectedPart] = useState(0);
   const [editReport, setEditReport] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
@@ -256,15 +259,21 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     );
   }
 
+  const split = splitSessions(
+    sourceForSplit({ diarizationMd, transcript }),
+  );
+  const parts = split.multiple ? split.parts : null;
+  const activePart = parts?.[Math.min(selectedPart, parts.length - 1)] ?? null;
+
   const dateOfSession = () =>
     sessionDate({
-      markdown: diarizationMd,
-      transcript,
+      markdown: activePart?.text ?? diarizationMd,
+      transcript: activePart?.transcript ?? transcript,
       recordedAt: entry.recordedAt || entry.diarization?.createdAt,
     });
 
   async function generateReportMarkdown(force: boolean): Promise<string> {
-    const body = transcript.trim();
+    const body = (activePart?.transcript ?? transcript).trim();
     if (!body) throw new Error("Aucun texte brut pour la rédaction.");
 
     if (!force && reportMd.trim() && entry.reportKind === reportKind) {
@@ -273,7 +282,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
 
     const ask = {
       transcript: body,
-      title: title.trim() || entry.title,
+      title: activePart?.title || title.trim() || entry.title,
       createdAt: entry.createdAt,
       sessionDate: dateOfSession(),
       kind: reportKind,
@@ -425,7 +434,17 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
 
   const notesSection = (
     <div className="detail-notes">
-      {showNotes ? (
+      {showNotes && parts ? (
+        <SessionPartsPanel
+          parts={parts}
+          selected={Math.min(selectedPart, parts.length - 1)}
+          onSelect={(index) => {
+            setSelectedPart(index);
+            setReportMd("");
+          }}
+        />
+      ) : null}
+      {showNotes && !parts ? (
         <EditableNotes
           notes={source.notes}
           fallbackTitle={title.trim() || entry.title}

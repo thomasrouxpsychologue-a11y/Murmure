@@ -787,3 +787,113 @@ ol.doc-preview-ul {
   display: grid;
   gap: 0.6rem;
 }
+
+/* ---------- several sessions in one import ---------- */
+
+.session-parts {
+  display: grid;
+  gap: 1.1rem;
+  min-width: 0;
+}
+
+.session-parts-head {
+  display: grid;
+  gap: 0.45rem;
+  padding: 1rem 1.05rem 1.1rem;
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--line));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--amber) 12%, rgba(14, 26, 20, 0.7));
+}
+
+.session-parts-kicker {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: #f0c27a;
+}
+
+.session-parts-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(1.2rem, 3.4vw, 1.55rem);
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--sand-bright);
+}
+
+.session-parts-list {
+  display: grid;
+  gap: 1.15rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.session-part {
+  display: grid;
+  gap: 0.7rem;
+  min-width: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: calc(var(--radius) + 4px);
+  background: rgba(10, 18, 13, 0.35);
+}
+
+.session-part.is-selected {
+  border-color: color-mix(in srgb, var(--lichen) 70%, var(--line));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--lichen) 35%, transparent);
+}
+
+.session-part-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 1rem;
+}
+
+.session-part-index {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--sand-bright);
+}
+
+.session-part-index span {
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.session-part .notes {
+  box-shadow: none;
+}
+
+.session-source {
+  margin: 0;
+}
+
+.session-source summary {
+  cursor: pointer;
+  color: var(--sand);
+  font-weight: 600;
+}
+
+.session-source .field {
+  margin-top: 0.6rem;
+}
+
+.home.has-parts .pipeline-split {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (min-width: 960px) {
+  .home.has-parts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .shell:not(.shell-ipad) .home.has-parts .pipeline-split {
+    grid-template-columns: minmax(0, 1fr) 19rem;
+  }
+}
