@@ -109,6 +109,7 @@ export function DesktopLayout({ d, canImport, step, ipad = false }: Props) {
             <span className="desk-surface">{ipad ? "iPad" : "Ordinateur"}</span>
           </div>
           <div className="desk-links">
+            <Link href={ipad ? "/parametres?from=ipad" : "/parametres?from=desktop"}>Paramètres</Link>
             <Link href="/mobile">Version téléphone</Link>
             {ipad ? <Link href="/desktop">Version ordinateur</Link> : null}
             <a href={MURMURE_LIVE_URL} target="_blank" rel="noopener noreferrer">

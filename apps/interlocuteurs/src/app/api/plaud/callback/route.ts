@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { DiarizeError } from "../../../../lib/diarize-error";
 import { plaudAccount } from "../../../../lib/plaud-mcp";
-import { finishPlaudLogin, requestOrigin } from "../../../../lib/plaud-oauth";
+import { abandonPlaudLogin, finishPlaudLogin, pendingPlaudReturnPath, requestOrigin } from "../../../../lib/plaud-oauth";
 import { plaudViewer } from "../../../../lib/plaud-viewer";
 
 export const runtime = "nodejs";
@@ -19,10 +19,11 @@ export async function GET(request: Request) {
     return NextResponse.redirect(next, 302);
   };
   const denied = url.searchParams.get("error");
-  if (denied) return back("/mobile", "refuse");
   const code = url.searchParams.get("code") || "";
   const state = url.searchParams.get("state") || "";
-  if (!code || !state) return back("/mobile", "erreur", "Réponse Plaud incomplète.");
+  if (denied) return back(await abandonPlaudLogin(state), "refuse");
+  if (!code || !state) return back(await abandonPlaudLogin(state), "erreur", "Réponse Plaud incomplète.");
+  const returnPath = (await pendingPlaudReturnPath(state)) ?? "/mobile";
   try {
     const path = await finishPlaudLogin(viewer.sub, code, state);
     try {
@@ -33,6 +34,6 @@ export async function GET(request: Request) {
     return back(path, "ok");
   } catch (err) {
     const message = err instanceof DiarizeError ? err.message : "Connexion Plaud impossible.";
-    return back("/mobile", "erreur", message);
+    return back(returnPath, "erreur", message);
   }
 }

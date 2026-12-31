@@ -115,6 +115,9 @@ export function DiarizeApp({ surface }: Props) {
           <span className="nav-current">
             {isMobile ? "Téléphone" : "Ordinateur"}
           </span>
+          <Link href="/parametres?from=mobile" className="nav-switch">
+            Paramètres
+          </Link>
           <Link
             href={isMobile ? "/desktop" : "/mobile"}
             className="nav-switch"
