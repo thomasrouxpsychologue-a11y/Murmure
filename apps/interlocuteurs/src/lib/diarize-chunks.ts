@@ -42,7 +42,10 @@ import type { VoiceWindow } from "./turn-refinement";
 import { backoff, isDocumentHidden, isRetryableStatus, isTransientNetworkError, sleep, waitUntilVisible } from "./transient-network";
 
 export type DiarizeEngine = "precision" | "openai";
-export type GatewayParts = ClientChunkResult;
+export type GatewayParts = ClientChunkResult & {
+  /** Audio already staged from Plaud. The browser holds no file. */
+  remote?: { uploadId: string; chunkTotal: number; sliceBytes: number; size: number };
+};
 
 const STAGE_TIMEOUT_MS = 45_000;
 const RUN_TIMEOUT_MS = 50_000;
@@ -397,18 +400,20 @@ export async function diarizeServerMp3Parts(opts: Callbacks & {
   streamed?: boolean;
   uploadId?: string;
   resume?: ResumePoint;
+  /** Plaud: the server already holds the slices, or fetches the missing ones. */
+  remote?: { uploadId: string; chunkTotal: number; sliceBytes: number; size: number };
 }): Promise<{ result: DiarizationResult; markdown: string; method: string; precision: boolean; uploadId: string; uploadParts: number }> {
   const again = opts.resume;
   const createdAt = again?.job.createdAt ?? new Date().toISOString();
-  const uploadId = again?.job.uploadId ?? opts.uploadId ?? newImportId();
+  const uploadId = again?.job.uploadId ?? opts.remote?.uploadId ?? opts.uploadId ?? newImportId();
   const title = again?.job.title ?? opts.title;
   const options = opts.options ?? again?.job.options;
   const uploadName = again?.job.uploadName || opts.originalName || "audio.bin";
   const uploadMime = again?.job.uploadMime ?? opts.originalMime ?? "";
-  const total = again?.job.chunkTotal ?? opts.parts.length;
+  const total = again?.job.chunkTotal ?? opts.remote?.chunkTotal ?? opts.parts.length;
   if (!total) throw new Error("Aucun morceau audio à envoyer.");
-  const size = again?.job.size ?? opts.parts.reduce((n, p) => n + p.size, 0);
-  const sliceBytes = again?.job.sliceBytes ?? opts.parts[0]!.size;
+  const size = again?.job.size ?? opts.remote?.size ?? opts.parts.reduce((n, p) => n + p.size, 0);
+  const sliceBytes = again?.job.sliceBytes ?? opts.remote?.sliceBytes ?? opts.parts[0]!.size;
   const streamed = again?.job.streamed ?? Boolean(opts.streamed);
   const known = again?.state ?? null;
   const stop = new AbortController();
@@ -443,6 +448,11 @@ export async function diarizeServerMp3Parts(opts: Callbacks & {
   let uploadLanes = uploadParallel;
   const heavy = size > WHOLE_COPY_BYTES;
   const stage = async (i: number) => {
+    if (opts.remote) {
+      const { feedPlaudSlice } = await import("./plaud-client");
+      await feedPlaudSlice(opts.remote.uploadId, i, opts.signal);
+      return;
+    }
     const part = opts.parts[i];
     if (!part) throw new Error("Le fichier n’est plus disponible. Réimportez-le. [envoi · fichier absent]");
     return post({ ...base(), ...feeding, phase: "stage", chunkIndex: i, chunkTotal: total }, await loadSlice(part), STAGE_TIMEOUT_MS, progress, {
@@ -463,7 +473,7 @@ export async function diarizeServerMp3Parts(opts: Callbacks & {
 
   let keep = false;
   let spared = false;
-  let uploaded = Boolean(known?.uploaded);
+  let uploaded = Boolean(known?.uploaded) || Boolean(opts.remote && !streamed);
   try {
     throwIfStopped(opts.signal);
     if (opts.keepUntilSaved) {
@@ -793,7 +803,8 @@ export async function diarizePartsParallel(opts: Callbacks & {
         keepForRoom: opts.keepForRoom,
         signal: opts.signal,
         streamed: opts.gateway.streamed,
-        uploadId,
+        uploadId: opts.gateway.remote?.uploadId ?? uploadId,
+        remote: opts.gateway.remote,
         resume: opts.resume,
         options: opts.options,
         onRemaining: opts.onRemaining,
@@ -827,11 +838,12 @@ export async function prepareAndPropose(opts: {
   signal?: AbortSignal;
   onProgress?: (msg: string) => void;
 }): Promise<{ uploadId: string; speakerCount: number | null }> {
-  const uploadId = newImportId();
+  const remote = opts.gateway.remote;
+  const uploadId = remote?.uploadId ?? newImportId();
   const parts = opts.gateway.parts;
-  const total = parts.length;
+  const total = remote?.chunkTotal ?? parts.length;
   if (!total) throw new Error("Aucun morceau audio à envoyer.");
-  const size = parts.reduce((n, p) => n + p.size, 0);
+  const size = remote?.size ?? parts.reduce((n, p) => n + p.size, 0);
   const streamed = Boolean(opts.gateway.streamed);
   const uploadName = opts.gateway.uploadName || "audio.bin";
   const uploadMime = opts.gateway.uploadMime ?? "";
@@ -841,7 +853,7 @@ export async function prepareAndPropose(opts: {
     if (!opts.signal?.aborted) opts.onProgress?.(msg);
   };
   const base = () => ({ uploadId, engine: opts.engine, originalName: uploadName, originalMime: uploadMime });
-  const feeding: Record<string, number> = streamed ? { streamSize: size, streamSlice: parts[0]!.size } : {};
+  const feeding: Record<string, number> = streamed ? { streamSize: size, streamSlice: remote?.sliceBytes ?? parts[0]!.size } : {};
   const lanes = () => (isAppleWebKit() ? UPLOAD_PARALLEL_WEBKIT : UPLOAD_PARALLEL);
   const heavy = size > WHOLE_COPY_BYTES;
   rememberImport({
@@ -853,21 +865,28 @@ export async function prepareAndPropose(opts: {
     uploadName,
     uploadMime,
     chunkTotal: total,
-    sliceBytes: parts[0]!.size,
+    sliceBytes: remote?.sliceBytes ?? parts[0]!.size,
     size,
     streamed,
-    fingerprint: await fingerprintOf(parts),
+    fingerprint: remote ? `plaud:${uploadId}` : await fingerprintOf(parts),
     at: Date.now(),
   });
   const stage = async (i: number) => {
     throwIfStopped(opts.signal);
+    if (remote) {
+      const { feedPlaudSlice } = await import("./plaud-client");
+      await feedPlaudSlice(remote.uploadId, i, opts.signal);
+      return;
+    }
     await post({ ...base(), ...feeding, phase: "stage", chunkIndex: i, chunkTotal: total }, await loadSlice(parts[i]!), STAGE_TIMEOUT_MS, progress, { ...retry, long: heavy });
   };
   try {
     throwIfStopped(opts.signal);
-    if (total > 1) {
+    if (remote) {
+      progress(streamed ? "Préparation de l’enregistrement Plaud…" : "Enregistrement Plaud déjà reçu…");
+    } else if (total > 1) {
       progress(`Envoi audio 0/${total}…`);
-      if (parts[0]) await stage(0);
+      if (parts[0] || remote) await stage(0);
       const rest = Array.from({ length: total - 1 }, (_, i) => i + 1);
       let sent = 1;
       const stop = new AbortController();
@@ -883,7 +902,7 @@ export async function prepareAndPropose(opts: {
     const opening = (): Record<string, number> => (heavy && waits < MAX_OPEN_WAITS ? { wait: 1 } : {});
     const run = (step?: number, audio: File | null = null) =>
       post({ ...base(), ...feeding, phase: "run", chunkIndex: 0, chunkTotal: total, ...(step != null ? { prepareStep: step } : {}), ...opening() }, audio, RUN_TIMEOUT_MS, progress, { maxAttempts: 8, ...retry });
-    let prepared = await run(undefined, total === 1 ? await loadSlice(parts[0]!) : null);
+    let prepared = await run(undefined, !remote && total === 1 ? await loadSlice(parts[0]!) : null);
     while (prepared.wait && !prepared.prepared) {
       waits++;
       progress("Ouverture du fichier sur le serveur…");
@@ -896,7 +915,8 @@ export async function prepareAndPropose(opts: {
       if (prepared.need != null) {
         if (prepared.need === fed && !prepared.whole) break;
         fed = prepared.need;
-        const end = prepared.whole ? total : prepared.need + Math.max(1, Math.floor(STREAM_AHEAD_BYTES / parts[0]!.size));
+        const slice = remote?.sliceBytes ?? parts[0]!.size;
+        const end = prepared.whole ? total : prepared.need + Math.max(1, Math.floor(STREAM_AHEAD_BYTES / slice));
         for (let i = prepared.need; i < Math.min(total, end); i++) await stage(i);
         prepared = await run(step);
         continue;

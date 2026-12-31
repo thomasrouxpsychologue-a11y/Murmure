@@ -2,6 +2,8 @@
 
 **Diarisation seule** : import **Plaud** (MP3/WAV/…) → narration texte. Pas de résumé ici — utilisez **Murmure**. Pas d’enregistrement micro.
 
+Sur `/mobile`, `/ipad` et `/desktop`, **Connecter Plaud** ouvre la connexion officielle Plaud. L’app liste ensuite les enregistrements du compte ; Thomas coche ceux à traiter. Rien n’est importé tant que la sélection n’est pas validée. L’import manuel d’un fichier reste en place. La synchronisation cloud Plaud doit être active. Aucun secret Plaud n’est demandé : la connexion se fait avec le compte Plaud.
+
 ## Surfaces
 
 | URL | Moteur | Usage |
@@ -104,7 +106,7 @@
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-31d`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-31f`).
 
 | Secret | Rôle |
 |--------|------|

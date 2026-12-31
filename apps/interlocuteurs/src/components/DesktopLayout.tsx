@@ -11,6 +11,7 @@ import { DiarizationHistory } from "./DiarizationHistory";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
 import { ImportQueuePanel } from "./ImportQueuePanel";
 import { PausedImports } from "./PausedImports";
+import { PlaudCloudPanel } from "./PlaudCloudPanel";
 import "./desktop.css";
 import "./ipad.css";
 
@@ -178,6 +179,11 @@ export function DesktopLayout({ d, canImport, step, ipad = false }: Props) {
                         : "Glissez-déposez un ou plusieurs exports Plaud Note Pro : WAV, MP3, M4A, ALAC, FLAC… Les fichiers .wave ou sans extension sont reconnus automatiquement."}
                     </p>
                   </div>
+                  <PlaudCloudPanel
+                    surface={ipad ? "ipad" : "desktop"}
+                    disabled={pickerOff}
+                    onProcess={(files) => void d.importPlaudFiles(files)}
+                  />
                   <label className={`solid-btn file-picker-label${pickerOff ? " is-disabled" : ""}`} aria-disabled={pickerOff}>
                     {d.apiStatus == null
                       ? "Vérification…"
