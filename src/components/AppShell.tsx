@@ -9,9 +9,15 @@ import { JournalList } from "./JournalList";
 import { EntryDetail } from "./EntryDetail";
 import { DocPreview } from "./DocPreview";
 import { EditableNotes } from "./NotesView";
+import { SessionCutBar } from "./SessionCutBar";
 import { SessionPartsPanel } from "./SessionPartsPanel";
 import { resolveNotes } from "../lib/notes-format";
 import {
+  autoCutLines,
+  insertCutLine,
+  normalizeSessionSource,
+  partsFromCutLines,
+  removeCutLine,
   sourceForSplit,
   splitSessions,
   type SessionPart,
@@ -75,7 +81,18 @@ type Draft = {
   selectedPart?: number;
   savedParts?: boolean[];
   treatAsSingle?: boolean;
+  cutLines?: number[];
+  cutsCustomized?: boolean;
 };
+
+function draftSource(draft: Draft): string {
+  return sourceForSplit({ diarizationMd: draft.diarizationMd, transcript: draft.transcript });
+}
+
+function draftLineCount(draft: Draft): number {
+  const text = normalizeSessionSource(draftSource(draft));
+  return text ? text.split("\n").length : 0;
+}
 
 function multiParts(draft: Draft | null): SessionPart[] | null {
   if (!draft?.parts || draft.treatAsSingle || draft.parts.length < 2) return null;
@@ -89,20 +106,60 @@ function selectedSession(draft: Draft): SessionPart | null {
 }
 
 function applySplit(draft: Draft): Draft {
-  const split = splitSessions(
-    sourceForSplit({ diarizationMd: draft.diarizationMd, transcript: draft.transcript }),
-  );
+  const src = draftSource(draft);
+  if (draft.cutsCustomized) {
+    const parts = partsFromCutLines(src, draft.cutLines ?? []);
+    const cutLines = (draft.cutLines ?? []).filter((n) => n > 0 && n < draftLineCount(draft));
+    if (parts.length < 2) {
+      return {
+        ...draft,
+        parts: undefined,
+        selectedPart: 0,
+        savedParts: undefined,
+        treatAsSingle: false,
+        cutLines,
+        cutsCustomized: true,
+      };
+    }
+    return {
+      ...draft,
+      parts,
+      cutLines,
+      cutsCustomized: true,
+      selectedPart: Math.min(draft.selectedPart ?? 0, parts.length - 1),
+      savedParts: parts.map((_, i) => Boolean(draft.savedParts?.[i])),
+      treatAsSingle: false,
+      title: parts[0]?.title || draft.title,
+    };
+  }
+  const split = splitSessions(src);
   if (!split.multiple) {
-    return { ...draft, parts: undefined, selectedPart: 0, savedParts: undefined, treatAsSingle: false };
+    return {
+      ...draft,
+      parts: undefined,
+      selectedPart: 0,
+      savedParts: undefined,
+      treatAsSingle: false,
+      cutLines: [],
+      cutsCustomized: false,
+    };
   }
   return {
     ...draft,
     parts: split.parts,
+    cutLines: split.cuts,
+    cutsCustomized: false,
     selectedPart: Math.min(draft.selectedPart ?? 0, split.parts.length - 1),
     savedParts: split.parts.map((_, i) => Boolean(draft.savedParts?.[i])),
     treatAsSingle: draft.treatAsSingle ?? false,
     title: split.parts[0]?.title || draft.title,
   };
+}
+
+function currentCutLines(draft: Draft): number[] {
+  if (draft.cutsCustomized) return draft.cutLines ?? [];
+  if (draft.treatAsSingle) return [];
+  return draft.cutLines ?? [];
 }
 
 function newId(): string {
@@ -347,11 +404,65 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
           diarizationMd: value,
           transcript: markdownToPlainTranscript(value),
           treatAsSingle: false,
+          cutsCustomized: false,
+          cutLines: [],
         }),
       );
     } else {
-      setDraft(applySplit({ ...draft, transcript: value, treatAsSingle: false }));
+      setDraft(
+        applySplit({
+          ...draft,
+          transcript: value,
+          treatAsSingle: false,
+          cutsCustomized: false,
+          cutLines: [],
+        }),
+      );
     }
+  }
+
+  function placeCut(line: number) {
+    if (!draft) return;
+    const next = insertCutLine(currentCutLines(draft), line, draftLineCount(draft));
+    if (!next) return;
+    setDraft(
+      applySplit({
+        ...draft,
+        cutLines: next,
+        cutsCustomized: true,
+        treatAsSingle: false,
+        savedParts: undefined,
+        reportMd: undefined,
+      }),
+    );
+  }
+
+  function dropCut(line: number) {
+    if (!draft) return;
+    setDraft(
+      applySplit({
+        ...draft,
+        cutLines: removeCutLine(currentCutLines(draft), line),
+        cutsCustomized: true,
+        treatAsSingle: false,
+        savedParts: undefined,
+        reportMd: undefined,
+      }),
+    );
+  }
+
+  function restoreAutoCuts() {
+    if (!draft) return;
+    setDraft(
+      applySplit({
+        ...draft,
+        cutsCustomized: false,
+        treatAsSingle: false,
+        cutLines: autoCutLines(draftSource(draft)),
+        savedParts: undefined,
+        reportMd: undefined,
+      }),
+    );
   }
 
   /** Step 1 → 2 : text diarization ready → plan choice. */
@@ -486,9 +597,12 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
   }
 
   /** Step 3 → 4 : plan chosen, ChatGPT writes, show docx preview. */
-  async function runPlanAndShowDocx() {
+  async function runPlanAndShowDocx(partIndex?: number) {
     if (!draft?.transcript.trim()) return;
-    const slice = writingSlice(draft);
+    const current =
+      partIndex == null ? draft : { ...draft, selectedPart: partIndex, reportMd: undefined };
+    if (partIndex != null) setDraft(current);
+    const slice = writingSlice(current);
     if (!slice.transcript.trim()) return;
     const tpl = getReportTemplate(reportKind);
     setWriteBusy(true);
@@ -499,7 +613,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
       writing: true,
     });
     announceStepDone(
-      selectedSession(draft)
+      selectedSession(current)
         ? `Étape terminée : plan « ${tpl.shortLabel} » choisi pour « ${slice.title} ».`
         : `Étape terminée : plan « ${tpl.shortLabel} » choisi.`,
     );
@@ -520,7 +634,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
           onProgress: setWriteProgress,
           signal: stop.signal,
         });
-        setDraft({ ...draft, reportKind, reportMd: rData.markdown });
+        setDraft({ ...current, reportKind, reportMd: rData.markdown });
         setImportPhase({ kind: "docx", fileName: draft.fileName, planLabel: tpl.shortLabel, writing: false });
         announceStepDone("Étape terminée : document prêt — affichez / relisez.");
       } catch (err) {
@@ -591,10 +705,10 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
       });
     }
 
-    setDraft({ ...draft, reportKind, reportMd: markdown });
+    setDraft({ ...current, reportKind, reportMd: markdown });
     setImportPhase({
       kind: "docx",
-      fileName: draft.fileName,
+      fileName: current.fileName,
       planLabel: tpl.shortLabel,
       writing: false,
     });
@@ -891,20 +1005,42 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
               >
                 <div className="pipeline-main">
                   <p className="pipeline-step-label">2 — Texte (intégral)</p>
+                  <SessionCutBar
+                    source={draftSource(draft)}
+                    cutLines={currentCutLines(draft)}
+                    autoCuts={Boolean(draft.parts && draft.parts.length > 1 && !draft.cutsCustomized)}
+                    customized={Boolean(draft.cutsCustomized)}
+                    onCutAt={placeCut}
+                    onRemoveCut={dropCut}
+                    onRestoreAuto={restoreAutoCuts}
+                  />
                   {partsNow ? (
                     <>
                       <SessionPartsPanel
                         parts={partsNow}
                         selected={draft.selectedPart ?? 0}
                         saved={draft.savedParts}
+                        autoDetected={!draft.cutsCustomized}
+                        summarizeBusy={writeBusy}
                         onSelect={(index) => {
                           const hint = partsNow[index]?.kindHint;
                           setDraft({ ...draft, selectedPart: index, reportMd: undefined });
                           if (hint) setReportKind(hint);
                         }}
                         onTreatAsSingle={() =>
-                          setDraft({ ...draft, treatAsSingle: true, selectedPart: 0 })
+                          setDraft(
+                            applySplit({
+                              ...draft,
+                              treatAsSingle: true,
+                              selectedPart: 0,
+                              cutLines: [],
+                              cutsCustomized: true,
+                            }),
+                          )
                         }
+                        onSummarize={(index) => {
+                          void runPlanAndShowDocx(index);
+                        }}
                       />
                       <details className="session-source">
                         <summary>Modifier le texte importé</summary>
@@ -1134,6 +1270,12 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                   entry={active}
                   onSave={patchActive}
                   onDelete={removeActive}
+                  onCreated={(id) => {
+                    void refresh().then(() => {
+                      setActiveId(id);
+                      setView("detail");
+                    });
+                  }}
                   onBack={() => {
                     setActiveId(null);
                     setView("journal");

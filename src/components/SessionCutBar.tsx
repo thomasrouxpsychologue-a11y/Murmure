@@ -1,0 +1,207 @@
+"use client";
+
+import { useMemo, useState } from "react";
+import {
+  findCutByClock,
+  findCutByPassage,
+  listNarrationPoints,
+  type NarrationPoint,
+} from "../lib/session-parts";
+
+type Props = {
+  source: string;
+  cutLines: number[];
+  autoCuts: boolean;
+  customized: boolean;
+  onCutAt: (line: number) => void;
+  onRemoveCut: (line: number) => void;
+  onRestoreAuto?: () => void;
+};
+
+const PAGE = 24;
+
+function pointLabel(point: NarrationPoint): string {
+  const who = point.speaker ? point.speaker : "Passage";
+  const time = point.time ? `${point.time} · ` : "";
+  return `${time}${who} — ${point.preview}`;
+}
+
+/** Cut a diarization by clock, by a narration passage, or by a point in the text. */
+export function SessionCutBar({
+  source,
+  cutLines,
+  autoCuts,
+  customized,
+  onCutAt,
+  onRemoveCut,
+  onRestoreAuto,
+}: Props) {
+  const [clock, setClock] = useState("");
+  const [passage, setPassage] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [showPoints, setShowPoints] = useState(false);
+  const [shown, setShown] = useState(PAGE);
+  const points = useMemo(() => listNarrationPoints(source), [source]);
+  const lineCount = source.replace(/\r\n?/g, "\n").split("\n").length;
+
+  function applyLookup(result: ReturnType<typeof findCutByClock>) {
+    if (!result.ok) {
+      setNotice(null);
+      setError(result.error);
+      return;
+    }
+    if (cutLines.includes(result.line)) {
+      setNotice(null);
+      setError("Une coupe existe déjà à cet endroit.");
+      return;
+    }
+    setError(null);
+    setNotice(
+      result.matches > 1
+        ? `Coupe placée. ${result.matches} passages correspondaient : le premier a été retenu.`
+        : "Coupe placée. Chaque partie garde ses notes et son résumé.",
+    );
+    onCutAt(result.line);
+  }
+
+  return (
+    <section className="session-cut" aria-label="Couper la diarisation">
+      <p className="session-cut-kicker">Couper la diarisation</p>
+      <h2 className="session-cut-title">Autant de parties et de résumés que vous voulez</h2>
+      <p className="pipeline-note">
+        Coupez à un horodatage, à un passage de la narration, ou à un point du texte.
+        Les coupes automatiques restent modifiables.
+      </p>
+
+      <div className="session-cut-fields">
+        <label className="field">
+          <span>Horodatage</span>
+          <input
+            data-testid="session-cut-time"
+            inputMode="numeric"
+            autoComplete="off"
+            placeholder="12:30 ou 1:05:00"
+            value={clock}
+            onChange={(e) => setClock(e.target.value)}
+          />
+        </label>
+        <button
+          type="button"
+          className="solid-btn"
+          data-testid="session-cut-time-go"
+          onClick={() => applyLookup(findCutByClock(source, clock))}
+        >
+          Couper à cet instant
+        </button>
+      </div>
+
+      <div className="session-cut-fields">
+        <label className="field">
+          <span>Passage de la narration</span>
+          <input
+            data-testid="session-cut-passage"
+            autoComplete="off"
+            placeholder="Quelques mots du passage"
+            value={passage}
+            onChange={(e) => setPassage(e.target.value)}
+          />
+        </label>
+        <button
+          type="button"
+          className="solid-btn"
+          data-testid="session-cut-passage-go"
+          onClick={() => applyLookup(findCutByPassage(source, passage))}
+        >
+          Couper à ce passage
+        </button>
+      </div>
+
+      <button
+        type="button"
+        className="ghost-btn"
+        aria-expanded={showPoints}
+        onClick={() => setShowPoints((v) => !v)}
+      >
+        {showPoints ? "Masquer les points du texte" : "Choisir un point dans le texte"}
+      </button>
+
+      {showPoints ? (
+        <ol className="session-cut-points">
+          {points.slice(0, shown).map((point) => {
+            const already = cutLines.includes(point.line);
+            const tooSoon = point.line <= 0 || point.line >= lineCount;
+            return (
+              <li key={point.line}>
+                <p>{pointLabel(point)}</p>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  data-testid={`session-cut-point-${point.line}`}
+                  disabled={already || tooSoon}
+                  onClick={() => {
+                    setError(null);
+                    setNotice("Coupe placée. Chaque partie garde ses notes et son résumé.");
+                    onCutAt(point.line);
+                  }}
+                >
+                  {already ? "Déjà coupé ici" : "Couper ici"}
+                </button>
+              </li>
+            );
+          })}
+          {points.length > shown ? (
+            <li>
+              <button type="button" className="ghost-btn" onClick={() => setShown((n) => n + PAGE)}>
+                Afficher d’autres points
+              </button>
+            </li>
+          ) : null}
+          {!points.length ? (
+            <li>
+              <p className="pipeline-note">Aucun tour de parole distinct. Coupez à un passage.</p>
+            </li>
+          ) : null}
+        </ol>
+      ) : null}
+
+      {cutLines.length ? (
+        <ul className="session-cut-marks" aria-label="Coupes en place">
+          {cutLines.map((line, i) => (
+            <li key={line}>
+              <span>
+                Coupe {i + 1}
+                {autoCuts && !customized ? " · automatique" : " · à la main"}
+              </span>
+              <button
+                type="button"
+                className="ghost-btn"
+                data-testid={`session-cut-remove-${line}`}
+                onClick={() => onRemoveCut(line)}
+              >
+                Retirer cette coupe
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+
+      {customized && onRestoreAuto ? (
+        <button type="button" className="ghost-btn" onClick={onRestoreAuto}>
+          Rétablir les coupes automatiques
+        </button>
+      ) : null}
+
+      {error ? (
+        <p className="form-error" role="alert">
+          {error}
+        </p>
+      ) : null}
+      {notice ? (
+        <p className="status-line" role="status">
+          {notice}
+        </p>
+      ) : null}
+    </section>
+  );
+}

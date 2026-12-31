@@ -1,0 +1,96 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  findCutByClock,
+  findCutByPassage,
+  insertCutLine,
+  listNarrationPoints,
+  partsFromCutLines,
+  removeCutLine,
+  splitSessions,
+} from "../src/lib/session-parts.ts";
+
+const ONE = `# Séance du matin
+
+## Diarisation
+
+### Camille
+[00:00]
+Bonjour, comment s’est passée la semaine ?
+
+### Patient
+[04:10]
+J’ai beaucoup pensé au travail, et à la dispute de mardi.
+
+### Camille
+[12:30]
+On peut reprendre cette dispute, et ce qui s’est passé ensuite.
+
+### Patient
+[18:05]
+Le soir, j’étais plus calme. Le sommeil a été meilleur.
+`;
+
+test("une coupe manuelle à un passage donne deux parties", () => {
+  const found = findCutByPassage(ONE, "On peut reprendre cette dispute");
+  assert.equal(found.ok, true);
+  if (!found.ok) return;
+  const parts = partsFromCutLines(ONE, [found.line]);
+  assert.equal(parts.length, 2);
+  assert.match(parts[0].transcript, /dispute de mardi/);
+  assert.doesNotMatch(parts[0].transcript, /On peut reprendre/);
+  assert.match(parts[1].transcript, /On peut reprendre/);
+  assert.match(parts[1].text, /sommeil/);
+});
+
+test("une coupe à un horodatage vise le tour de cet instant", () => {
+  const found = findCutByClock(ONE, "12:30");
+  assert.equal(found.ok, true);
+  if (!found.ok) return;
+  const parts = partsFromCutLines(ONE, [found.line]);
+  assert.equal(parts.length, 2);
+  assert.match(parts[1].text, /12:30/);
+  assert.doesNotMatch(parts[0].text, /12:30/);
+});
+
+test("plusieurs coupes manuelles donnent autant de parties", () => {
+  const a = findCutByPassage(ONE, "dispute de mardi");
+  const b = findCutByClock(ONE, "18:05");
+  assert.equal(a.ok && b.ok, true);
+  if (!a.ok || !b.ok) return;
+  let cuts = insertCutLine([], a.line, ONE.split("\n").length);
+  cuts = insertCutLine(cuts ?? [], b.line, ONE.split("\n").length);
+  assert.ok(cuts && cuts.length === 2);
+  const parts = partsFromCutLines(ONE, cuts);
+  assert.equal(parts.length, 3);
+});
+
+test("retirer une coupe automatique recolle les parties", () => {
+  const two = `${ONE}\n# Séance suivante\n\n## Diarisation\n\n### Camille\n\nOn reprend aujourd’hui sur le sommeil.\n\n### Patient\n\nLes nuits sont plus calmes depuis jeudi.\n`;
+  const split = splitSessions(two);
+  assert.equal(split.multiple, true);
+  assert.ok(split.cuts.length >= 1);
+  const kept = removeCutLine(split.cuts, split.cuts[0]);
+  const parts = partsFromCutLines(two, kept);
+  assert.equal(parts.length, kept.length + 1);
+});
+
+test("les points du texte suivent les tours de parole", () => {
+  const points = listNarrationPoints(ONE);
+  assert.ok(points.length >= 3);
+  assert.ok(points.some((p) => p.time === "12:30" && p.speaker === "Camille"));
+  const clock = findCutByClock(ONE, "12:30");
+  assert.equal(clock.ok, true);
+  if (clock.ok) {
+    const parts = partsFromCutLines(ONE, [clock.line]);
+    assert.match(parts[1].text, /^### Camille/m);
+  }
+});
+
+test("sans horodatage, la coupe au temps l’explique", () => {
+  const plain = `### Alice\n\nPremier point assez long pour tenir un tour de parole ici.\n\n### Bruno\n\nDeuxième point, toujours dans le même fil de discussion.\n`;
+  const found = findCutByClock(plain, "12:30");
+  assert.equal(found.ok, false);
+  if (found.ok) return;
+  assert.match(found.error, /Aucun horodatage/);
+});

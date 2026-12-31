@@ -10,6 +10,9 @@ type Props = {
   saved?: boolean[];
   onSelect: (index: number) => void;
   onTreatAsSingle?: () => void;
+  onSummarize?: (index: number) => void;
+  summarizeBusy?: boolean;
+  autoDetected?: boolean;
 };
 
 function kindLabel(part: SessionPart): string {
@@ -26,12 +29,17 @@ export function SessionPartsPanel({
   saved,
   onSelect,
   onTreatAsSingle,
+  onSummarize,
+  summarizeBusy,
+  autoDetected,
 }: Props) {
   const n = parts.length;
   return (
-    <section className="session-parts" aria-label="Parties détectées">
+    <section className="session-parts" aria-label="Parties de la diarisation">
       <header className="session-parts-head">
-        <p className="session-parts-kicker">Plusieurs séances détectées</p>
+        <p className="session-parts-kicker">
+          {autoDetected ? "Plusieurs séances détectées" : "Diarisation coupée"}
+        </p>
         <h2 className="session-parts-title">
           {n} parties distinctes — notes, locuteurs et compte rendu séparés
         </h2>
@@ -62,13 +70,26 @@ export function SessionPartsPanel({
                     <span> · {kindLabel(part)}</span>
                     {done ? <span> · enregistrée</span> : null}
                   </p>
-                  <button
-                    type="button"
-                    className={active ? "solid-btn" : "ghost-btn"}
-                    onClick={() => onSelect(i)}
-                  >
-                    {active ? "Partie choisie" : "Choisir cette partie"}
-                  </button>
+                  <div className="session-part-actions">
+                    <button
+                      type="button"
+                      className={active ? "solid-btn" : "ghost-btn"}
+                      onClick={() => onSelect(i)}
+                    >
+                      {active ? "Partie choisie" : "Choisir cette partie"}
+                    </button>
+                    {onSummarize ? (
+                      <button
+                        type="button"
+                        className="solid-btn"
+                        data-testid={`session-part-summarize-${i}`}
+                        disabled={summarizeBusy}
+                        onClick={() => onSummarize(i)}
+                      >
+                        {summarizeBusy && active ? "Rédaction…" : "Rédiger le résumé"}
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
                 <NotesView
                   notes={notes}

@@ -643,6 +643,13 @@ ol.doc-preview-ul {
   gap: 0.6rem;
 }
 
+.shell-ipad .session-cut .solid-btn,
+.shell-ipad .session-cut .ghost-btn,
+.shell-ipad .session-part-actions .solid-btn,
+.shell-ipad .session-part-actions .ghost-btn {
+  min-height: 48px;
+}
+
 /* Portrait, also on 13-inch iPads: one column. */
 @media (orientation: portrait) {
   .shell-ipad .home,
@@ -852,6 +859,90 @@ ol.doc-preview-ul {
   align-items: center;
   justify-content: space-between;
   gap: 0.6rem 1rem;
+}
+
+.session-part-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+}
+
+.session-cut {
+  display: grid;
+  gap: 0.7rem;
+  min-width: 0;
+  padding: 1rem 1.05rem 1.1rem;
+  border: 1px solid color-mix(in srgb, var(--lichen) 40%, var(--line));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--lichen) 10%, rgba(14, 26, 20, 0.7));
+}
+
+.session-cut-kicker {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--lichen);
+}
+
+.session-cut-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(1.15rem, 3.2vw, 1.45rem);
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--sand-bright);
+}
+
+.session-cut-fields {
+  display: grid;
+  gap: 0.55rem;
+}
+
+.session-cut-fields .field {
+  margin: 0;
+}
+
+.session-cut-fields input {
+  width: 100%;
+  min-height: 48px;
+  font-size: 16px;
+}
+
+.session-cut-points,
+.session-cut-marks {
+  display: grid;
+  gap: 0.55rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.session-cut-points li,
+.session-cut-marks li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.8rem;
+  padding: 0.55rem 0.15rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.session-cut-points p,
+.session-cut-marks span {
+  margin: 0;
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 640px) {
+  .session-cut-fields {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: end;
+  }
 }
 
 .session-part-index {

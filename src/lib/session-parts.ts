@@ -33,7 +33,21 @@ export type SessionPart = {
 export type SessionSplit = {
   parts: SessionPart[];
   multiple: boolean;
+  /** Line indexes where each following part begins (never 0). */
+  cuts: number[];
 };
+
+export type NarrationPoint = {
+  line: number;
+  time: string | null;
+  seconds: number | null;
+  speaker: string | null;
+  preview: string;
+};
+
+export type CutLookup =
+  | { ok: true; line: number; matches: number }
+  | { ok: false; error: string };
 
 const MIN_WORDS = 18;
 const MIN_TURNS = 2;
@@ -433,19 +447,268 @@ function findCuts(src: string): number[] {
   return kept;
 }
 
+export function normalizeSessionSource(src: string): string {
+  return src.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").trim();
+}
+
+export function autoCutLines(src: string): number[] {
+  const text = normalizeSessionSource(src);
+  if (!text) return [];
+  return splitSessions(text).cuts;
+}
+
+function uniqueCuts(cuts: number[], lineCount: number): number[] {
+  return [...new Set(cuts.filter((n) => Number.isInteger(n) && n > 0 && n < lineCount))].sort(
+    (a, b) => a - b,
+  );
+}
+
+/** Split at the given line cuts. Manual cuts keep short slices; the source stays intact. */
+export function partsFromCutLines(src: string, cutLines: number[]): SessionPart[] {
+  const text = normalizeSessionSource(src);
+  if (!text) return [partOf("", 0)];
+  const lines = text.split("\n");
+  const cuts = uniqueCuts(cutLines, lines.length);
+  if (!cuts.length) return [partOf(text, 0)];
+  const bounds = [0, ...cuts, lines.length];
+  const parts: SessionPart[] = [];
+  for (let i = 0; i < bounds.length - 1; i++) {
+    const slice = lines.slice(bounds[i], bounds[i + 1]).join("\n").trim();
+    if (!slice) continue;
+    parts.push(partOf(slice, parts.length));
+  }
+  return parts.length ? parts.map((p, i) => ({ ...p, index: i })) : [partOf(text, 0)];
+}
+
+export function insertCutLine(cuts: number[], line: number, lineCount: number): number[] | null {
+  if (!Number.isInteger(line) || line <= 0 || line >= lineCount) return null;
+  if (cuts.includes(line)) return null;
+  return uniqueCuts([...cuts, line], lineCount);
+}
+
+export function removeCutLine(cuts: number[], line: number): number[] {
+  return cuts.filter((n) => n !== line);
+}
+
+export function parseClockInput(raw: string): number | null {
+  const t = raw.trim().toLowerCase().replace(/h/g, ":").replace(/\s+/g, "");
+  if (!t) return null;
+  const hms = t.match(/^(\d{1,2}):(\d{1,2}):(\d{1,2})$/);
+  if (hms) {
+    const h = Number(hms[1]);
+    const m = Number(hms[2]);
+    const s = Number(hms[3]);
+    if (m > 59 || s > 59) return null;
+    return h * 3600 + m * 60 + s;
+  }
+  const ms = t.match(/^(\d{1,3}):(\d{1,2})$/);
+  if (ms) {
+    const m = Number(ms[1]);
+    const s = Number(ms[2]);
+    if (s > 59) return null;
+    return m * 60 + s;
+  }
+  return null;
+}
+
+function formatClockLabel(sec: number): string {
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function clocksOnLine(line: string): number[] {
+  const out: number[] = [];
+  const re = /\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(line))) {
+    const h = m[3] != null ? Number(m[1]) : 0;
+    const min = m[3] != null ? Number(m[2]) : Number(m[1]);
+    const s = m[3] != null ? Number(m[3]) : Number(m[2]);
+    if (min > 59 || s > 59) continue;
+    out.push(h * 3600 + min * 60 + s);
+  }
+  return out;
+}
+
+function speakerOnLine(line: string): string | null {
+  const t = line.trim();
+  if (/^\[?\d{1,2}:\d{2}/.test(t) || /^\(\s*\d{1,2}:\d{2}/.test(t)) return null;
+  const heading = t.match(/^#{2,6}\s+(.+)$/);
+  if (heading) {
+    const label = stripMd(heading[1]!).replace(/\s+\d{1,2}:\d{2}(?::\d{2})?.*$/, "").trim();
+    if (label && label.length <= 40 && !DIARIZATION_H2.test(t)) return label;
+  }
+  const inline = t.match(/^(?:\*\*)?([^:*]{1,40}?)(?:\*\*)?\s*:/);
+  if (inline) {
+    const label = stripMd(inline[1]!);
+    if (
+      label &&
+      !/^\[?\d/.test(label) &&
+      !/^(?:date|durée|duree|locuteurs|diarisation)\b/i.test(label)
+    ) {
+      return label;
+    }
+  }
+  return null;
+}
+
+function previewOf(lines: string[], from: number): string {
+  const bits: string[] = [];
+  for (let i = from; i < lines.length && bits.join(" ").length < 90; i++) {
+    const t = stripMd(lines[i]!.trim());
+    if (!t) {
+      if (bits.length) break;
+      continue;
+    }
+    if (speakerOnLine(lines[i]!) && bits.length) break;
+    bits.push(t);
+  }
+  const text = bits.join(" ").replace(/\s+/g, " ").trim();
+  return text.length > 88 ? `${text.slice(0, 86)}…` : text;
+}
+
+function turnStartAt(lines: string[], i: number): number {
+  let start = i;
+  while (start > 0 && !lines[start]!.trim()) start--;
+  for (let j = start; j >= 0 && start - j <= 3; j--) {
+    if (speakerOnLine(lines[j]!) || clocksOnLine(lines[j]!).length) {
+      start = j;
+      if (speakerOnLine(lines[j]!)) break;
+    } else if (lines[j]!.trim() && j < start) {
+      break;
+    }
+  }
+  return start;
+}
+
+export function listNarrationPoints(src: string): NarrationPoint[] {
+  const text = normalizeSessionSource(src);
+  if (!text) return [];
+  const lines = text.split("\n");
+  const points: NarrationPoint[] = [];
+  const seen = new Set<number>();
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]!;
+    if (!raw.trim()) continue;
+    const speaker = speakerOnLine(raw);
+    const clocks = clocksOnLine(raw);
+    const timed =
+      clocks.length > 0 &&
+      (/[\[(]\s*\d{1,2}:\d{2}/.test(raw) ||
+        /^\s*\d{1,2}:\d{2}/.test(raw.trim()) ||
+        /-->/.test(raw) ||
+        Boolean(speaker));
+    if (!speaker && !timed) continue;
+    const line = turnStartAt(lines, i);
+    if (line <= 0) continue;
+    const seconds = clocks[0] ?? clocksOnLine(lines[line]!)[0] ?? null;
+    if (seen.has(line)) {
+      const existing = points.find((p) => p.line === line);
+      if (existing && existing.seconds == null && seconds != null) {
+        existing.seconds = seconds;
+        existing.time = formatClockLabel(seconds);
+      }
+      if (existing && !existing.speaker && speaker) existing.speaker = speaker;
+      continue;
+    }
+    seen.add(line);
+    points.push({
+      line,
+      time: seconds != null ? formatClockLabel(seconds) : null,
+      seconds,
+      speaker: speaker ?? speakerOnLine(lines[line]!),
+      preview: previewOf(lines, line),
+    });
+  }
+  return points;
+}
+
+export function findCutByClock(src: string, rawClock: string): CutLookup {
+  const seconds = parseClockInput(rawClock);
+  if (seconds == null) {
+    return { ok: false, error: "Indiquez un horodatage comme 12:30 ou 1:05:00." };
+  }
+  const text = normalizeSessionSource(src);
+  const lines = text.split("\n");
+  const timedPoints = listNarrationPoints(text).filter((p) => p.seconds != null);
+  const firstClock = (() => {
+    for (const line of lines) {
+      const clocks = clocksOnLine(line);
+      if (clocks.length) return clocks[0]!;
+    }
+    return null;
+  })();
+  if (!timedPoints.length && firstClock == null) {
+    return {
+      ok: false,
+      error: "Aucun horodatage dans cette diarisation. Coupez à un passage ou à un point du texte.",
+    };
+  }
+  if (firstClock != null && seconds <= firstClock) {
+    return { ok: false, error: "Cet instant est déjà au début. Choisissez un horodatage plus loin." };
+  }
+  const exact = timedPoints.filter((p) => p.seconds === seconds);
+  const after = timedPoints.find((p) => (p.seconds ?? 0) >= seconds);
+  const hit = exact[0] ?? after;
+  if (!hit || hit.line <= 0) {
+    return { ok: false, error: "Aucun passage à cet horodatage. Essayez un autre temps ou un passage." };
+  }
+  if (hit.line >= lines.length) {
+    return { ok: false, error: "Cet horodatage est déjà à la fin du texte." };
+  }
+  return { ok: true, line: hit.line, matches: exact.length || 1 };
+}
+
+export function findCutByPassage(src: string, passage: string): CutLookup {
+  const needle = fold(passage);
+  if (needle.length < 3) {
+    return { ok: false, error: "Indiquez au moins quelques mots du passage." };
+  }
+  const text = normalizeSessionSource(src);
+  const lines = text.split("\n");
+  const hits: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (fold(lines[i]!).includes(needle)) hits.push(i);
+  }
+  if (!hits.length) {
+    const joined = fold(text.replace(/\n+/g, " "));
+    if (!joined.includes(needle)) {
+      return { ok: false, error: "Passage introuvable dans la diarisation." };
+    }
+    let acc = "";
+    for (let i = 0; i < lines.length; i++) {
+      acc = `${acc} ${fold(lines[i]!)}`.trim();
+      if (acc.includes(needle)) {
+        hits.push(i);
+        break;
+      }
+    }
+  }
+  if (!hits.length) return { ok: false, error: "Passage introuvable dans la diarisation." };
+  const line = hits[0]!;
+  if (line <= 0) {
+    return { ok: false, error: "Ce passage est déjà au début. Choisissez un passage plus loin." };
+  }
+  return { ok: true, line, matches: hits.length };
+}
+
 export function splitSessions(src: string): SessionSplit {
-  const text = src.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").trim();
+  const text = normalizeSessionSource(src);
   if (!text) {
     const empty = partOf("", 0);
-    return { parts: [empty], multiple: false };
+    return { parts: [empty], multiple: false, cuts: [] };
   }
   const lines = text.split("\n");
   const cuts = findCuts(text);
   if (!cuts.length) {
-    return { parts: [partOf(text, 0)], multiple: false };
+    return { parts: [partOf(text, 0)], multiple: false, cuts: [] };
   }
   const bounds = [0, ...cuts, lines.length];
   const parts: SessionPart[] = [];
+  const keptCuts: number[] = [];
   for (let i = 0; i < bounds.length - 1; i++) {
     const slice = lines.slice(bounds[i], bounds[i + 1]).join("\n").trim();
     if (!slice) continue;
@@ -454,10 +717,15 @@ export function splitSessions(src: string): SessionSplit {
       parts[parts.length - 1] = partOf(`${prev.text.trim()}\n\n${slice}`, prev.index);
       continue;
     }
+    if (parts.length) keptCuts.push(bounds[i]!);
     parts.push(partOf(slice, parts.length));
   }
-  if (parts.length < 2) return { parts: [partOf(text, 0)], multiple: false };
-  return { parts: parts.map((p, i) => ({ ...p, index: i })), multiple: true };
+  if (parts.length < 2) return { parts: [partOf(text, 0)], multiple: false, cuts: [] };
+  return {
+    parts: parts.map((p, i) => ({ ...p, index: i })),
+    multiple: true,
+    cuts: keptCuts.length ? keptCuts : cuts,
+  };
 }
 
 export function sourceForSplit(opts: {
