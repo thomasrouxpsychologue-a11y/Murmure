@@ -8,7 +8,7 @@ import { ImportFlowStatus, type ImportPhase } from "./ImportFlowStatus";
 import { JournalList } from "./JournalList";
 import { EntryDetail } from "./EntryDetail";
 import { DocPreview } from "./DocPreview";
-import { EditableNotes } from "./NotesView";
+import { EditableNotes, NotesView } from "./NotesView";
 import { SessionCutBar } from "./SessionCutBar";
 import { SessionPartsPanel } from "./SessionPartsPanel";
 import { resolveNotes } from "../lib/notes-format";
@@ -26,6 +26,7 @@ import { ReportKindPicker } from "./ReportKindPicker";
 import { ReportProgress } from "./ReportProgress";
 import { isLongReport, REPORT_MAX_CHARS, REPORT_TOO_LONG, type LongProgress } from "../lib/long-report";
 import { requestLongReport } from "../lib/long-report-client";
+import { reportWritingSource, withFullDiarization } from "../lib/report-full";
 import { withIdbTimeout } from "../lib/idb-timeout";
 import {
   defaultTitle,
@@ -603,7 +604,8 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
       partIndex == null ? draft : { ...draft, selectedPart: partIndex, reportMd: undefined };
     if (partIndex != null) setDraft(current);
     const slice = writingSlice(current);
-    if (!slice.transcript.trim()) return;
+    const source = reportWritingSource(slice.transcript, slice.markdown);
+    if (!source) return;
     const tpl = getReportTemplate(reportKind);
     setWriteBusy(true);
     setImportPhase({
@@ -620,13 +622,13 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
 
     let markdown = "";
     const date = sessionDate({ markdown: slice.markdown, transcript: slice.transcript });
-    if (isLongReport(slice.transcript, reportKind)) {
+    if (isLongReport(source, reportKind)) {
       const stop = new AbortController();
       writeStop.current = stop;
       setWriteError(null);
       try {
         const rData = await requestLongReport({
-          transcript: slice.transcript,
+          transcript: source,
           title: slice.title,
           createdAt: new Date().toISOString(),
           sessionDate: date,
@@ -634,7 +636,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
           onProgress: setWriteProgress,
           signal: stop.signal,
         });
-        setDraft({ ...current, reportKind, reportMd: rData.markdown });
+        setDraft({ ...current, reportKind, reportMd: withFullDiarization(rData.markdown, source, reportKind) });
         setImportPhase({ kind: "docx", fileName: draft.fileName, planLabel: tpl.shortLabel, writing: false });
         announceStepDone("Étape terminée : document prêt — affichez / relisez.");
       } catch (err) {
@@ -661,7 +663,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
-                transcript: slice.transcript,
+                transcript: source,
                 title: slice.title,
                 createdAt: new Date().toISOString(),
                 sessionDate: date,
@@ -686,7 +688,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
           "Rédaction impossible",
         );
         markdown = rData.markdown?.trim()
-          ? ensureReportSections(rData.markdown, reportKind)
+          ? withFullDiarization(ensureReportSections(rData.markdown, reportKind), source, reportKind)
           : "";
       }
     } catch (err) {
@@ -696,13 +698,17 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
       // fallback below
     }
     if (!markdown) {
-      markdown = emptyReportMarkdown({
-        kind: reportKind,
-        title: slice.title,
-        createdAt: new Date().toISOString(),
-        sessionDate: date,
-        transcriptHint: slice.transcript,
-      });
+      markdown = withFullDiarization(
+        emptyReportMarkdown({
+          kind: reportKind,
+          title: slice.title,
+          createdAt: new Date().toISOString(),
+          sessionDate: date,
+          transcriptHint: source,
+        }),
+        source,
+        reportKind,
+      );
     }
 
     setDraft({ ...current, reportKind, reportMd: markdown });
@@ -887,7 +893,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
     importPhase.kind === "done";
   const tpl = getReportTemplate(reportKind);
   const writeSlice = draft ? writingSlice(draft) : null;
-  const tooLong = (writeSlice?.transcript.trim().length ?? 0) > REPORT_MAX_CHARS;
+  const tooLong = reportWritingSource(writeSlice?.transcript ?? "", writeSlice?.markdown).length > REPORT_MAX_CHARS;
   const partsNow = multiParts(draft);
 
   return (
@@ -1151,6 +1157,13 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                   </>
                 ) : (
                   <>
+                    {draftNotes ? (
+                      <NotesView
+                        notes={draftNotes}
+                        fallbackTitle={writeSlice?.title ?? draft.title}
+                        kicker="Diarisation intégrale"
+                      />
+                    ) : null}
                     <DocPreview markdown={draft.reportMd} />
                     <button
                       type="button"

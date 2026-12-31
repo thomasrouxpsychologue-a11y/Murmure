@@ -36,7 +36,7 @@ export function stepPrompt(req: StepRequest): { system: string; user: string; ma
   const tpl = getReportTemplate(req.kind);
   const title = `Titre : ${req.title || "Note"}`;
   // French runs near 1.6 tokens a word; the margin keeps a faithful answer whole.
-  const maxTokens = Math.min(1_200, Math.round(req.words * 3) + 100);
+  const maxTokens = Math.min(4_000, Math.round(req.words * 3) + 200);
 
   if (req.step !== "write") {
     const where = `Partie ${(req.index ?? 0) + 1} sur ${req.count ?? 1}`;
@@ -46,10 +46,10 @@ export function stepPrompt(req: StepRequest): { system: string; user: string; ma
         : `Tu prépares un « ${tpl.label} ». On te donne des notes consécutives prises sur une longue transcription. Condense-les en fusionnant les répétitions.`,
       FOCUS[req.kind],
       ...RULES,
-      `Longueur stricte : au plus ${bullets(req.words)} puces d’environ 20 mots chacune, soit ${req.words} mots au total.`,
+      `Longueur visée : environ ${bullets(req.words)} puces, soit ${req.words} mots. Ne laisse de côté aucun fait, nom, chiffre, décision ni passage de l’extrait, même en fin de texte.`,
       ...(req.context ? ["Le passage « Contexte » précède l’extrait : il sert seulement à savoir qui parle. Ne le résume pas."] : []),
     ].join("\n");
-    const user = [title, where, ...(req.context ? ["", "Contexte :", req.context] : []), "", "Extrait :", req.text, "", `Fin de l’extrait. Écris au plus ${bullets(req.words)} puces couvrant tout l’extrait.`].join("\n");
+    const user = [title, where, ...(req.context ? ["", "Contexte :", req.context] : []), "", "Extrait :", req.text, "", `Fin de l’extrait. Écris des notes qui couvrent tout l’extrait, sans omettre de passage. Vise ${bullets(req.words)} puces.`].join("\n");
     return { system, user, maxTokens };
   }
 
@@ -73,18 +73,18 @@ export function stepPrompt(req: StepRequest): { system: string; user: string; ma
     ...hints,
     ...(stretch
       ? [
-          "- Discussion : un résumé développé, fidèle au déroulé, en paragraphes fluides, au passé composé et à l’imparfait, sans liste ni sous-titre.",
+          "- Discussion : un compte rendu fidèle au déroulé, en paragraphes fluides, au passé composé et à l’imparfait, sans liste ni sous-titre. N’omets aucun passage des notes de ce morceau.",
           `- Tu n’écris que le morceau ${stretch.index + 1} sur ${stretch.count} de cette section ; les autres morceaux sont écrits à part et seront mis bout à bout.`,
           ...(stretch.index > 0 ? ["- Entre directement dans le sujet, sans introduction ni formule d’ouverture."] : []),
           ...(stretch.index < stretch.count - 1 ? ["- La discussion continue après ce morceau : ne conclus pas et n’emploie ni « enfin » ni « pour finir »."] : []),
-          `- Longueur : environ ${req.words} mots, en ${Math.max(2, Math.round(req.words / 90))} paragraphes.`,
+          `- Longueur : assez de paragraphes pour tout le morceau, environ ${req.words} mots, en ${Math.max(2, Math.round(req.words / 90))} paragraphes ou plus si le morceau l’exige.`,
         ]
       : [
           "- Tiens compte de toutes les parties, de la première à la dernière : la fin compte autant que le début.",
           ...(req.kind === "reunion" ? [] : ["- Utilise des listes à puces quand c’est clair ; phrases courtes."]),
-          `- Longueur totale : au plus ${req.words} mots.`,
+          `- Longueur : assez pour ne rien omettre, environ ${req.words} mots ou davantage si le texte l’exige.`,
         ]),
   ].join("\n");
-  const user = [title, ...(dated ? [`Date de l’enregistrement : ${req.sessionDate}`] : []), "", "Notes :", req.text, "", `Fin des notes. Rédige ${group.sections.map((s) => `« ## ${s} »`).join(", ")} en ${stretch ? "environ" : "au plus"} ${req.words} mots.`].join("\n");
+  const user = [title, ...(dated ? [`Date de l’enregistrement : ${req.sessionDate}`] : []), "", "Notes :", req.text, "", `Fin des notes. Rédige ${group.sections.map((s) => `« ## ${s} »`).join(", ")} sans omettre de passage. Vise ${req.words} mots ou davantage si le contenu l’exige.`].join("\n");
   return { system, user, maxTokens };
 }

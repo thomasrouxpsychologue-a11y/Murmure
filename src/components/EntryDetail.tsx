@@ -20,6 +20,7 @@ import {
 } from "../lib/report-templates";
 import { readJsonResponse } from "../lib/http-json";
 import { isLongReport, REPORT_MAX_CHARS, REPORT_TOO_LONG, type LongProgress } from "../lib/long-report";
+import { reportWritingSource, withFullDiarization } from "../lib/report-full";
 import { requestLongReport } from "../lib/long-report-client";
 import type { DiaryEntry, DiarizationResult, ReportResponse } from "../lib/types";
 import { formatClock, formatEntryTime } from "../lib/format";
@@ -351,7 +352,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
         ? (parts[partIndex] ?? activePart)
         : activePart;
     if (partIndex != null) setSelectedPart(partIndex);
-    const body = (part?.transcript ?? transcript).trim();
+    const body = reportWritingSource(part?.transcript ?? transcript, part?.text ?? diarizationMd);
     if (!body) throw new Error("Aucun texte brut pour la rédaction.");
 
     if (!force && partIndex == null && reportMd.trim() && entry.reportKind === reportKind) {
@@ -399,19 +400,22 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
         throw new Error(data.error || "Rédaction impossible.");
       }
     }
-    const md =
+    const md = withFullDiarization(
       data.markdown?.trim() ||
-      emptyReportMarkdown({
-        kind: reportKind,
-        title: title.trim() || entry.title,
-        createdAt: entry.createdAt,
-        sessionDate: sessionDate({
-          markdown: part?.text ?? diarizationMd,
-          transcript: body,
-          recordedAt: entry.recordedAt || entry.diarization?.createdAt,
+        emptyReportMarkdown({
+          kind: reportKind,
+          title: title.trim() || entry.title,
+          createdAt: entry.createdAt,
+          sessionDate: sessionDate({
+            markdown: part?.text ?? diarizationMd,
+            transcript: part?.transcript ?? transcript,
+            recordedAt: entry.recordedAt || entry.diarization?.createdAt,
+          }),
+          transcriptHint: body,
         }),
-        transcriptHint: body,
-      });
+      body,
+      reportKind,
+    );
     setReportMd(md);
     setEditReport(false);
     save({ reportKind, reportMd: md });
@@ -452,13 +456,17 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
         setExportMsg(err.message);
         return;
       }
-      const fallback = emptyReportMarkdown({
-        kind: reportKind,
-        title: title.trim() || entry.title,
-        createdAt: entry.createdAt,
-        sessionDate: dateOfSession(),
-        transcriptHint: transcript.trim(),
-      });
+      const fallback = withFullDiarization(
+        emptyReportMarkdown({
+          kind: reportKind,
+          title: title.trim() || entry.title,
+          createdAt: entry.createdAt,
+          sessionDate: dateOfSession(),
+          transcriptHint: reportWritingSource(transcript, diarizationMd),
+        }),
+        reportWritingSource(transcript, diarizationMd),
+        reportKind,
+      );
       if (transcript.trim()) {
         downloadMarkdownFile(
           `${tpl.shortLabel}_${title.trim() || entry.title || "note"}`,

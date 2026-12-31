@@ -69,7 +69,7 @@ export async function chatReportMarkdown(opts: {
   }
   const sectionList = opts.sections.map((s, i) => `${i + 1}. ${s}`).join("\n");
   const hints = (opts.writingHints ?? []).map((h) => `- ${h}`);
-  const maxTokens = opts.kind === "reunion" ? 8000 : 4000;
+  const maxTokens = 8000;
   const res = await fetch("https://api.openai.com/v1/chat/completions", {
     method: "POST",
     headers: {
@@ -92,6 +92,8 @@ export async function chatReportMarkdown(opts: {
             "- Puis exactement ces sections H2, dans cet ordre, chacune remplie :",
             sectionList,
             "- Ton professionnel, français soigné ; ne pas inventer de faits absents du texte.",
+            "- Restitue le contenu complet : n’omets aucun sujet, aucune décision, aucun passage utile de la diarisation.",
+            "- La section narrative couvre l’échange du début à la fin. Pas de plafond de mots qui ferait sauter un passage.",
             "- Si une info manque dans le texte, écris « Non précisé dans le texte ».",
             ...(opts.sessionDate && opts.sections.includes("Date")
               ? ["- Section « Date » : reprends la date de l’enregistrement fournie, sauf si le texte donne explicitement une autre date pour cette séance."]
@@ -250,7 +252,7 @@ export async function chatDiarizeMarkdown(
       body: JSON.stringify({
         model: "gpt-4o-mini",
         temperature: 0.1,
-        max_tokens: 4000,
+        max_tokens: 16_000,
         messages: [
           {
             role: "system",

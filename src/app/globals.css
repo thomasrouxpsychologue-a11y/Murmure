@@ -1260,8 +1260,8 @@ code {
   padding: 0;
   display: grid;
   gap: 0.5rem;
-  max-height: min(48vh, 26rem);
-  overflow: auto;
+  max-height: none;
+  overflow: visible;
 }
 
 .segment-card {
