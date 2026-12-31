@@ -28,11 +28,22 @@ import { markdownToPlainTranscript } from "../lib/text-ingest";
 import { DiarizationTimeline } from "./DiarizationTimeline";
 import { DocPreview } from "./DocPreview";
 import { EditableNotes } from "./NotesView";
+import { SessionCutBar } from "./SessionCutBar";
 import { SessionPartsPanel } from "./SessionPartsPanel";
 import { ReportKindPicker } from "./ReportKindPicker";
 import { ReportProgress } from "./ReportProgress";
 import { SpeakerEditor } from "./SpeakerEditor";
-import { sourceForSplit, splitSessions } from "../lib/session-parts";
+import {
+  autoCutLines,
+  insertCutLine,
+  normalizeSessionSource,
+  partsFromCutLines,
+  removeCutLine,
+  sourceForSplit,
+  splitSessions,
+  type SessionPart,
+} from "../lib/session-parts";
+import { saveEntry } from "../lib/storage";
 
 type Props = {
   entry: DiaryEntry;
@@ -50,9 +61,10 @@ type Props = {
   ) => void;
   onDelete: () => void;
   onBack: () => void;
+  onCreated?: (id: string) => void;
 };
 
-export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
+export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Props) {
   const [title, setTitle] = useState(entry.title);
   const [transcript, setTranscript] = useState(entry.transcript);
   const [reportKind, setReportKind] = useState<ReportKind>(
@@ -95,6 +107,8 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
   const [showRaw, setShowRaw] = useState(true);
   const [showDetails, setShowDetails] = useState(false);
   const [selectedPart, setSelectedPart] = useState(0);
+  const [cutLines, setCutLines] = useState<number[]>([]);
+  const [cutsCustomized, setCutsCustomized] = useState(false);
   const [editReport, setEditReport] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
@@ -133,6 +147,8 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
   function editTranscript(value: string) {
     setTranscript(value);
     markDirty();
+    setCutsCustomized(false);
+    setCutLines([]);
     if (reportMd) setReportMd("");
   }
 
@@ -143,6 +159,8 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     }
     setDiarizationMd(value);
     markDirty();
+    setCutsCustomized(false);
+    setCutLines([]);
     if (linked) editTranscript(markdownToPlainTranscript(value));
   }
 
@@ -259,11 +277,66 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     );
   }
 
-  const split = splitSessions(
-    sourceForSplit({ diarizationMd, transcript }),
-  );
-  const parts = split.multiple ? split.parts : null;
+  const splitSource = sourceForSplit({ diarizationMd, transcript });
+  const split = splitSessions(splitSource);
+  const customParts = cutsCustomized ? partsFromCutLines(splitSource, cutLines) : null;
+  const parts =
+    customParts && customParts.length > 1
+      ? customParts
+      : !cutsCustomized && split.multiple
+        ? split.parts
+        : null;
+  const activeCuts = cutsCustomized ? cutLines : split.multiple ? split.cuts : [];
   const activePart = parts?.[Math.min(selectedPart, parts.length - 1)] ?? null;
+  const sourceLineCount = (() => {
+    const text = normalizeSessionSource(splitSource);
+    return text ? text.split("\n").length : 0;
+  })();
+
+  function placeCut(line: number) {
+    const next = insertCutLine(activeCuts, line, sourceLineCount);
+    if (!next) return;
+    setCutLines(next);
+    setCutsCustomized(true);
+    setReportMd("");
+  }
+
+  function dropCut(line: number) {
+    setCutLines(removeCutLine(activeCuts, line));
+    setCutsCustomized(true);
+    setReportMd("");
+  }
+
+  function restoreAutoCuts() {
+    setCutsCustomized(false);
+    setCutLines(autoCutLines(splitSource));
+    setSelectedPart(0);
+    setReportMd("");
+  }
+
+  async function savePartsToJournal(toSave: SessionPart[]) {
+    const now = new Date().toISOString();
+    let lastId = "";
+    for (const part of toSave) {
+      const id =
+        typeof crypto !== "undefined" && "randomUUID" in crypto
+          ? crypto.randomUUID()
+          : `note-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      await saveEntry({
+        id,
+        createdAt: now,
+        updatedAt: now,
+        title: part.title,
+        transcript: part.transcript,
+        diarizationMd: part.text.trim() || undefined,
+        source: "upload",
+        demoMode: entry.demoMode,
+      });
+      lastId = id;
+    }
+    setExportMsg(`${toSave.length} parties enregistrées séparément dans le journal.`);
+    if (lastId) onCreated?.(lastId);
+  }
 
   const dateOfSession = () =>
     sessionDate({
@@ -272,19 +345,28 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
       recordedAt: entry.recordedAt || entry.diarization?.createdAt,
     });
 
-  async function generateReportMarkdown(force: boolean): Promise<string> {
-    const body = (activePart?.transcript ?? transcript).trim();
+  async function generateReportMarkdown(force: boolean, partIndex?: number): Promise<string> {
+    const part =
+      partIndex != null && parts
+        ? (parts[partIndex] ?? activePart)
+        : activePart;
+    if (partIndex != null) setSelectedPart(partIndex);
+    const body = (part?.transcript ?? transcript).trim();
     if (!body) throw new Error("Aucun texte brut pour la rédaction.");
 
-    if (!force && reportMd.trim() && entry.reportKind === reportKind) {
+    if (!force && partIndex == null && reportMd.trim() && entry.reportKind === reportKind) {
       return reportMd.trim();
     }
 
     const ask = {
       transcript: body,
-      title: activePart?.title || title.trim() || entry.title,
+      title: part?.title || title.trim() || entry.title,
       createdAt: entry.createdAt,
-      sessionDate: dateOfSession(),
+      sessionDate: sessionDate({
+        markdown: part?.text ?? diarizationMd,
+        transcript: body,
+        recordedAt: entry.recordedAt || entry.diarization?.createdAt,
+      }),
       kind: reportKind,
     };
     let data: ReportResponse & { error?: string };
@@ -323,7 +405,11 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
         kind: reportKind,
         title: title.trim() || entry.title,
         createdAt: entry.createdAt,
-        sessionDate: dateOfSession(),
+        sessionDate: sessionDate({
+          markdown: part?.text ?? diarizationMd,
+          transcript: body,
+          recordedAt: entry.recordedAt || entry.diarization?.createdAt,
+        }),
         transcriptHint: body,
       });
     setReportMd(md);
@@ -334,11 +420,11 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
     return md;
   }
 
-  async function proposeWriting(force: boolean) {
+  async function proposeWriting(force: boolean, partIndex?: number) {
     setExportBusy(true);
     setExportMsg(null);
     try {
-      await generateReportMarkdown(force);
+      await generateReportMarkdown(force, partIndex);
       setShowNotes(false);
       setShowRaw(false);
     } catch (err) {
@@ -434,15 +520,45 @@ export function EntryDetail({ entry, onSave, onDelete, onBack }: Props) {
 
   const notesSection = (
     <div className="detail-notes">
-      {showNotes && parts ? (
-        <SessionPartsPanel
-          parts={parts}
-          selected={Math.min(selectedPart, parts.length - 1)}
-          onSelect={(index) => {
-            setSelectedPart(index);
-            setReportMd("");
-          }}
+      {showNotes ? (
+        <SessionCutBar
+          source={splitSource}
+          cutLines={activeCuts}
+          autoCuts={Boolean(!cutsCustomized && split.multiple)}
+          customized={cutsCustomized}
+          canRestoreAuto={autoCutLines(splitSource).length > 0}
+          onCutAt={placeCut}
+          onRemoveCut={dropCut}
+          onRestoreAuto={restoreAutoCuts}
         />
+      ) : null}
+      {showNotes && parts ? (
+        <>
+          <SessionPartsPanel
+            parts={parts}
+            selected={Math.min(selectedPart, parts.length - 1)}
+            autoDetected={!cutsCustomized}
+            summarizeBusy={exportBusy}
+            onSelect={(index) => {
+              setSelectedPart(index);
+              setReportMd("");
+            }}
+            onTreatAsSingle={() => {
+              setCutLines([]);
+              setCutsCustomized(true);
+              setSelectedPart(0);
+              setReportMd("");
+            }}
+            onSummarize={(index) => void proposeWriting(true, index)}
+          />
+          <button
+            type="button"
+            className="ghost-btn"
+            onClick={() => void savePartsToJournal(parts)}
+          >
+            Enregistrer chaque partie dans le journal
+          </button>
+        </>
       ) : null}
       {showNotes && !parts ? (
         <EditableNotes

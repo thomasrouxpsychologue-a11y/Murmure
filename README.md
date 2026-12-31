@@ -23,6 +23,7 @@ Application web (téléphone + ordinateur) pour **résumer** une diarisation **t
 - Importer un fichier texte (`.md`, `.txt`) ou coller une diarisation
 - Lire les notes mises en forme (titres, locuteurs en couleur, paragraphes), texte intégral ; « Modifier le texte » ouvre l’éditeur
 - Si la diarisation contient plusieurs séances, réunions ou dipôles, chaque partie s’affiche à part (notes et locuteurs) ; le plan et le compte rendu se choisissent partie par partie
+- Couper une diarisation à la main : à un horodatage, à un passage, ou à un point du texte. Chaque coupe crée une partie, avec ses notes et son propre résumé. Les coupes automatiques restent modifiables
 - `/ipad` : confort tactile, une colonne en portrait, plan à côté des notes en paysage
 - Choisir un plan de compte rendu (séance / réunion / dipôle), rédiger, valider dans le journal
 - Persistance IndexedDB (v1 — pas de sync multi-appareil)
