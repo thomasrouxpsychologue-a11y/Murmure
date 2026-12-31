@@ -153,7 +153,7 @@ async function main() {
   };
 
   const status = await (await GET(new Request("http://local/api/status"))).json();
-  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-31c");
+  assert.equal(status.buildId, "interlocuteurs-phone-audit-2026-12-31d");
   assert.ok(status.ffmpegReady && status.stageDbReady && status.openaiReady);
   assert.ok((await probeStageDb()).ready);
 

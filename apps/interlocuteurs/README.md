@@ -15,6 +15,7 @@
 ## Personnes présentes
 
 - Après le choix du fichier, ou « Importer ce morceau » depuis `/decoupe`, une étape demande les noms des personnes présentes et propose un nombre de personnes (1 à 20), estimé sur le serveur à partir des voix entendues, sans décodage Web Audio. On peut changer ce nombre, puis le valider. « Passer cette étape » lance l’import sans aucune indication.
+- La proposition compte les groupes de voix assez distinctes dans de courts extraits de l’enregistrement. Si ce repérage échoue, l’étape le dit et le nombre doit être choisi avant de valider.
 - Après validation, la diarisation s’en tient à ce nombre : les voix en trop sont regroupées, et s’il en manque le résultat est ramené à ce compte. Le nombre limite aussi les références de voix. Deux noms ou plus valent ce nombre ; un nom seul ne le fixe pas.
 - Les noms rejoignent le vocabulaire de transcription. Une voix reçoit un nom quand les paroles le montrent : présentation, interpellation suivie d’une réponse, ou élimination quand tout le monde est listé. Sinon elle reste « Locuteur N » et les noms libres sont proposés dans le résultat.
 - L’option « Noms donnés dans l’ordre de prise de parole » attribue les noms dans cet ordre.
@@ -103,7 +104,7 @@
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-31c`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-31d`).
 
 | Secret | Rôle |
 |--------|------|

@@ -400,6 +400,9 @@ async function main() {
   const { holdSpeakerCount } = await import("../src/lib/speaker-lock");
   assert.equal(countSpeakerVoices([]), 1);
   assert.equal(countSpeakerVoices([[1, 0], [0.99, 0.01], [0, 1], [0.02, 0.98]]), 2);
+  const { searchRanges } = await import("../src/lib/voice-refs");
+  const shortRanges = searchRanges(40 * 16000);
+  assert.ok(shortRanges.length >= 1 && shortRanges.every((r) => r.to - r.from >= 3.5 * 16000), "short recordings still yield voice clips");
   const held = holdSpeakerCount([
     { speaker: "S1", text: "un", start: 0, end: 2 },
     { speaker: "S2", text: "deux", start: 2, end: 4 },
