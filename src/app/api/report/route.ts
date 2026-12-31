@@ -10,6 +10,7 @@ import {
   type ReportKind,
 } from "../../../lib/report-templates";
 import { DIRECT_MAX_CHARS, REPORT_MAX_CHARS, REPORT_TOO_LONG } from "../../../lib/long-report";
+import { withFullDiarization } from "../../../lib/report-full";
 import {
   chatReportMarkdown,
   hasOpenAiKey,
@@ -75,13 +76,17 @@ export async function POST(request: Request) {
   }
 
   if (!hasOpenAiKey()) {
-    const markdown = emptyReportMarkdown({
+    const markdown = withFullDiarization(
+      emptyReportMarkdown({
+        kind,
+        title,
+        createdAt,
+        sessionDate,
+        transcriptHint: transcript,
+      }),
+      transcript,
       kind,
-      title,
-      createdAt,
-      sessionDate,
-      transcriptHint: transcript,
-    });
+    );
     return NextResponse.json(
       {
         markdown,
@@ -112,20 +117,28 @@ export async function POST(request: Request) {
       writingHints: tpl.writingHints,
       sessionDate,
     });
-    const markdown = withSessionDate(ensureReportSections(raw, kind), kind, sessionDate);
+    const markdown = withFullDiarization(
+      withSessionDate(ensureReportSections(raw, kind), kind, sessionDate),
+      transcript,
+      kind,
+    );
     return NextResponse.json(
       { markdown, kind, demoMode: false },
       { headers: { "cache-control": "private, no-store" } },
     );
   } catch (err) {
     console.error("report failed", err instanceof Error ? err.message : "unknown");
-    const markdown = emptyReportMarkdown({
+    const markdown = withFullDiarization(
+      emptyReportMarkdown({
+        kind,
+        title,
+        createdAt,
+        sessionDate,
+        transcriptHint: transcript,
+      }),
+      transcript,
       kind,
-      title,
-      createdAt,
-      sessionDate,
-      transcriptHint: transcript,
-    });
+    );
     return NextResponse.json(
       {
         markdown,

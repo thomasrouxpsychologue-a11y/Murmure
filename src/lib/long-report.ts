@@ -30,11 +30,11 @@ export const NOTES_MAX_CHARS = 48_000;
 /** Hard limits of one step on the server. */
 export const STEP_MAX_PART = 20_000;
 export const STEP_MAX_NOTES = 60_000;
-export const STEP_MAX_WORDS = 450;
+export const STEP_MAX_WORDS = 700;
 
-const NOTES_WORDS = 3_600;
-const MIN_PART_WORDS = 180;
-const MAX_PART_WORDS = 320;
+const NOTES_WORDS = 7_200;
+const MIN_PART_WORDS = 220;
+const MAX_PART_WORDS = 560;
 const CONDENSE_CHARS = 10_000;
 const LANES = 6;
 const ATTEMPTS = 4;
@@ -95,27 +95,27 @@ export type WriteGroup = {
 export function writeGroups(kind: ReportKind, parts: number): WriteGroup[] {
   if (kind === "dipole") {
     return [
-      { sections: ["Résumé"], words: 400 },
-      { sections: ["Les décisions"], words: 350 },
+      { sections: ["Résumé"], words: 650 },
+      { sections: ["Les décisions"], words: 500 },
     ];
   }
   if (kind === "reunion") {
     const count = Math.max(2, Math.min(3, parts));
     return [
-      { sections: ["Présents", "Sujets abordés"], words: 400 },
+      { sections: ["Présents", "Sujets abordés"], words: 650 },
       ...Array.from({ length: count }, (_, index) => ({
         sections: ["Discussion"],
-        words: Math.round(720 / count),
+        words: Math.round(1_200 / count),
         stretch: { index, count },
       })),
-      { sections: ["Décisions"], words: 400 },
-      { sections: ["En attentes", "Sujets à aborder pour la fois d’après"], words: 300 },
+      { sections: ["Décisions"], words: 650 },
+      { sections: ["En attentes", "Sujets à aborder pour la fois d’après"], words: 450 },
     ];
   }
   return [
-    { sections: ["Date", "Numéro de séance", "Sujets abordés"], words: 400 },
-    { sections: ["Analyse clinique"], words: 350 },
-    { sections: ["Hypothèses", "Pour la prochaine séance"], words: 350 },
+    { sections: ["Date", "Numéro de séance", "Sujets abordés"], words: 650 },
+    { sections: ["Analyse clinique"], words: 650 },
+    { sections: ["Hypothèses", "Pour la prochaine séance"], words: 500 },
   ];
 }
 

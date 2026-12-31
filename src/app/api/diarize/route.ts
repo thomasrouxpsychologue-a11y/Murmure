@@ -57,7 +57,7 @@ export async function POST(request: Request) {
       return jsonError("Texte trop court pour une diarisation.", 400);
     }
 
-    if (transcript.length > 400_000) {
+    if (transcript.length > 1_000_000) {
       return jsonError(
         "Texte trop volumineux (413). Découpez la diarisation.",
         413,

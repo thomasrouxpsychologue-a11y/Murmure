@@ -2,6 +2,7 @@
 
 import { readJsonResponse } from "./http-json";
 import { StepError, writeLongReport, type LongProgress, type StepAnswer, type StepRequest } from "./long-report";
+import { withFullDiarization } from "./report-full";
 import { cleanSessionDate, emptyReportMarkdown, ensureReportSections, getReportTemplate, withSessionDate, type ReportKind } from "./report-templates";
 import { isDocumentHidden, waitUntilVisible } from "./transient-network";
 import type { ReportResponse } from "./types";
@@ -78,11 +79,19 @@ export async function requestLongReport(opts: {
   if (unfinished === mine) unfinished = null;
   if (raw === null) {
     return {
-      markdown: emptyReportMarkdown({ kind, title, createdAt, sessionDate, transcriptHint: transcript }),
+      markdown: withFullDiarization(
+        emptyReportMarkdown({ kind, title, createdAt, sessionDate, transcriptHint: transcript }),
+        transcript,
+        kind,
+      ),
       kind,
       demoMode: true,
       message: "Mode démo : squelette Markdown sans IA. Ajoutez OPENAI_API_KEY pour remplir les parties.",
     };
   }
-  return { markdown: withSessionDate(ensureReportSections(raw, kind), kind, sessionDate), kind, demoMode: false };
+  return {
+    markdown: withFullDiarization(withSessionDate(ensureReportSections(raw, kind), kind, sessionDate), transcript, kind),
+    kind,
+    demoMode: false,
+  };
 }
