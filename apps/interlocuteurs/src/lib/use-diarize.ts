@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { parseVocabulary, type ImportOptions } from "./import-options";
 import type { PeopleChoice } from "./people-memory";
 import { dropSlices, reopenSpool } from "./slice-store";
-import { pendingImport, pendingImports, type PendingImport } from "./import-store";
+import { pendingImport, pendingImports, updateImport, type PendingImport } from "./import-store";
 import { holdScreenAwake } from "./page-lifecycle";
 import { hasPendingPiece } from "./cut-handoff";
 import { ImportQueue, importQueue, savedQueueImports, STOPPED_MESSAGE, type QueueOutcome, type QueueSettings } from "./import-queue";
@@ -26,11 +26,13 @@ import {
   isRoomMissing,
   isUserStop,
   matchSlices,
+  prepareAndPropose,
   releaseImport,
   throwIfStopped,
   userStopError,
   type GatewayParts,
 } from "./diarize-chunks";
+import type { CountProposal } from "../components/PeopleStep";
 import { resultMeta } from "./history-types";
 import { GatewayError, readJsonResponse } from "./http-json";
 import { withBackgroundRetries } from "./transient-network";
@@ -84,6 +86,8 @@ type RunDiarizeFn = (
     /** Slices already read from picker (before iOS input clear). */
     gatewayPrepared?: GatewayParts;
     options?: ImportOptions;
+    /** Upload already prepared while the people step proposed a count. */
+    uploadId?: string;
     /** Set for a file of the waiting list, which keeps its slices. */
     queued?: { engine: Engine; onStart: (uploadId: string) => void };
   },
@@ -188,7 +192,13 @@ export function useDiarize(
   );
   const [engineTouched, setEngineTouched] = useState(false);
   const [awaiting, setAwaiting] = useState<{ name: string; size: string } | null>(null);
-  const awaitingRef = useRef<{ file: File; gateway: GatewayParts } | null>(null);
+  const awaitingRef = useRef<{ file: File; gateway: GatewayParts; uploadId?: string } | null>(null);
+  const [proposal, setProposal] = useState<CountProposal | null>(null);
+  const proposalRef = useRef<CountProposal | null>(null);
+  const setCountProposal = (next: CountProposal | null) => {
+    proposalRef.current = next;
+    setProposal(next);
+  };
   const [queue] = useState(importQueue);
   const queueView = useSyncExternalStore(queue.subscribe, queue.snapshot, ImportQueue.serverSnapshot);
   /** The people step is open for the files just added to the waiting list. */
@@ -684,6 +694,15 @@ export function useDiarize(
             engine: effectiveEngine,
             options: optsRun?.options ?? { vocabulary: parseVocabulary(vocabulary) },
             signal,
+            ...(await (async () => {
+              const id = optsRun?.uploadId;
+              if (!id) return {};
+              const job = pendingImport(id);
+              if (!job) return {};
+              updateImport(id, { options: optsRun?.options ?? job.options });
+              const found = await findImport(pendingImport(id) ?? job, signal);
+              return found.point ? { uploadId: id, resume: found.point } : { uploadId: id };
+            })()),
           });
           if (!queued) void dropSlices(attempt.parts);
           return await save(out);
@@ -884,9 +903,33 @@ export function useDiarize(
         pendingRetryRef.current = null;
         awaitingRef.current = { file: meta, gateway };
         setAwaiting({ name: meta.name, size: formatPickSize(meta.size) });
-        setStatusMsg(null);
-        busyRef.current = false;
-        setBusy(false);
+        setCountProposal({ state: "running", count: null });
+        setStatusMsg("Repérage du nombre de personnes…");
+        start();
+        const proposeSignal = armWork();
+        try {
+          const proposed = await prepareAndPropose({
+            gateway,
+            title: displayTitleFromFileName(meta.name) || "Diarisation",
+            engine: lockOpenAi ? "openai" : engine,
+            signal: proposeSignal,
+            onProgress: (msg) => setStatusMsg(msg),
+          });
+          if (awaitingRef.current) awaitingRef.current = { ...awaitingRef.current, uploadId: proposed.uploadId };
+          setCountProposal(proposed.speakerCount ? { state: "ready", count: proposed.speakerCount } : { state: "failed", count: null });
+          setStatusMsg(null);
+        } catch (err) {
+          if (isUserStop(err) || proposeSignal.aborted) {
+            setCountProposal({ state: "stopped", count: null });
+            setStatusMsg("Repérage arrêté. Vous pouvez choisir le nombre de personnes.");
+          } else {
+            setCountProposal({ state: "failed", count: null });
+            setStatusMsg(null);
+          }
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
       } catch (err) {
         clearInput();
         if (isUserStop(err) || signal.aborted || (err instanceof Error && err.name === "AbortError")) {
@@ -908,7 +951,7 @@ export function useDiarize(
         setStatusMsg(withStep(msg, "lecture", "erreur locale"));
       }
     },
-    [beginImport, sameAsPending, continueWith, queue, setDraft, armWork],
+    [beginImport, sameAsPending, continueWith, queue, setDraft, armWork, start, lockOpenAi, engine],
   );
 
   /** Any number of files: one alone takes the usual path, more go to the waiting list. */
@@ -922,8 +965,11 @@ export function useDiarize(
         return;
       }
       if (single) {
+        haltWork();
+        if (single.uploadId) releaseImport(single.uploadId);
         awaitingRef.current = null;
         setAwaiting(null);
+        setCountProposal(null);
         void queue.addPrepared(single.file.name, single.file.size, single.gateway, null);
       }
       if (!busyRef.current) setStatusMsg(null);
@@ -932,16 +978,18 @@ export function useDiarize(
       // iOS drops the picked files once the input is cleared: the list clears it when done with them.
       await queue.add(files, null, clearInput);
     },
-    [importPickedFile, queue, setDraft],
+    [importPickedFile, queue, setDraft, haltWork],
   );
 
   /** Start the waiting import; without a choice the people step is skipped. */
   const startImport = useCallback(
     async (choice?: PeopleChoice) => {
+      const locked = Boolean(choice?.count);
       const options: ImportOptions = {
         speakerCount: choice?.count,
         vocabulary: parseVocabulary(vocabulary),
         ...(choice?.people.length ? { people: choice.people, peopleInOrder: choice.inOrder } : {}),
+        ...(locked ? { speakerLock: true } : {}),
       };
       if (draftingRef.current) {
         setDraft(false);
@@ -951,11 +999,13 @@ export function useDiarize(
       }
       const waiting = awaitingRef.current;
       if (!waiting) return;
+      haltWork();
       awaitingRef.current = null;
       setAwaiting(null);
-      await runDiarize(waiting.file, { gatewayPrepared: waiting.gateway, options });
+      setCountProposal(null);
+      await runDiarize(waiting.file, { gatewayPrepared: waiting.gateway, options, uploadId: waiting.uploadId });
     },
-    [runDiarize, vocabulary, queue, setDraft, engine, lockOpenAi],
+    [runDiarize, vocabulary, queue, setDraft, engine, lockOpenAi, haltWork],
   );
 
   const cancelImport = useCallback(() => {
@@ -965,11 +1015,16 @@ export function useDiarize(
       void queue.drive();
       return;
     }
-    if (awaitingRef.current) void dropSlices(awaitingRef.current.gateway.parts);
+    if (awaitingRef.current) {
+      haltWork();
+      if (awaitingRef.current.uploadId) releaseImport(awaitingRef.current.uploadId);
+      void dropSlices(awaitingRef.current.gateway.parts);
+    }
     awaitingRef.current = null;
     setAwaiting(null);
+    setCountProposal(null);
     void queue.drive();
-  }, [queue, setDraft]);
+  }, [queue, setDraft, haltWork]);
 
   const drafts = drafting ? queueView.items.filter((i) => i.draft) : [];
   const draftCount = drafts.filter((i) => i.state !== "failed").length;
@@ -1055,6 +1110,7 @@ export function useDiarize(
     retryQueued: (id: string) => queue.retry(id),
     startImport,
     cancelImport,
+    proposal,
     vocabulary,
     setVocabulary,
     showMd: saved.showMd,

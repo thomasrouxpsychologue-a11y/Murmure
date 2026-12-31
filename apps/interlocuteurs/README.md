@@ -14,8 +14,8 @@
 
 ## Personnes présentes
 
-- Après le choix du fichier, ou « Importer ce morceau » depuis `/decoupe`, une étape facultative demande les noms des personnes présentes et/ou leur nombre (1 à 20). « Passer cette étape » lance l’import sans aucune indication.
-- Le nombre limite les références de voix et contraint le regroupement des voix entre les parties ; une voix restée sans empreinte reprend alors celle des fenêtres d’analyse qui la couvrent. S’il manque des voix, une voix brève mais distincte peut former son propre groupe, et l’affinage final sépare une voix qui en réunit deux nettement différentes. Sans indice suffisant, aucune voix n’est inventée. Deux noms ou plus valent ce nombre ; un nom seul ne le fixe pas.
+- Après le choix du fichier, ou « Importer ce morceau » depuis `/decoupe`, une étape demande les noms des personnes présentes et propose un nombre de personnes (1 à 20), estimé sur le serveur à partir des voix entendues, sans décodage Web Audio. On peut changer ce nombre, puis le valider. « Passer cette étape » lance l’import sans aucune indication.
+- Après validation, la diarisation s’en tient à ce nombre : les voix en trop sont regroupées, et s’il en manque le résultat est ramené à ce compte. Le nombre limite aussi les références de voix. Deux noms ou plus valent ce nombre ; un nom seul ne le fixe pas.
 - Les noms rejoignent le vocabulaire de transcription. Une voix reçoit un nom quand les paroles le montrent : présentation, interpellation suivie d’une réponse, ou élimination quand tout le monde est listé. Sinon elle reste « Locuteur N » et les noms libres sont proposés dans le résultat.
 - L’option « Noms donnés dans l’ordre de prise de parole » attribue les noms dans cet ordre.
 - La dernière liste est gardée sur l’appareil et peut être reprise ou oubliée.
@@ -103,7 +103,7 @@
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-31b`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-31c`).
 
 | Secret | Rôle |
 |--------|------|

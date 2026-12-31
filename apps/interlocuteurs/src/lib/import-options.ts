@@ -7,6 +7,8 @@ export type ImportOptions = {
   people?: string[];
   /** The user listed `people` in the order they first speak. */
   peopleInOrder?: boolean;
+  /** The user validated `speakerCount`; the diarization keeps that many voices. */
+  speakerLock?: boolean;
 };
 
 export const MAX_SPEAKER_COUNT = 20;
