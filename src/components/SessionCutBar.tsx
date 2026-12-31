@@ -13,6 +13,7 @@ type Props = {
   cutLines: number[];
   autoCuts: boolean;
   customized: boolean;
+  canRestoreAuto?: boolean;
   onCutAt: (line: number) => void;
   onRemoveCut: (line: number) => void;
   onRestoreAuto?: () => void;
@@ -32,6 +33,7 @@ export function SessionCutBar({
   cutLines,
   autoCuts,
   customized,
+  canRestoreAuto,
   onCutAt,
   onRemoveCut,
   onRestoreAuto,
@@ -186,7 +188,7 @@ export function SessionCutBar({
         </ul>
       ) : null}
 
-      {customized && onRestoreAuto ? (
+      {customized && canRestoreAuto && onRestoreAuto ? (
         <button type="button" className="ghost-btn" onClick={onRestoreAuto}>
           Rétablir les coupes automatiques
         </button>

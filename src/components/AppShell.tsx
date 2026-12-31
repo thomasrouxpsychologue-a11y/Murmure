@@ -1010,6 +1010,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                     cutLines={currentCutLines(draft)}
                     autoCuts={Boolean(draft.parts && draft.parts.length > 1 && !draft.cutsCustomized)}
                     customized={Boolean(draft.cutsCustomized)}
+                    canRestoreAuto={autoCutLines(draftSource(draft)).length > 0}
                     onCutAt={placeCut}
                     onRemoveCut={dropCut}
                     onRestoreAuto={restoreAutoCuts}

@@ -526,6 +526,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
           cutLines={activeCuts}
           autoCuts={Boolean(!cutsCustomized && split.multiple)}
           customized={cutsCustomized}
+          canRestoreAuto={autoCutLines(splitSource).length > 0}
           onCutAt={placeCut}
           onRemoveCut={dropCut}
           onRestoreAuto={restoreAutoCuts}
