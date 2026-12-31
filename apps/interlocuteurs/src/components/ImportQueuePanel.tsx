@@ -22,7 +22,7 @@ function stateOf(i: QueueItem): string {
     case "running":
       return i.detail ? `Préparation… ${i.detail}` : "En cours";
     case "paused":
-      return "Interrompu";
+      return "Arrêté";
     case "done":
       return "Terminé";
     case "failed":
@@ -64,7 +64,7 @@ export function AddToQueue({ d, disabled }: { d: D; disabled: boolean }) {
 /** Files waiting to be imported, with those done or failed. */
 export function ImportQueuePanel({ d, canImport }: { d: D; canImport: boolean }) {
   const [shown, setShown] = useState(PAGE);
-  const { items, active, hold, stopping } = d.queue;
+  const { items, active, hold } = d.queue;
   if (!items.length) return null;
   const count = (...states: QueueItem["state"][]) => items.filter((i) => states.includes(i.state)).length;
   const waiting = count("waiting", "loading");
@@ -97,9 +97,9 @@ export function ImportQueuePanel({ d, canImport }: { d: D; canImport: boolean })
               {resumeLabel}
             </button>
           ) : null}
-          {active && waiting ? (
-            <button type="button" className="ghost-btn" disabled={stopping} onClick={d.stopQueue}>
-              {stopping ? "Pause après ce fichier…" : "Mettre en pause après ce fichier"}
+          {active || d.busy ? (
+            <button type="button" id="queue-stop" className="stop-btn" onClick={d.stopWork}>
+              Arrêter
             </button>
           ) : null}
           {items.some((i) => i.state !== "running") ? (
@@ -132,6 +132,16 @@ export function ImportQueuePanel({ d, canImport }: { d: D; canImport: boolean })
                 <button type="button" className="people-link" disabled={d.busy} aria-label={`Ouvrir ${i.name}`} onClick={() => void d.reopen(i.uploadId!)}>
                   Ouvrir
                 </button>
+              ) : null}
+              {i.state === "paused" && i.uploadId ? (
+                <>
+                  <button type="button" className="people-link" disabled={!canImport || d.busy} aria-label={`Reprendre ${i.name}`} onClick={() => void d.resumeImport(i.uploadId!)}>
+                    Reprendre
+                  </button>
+                  <button type="button" className="people-link" aria-label={`Abandonner ${i.name}`} onClick={() => d.abandonQueued(i.id)}>
+                    Abandonner
+                  </button>
+                </>
               ) : null}
               {i.retryable ? (
                 <button type="button" className="people-link" disabled={!canImport} aria-label={`Réessayer ${i.name}`} onClick={() => d.retryQueued(i.id)}>

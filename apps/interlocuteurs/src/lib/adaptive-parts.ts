@@ -256,6 +256,8 @@ export async function runWindows<T extends WindowOutcome>(opts: {
   /** Seconds of the recording finished so far, and the time this call took. */
   onCovered?: (coveredSec: number, tookMs: number) => void;
   onFailure?: (err: unknown) => void;
+  /** Arrêter: do not start another call. */
+  signal?: AbortSignal;
   now?: () => number;
 }): Promise<void> {
   const { durationMs } = opts;
@@ -309,8 +311,16 @@ export async function runWindows<T extends WindowOutcome>(opts: {
   };
 
   const step = async (w: PartWindow, delay: number) => {
-    if (delay > 0) await new Promise((r) => setTimeout(r, delay));
-    if (failure) return;
+    if (delay > 0) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, delay);
+        opts.signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          resolve();
+        }, { once: true });
+      });
+    }
+    if (failure || opts.signal?.aborted) return;
     const t0 = now();
     const r = await opts.send(w);
     const took = (r.diarizeMs ?? 0) / 1000;
@@ -348,6 +358,11 @@ export async function runWindows<T extends WindowOutcome>(opts: {
     const pump = () => {
       clearTimeout(timer);
       if (failure) {
+        if (!running.size) reject(failure.err);
+        return;
+      }
+      if (opts.signal?.aborted) {
+        if (!failure) failure = { err: Object.assign(new Error("Traitement arrêté."), { name: "AbortError" }) };
         if (!running.size) reject(failure.err);
         return;
       }

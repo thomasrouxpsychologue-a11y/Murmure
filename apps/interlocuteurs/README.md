@@ -55,6 +55,7 @@
 - Écran verrouillé ou page en arrière-plan : les requêtes coupées ne comptent pas comme des échecs et l’import reprend au retour. Pendant l’import, la page demande à garder l’écran allumé quand le navigateur le permet.
 - Onglet fermé ou rechargé : à la réouverture, `phase=resume` renvoie l’état de l’import puis les passages terminés par pages de 256 Kio au plus. Seul ce qui manque est envoyé ou transcrit. Si l’envoi n’était pas fini, il continue depuis une copie temporaire dans IndexedDB, ou quand le même fichier est choisi à nouveau.
 - Une coupure réseau met l’import en pause ; il reprend au retour sur la page ou de la connexion. Un seul onglet pilote un import donné. « Abandonner » efface sa progression.
+- « Arrêter » est visible dès qu’un import, la file d’attente ou Découpe travaille, sur `/mobile`, `/ipad` et `/desktop`. L’arrêt prend effet tout de suite, y compris pendant l’envoi, la conversion et la transcription. Les fichiers déjà terminés restent dans l’historique. Le fichier arrêté peut être repris ou abandonné. Les autres fichiers restent dans la liste pour être relancés.
 - Un import inactif est gardé 12 h, sauf si sa place est nécessaire à un autre traitement.
 
 ## Découpe
@@ -102,7 +103,7 @@
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-30i`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-31a`).
 
 | Secret | Rôle |
 |--------|------|

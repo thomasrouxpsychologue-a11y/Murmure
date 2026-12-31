@@ -108,8 +108,9 @@ export async function ensureGatewayParts(
   fileName: string,
   partBytes = CLIENT_UPLOAD_BYTES,
   onProgress?: ClientChunkProgress,
+  signal?: AbortSignal,
 ): Promise<GatewayParts> {
-  return prepareClientWhisperParts(blob, fileName, { partBytes, onProgress });
+  return prepareClientWhisperParts(blob, fileName, { partBytes, onProgress, signal });
 }
 
 export function newImportId(): string {
@@ -215,6 +216,24 @@ function tagFailure(err: unknown, fields: Record<string, string | number>, attem
 }
 
 const resumable = new WeakMap<Error, "auto" | "manual">();
+const halted = new WeakSet<Error>();
+
+/** The user pressed Arrêter. Progress already on the server is kept. */
+export function userStopError(): Error {
+  const err = new Error("Traitement arrêté.");
+  err.name = "AbortError";
+  resumable.set(err, "manual");
+  halted.add(err);
+  return err;
+}
+
+export function isUserStop(err: unknown): boolean {
+  return err instanceof Error && halted.has(err);
+}
+
+export function throwIfStopped(signal?: AbortSignal): void {
+  if (signal?.aborted) throw userStopError();
+}
 
 /** Whether an import stopped by `err` kept its progress: "auto" carries on by itself, "manual" waits for the user. */
 export function canResume(err: unknown): "auto" | "manual" | null {
@@ -270,19 +289,19 @@ async function post(
   const maxAttempts = opts.long ? LONG_ATTEMPTS : (opts.maxAttempts ?? 6);
   let free = 0;
   for (let attempt = 1; ; attempt++) {
-    if (opts.signal?.aborted) throw new DOMException("Import arrêté.", "AbortError");
+    if (opts.signal?.aborted) throw userStopError();
     const epoch = opts.page?.epoch() ?? 0;
     try {
       return await postWatched(fields, audio, timeoutMs, opts.signal, opts.page);
     } catch (err) {
-      if (opts.signal?.aborted) throw err;
+      if (opts.signal?.aborted) throw userStopError();
       // A request cut by a locked screen or a hidden page costs no attempt.
       if (opts.page && !statusOf(err) && retryable(err) && free < 20 && opts.page.interrupted(epoch)) {
         free += 1;
         attempt -= 1;
         if (isDocumentHidden()) onProgress?.("Écran verrouillé — reprise au déverrouillage…");
         await untilAborted(waitUntilVisible().then(() => sleep(500)), opts.signal);
-        if (opts.signal?.aborted) throw err;
+        if (opts.signal?.aborted) throw userStopError();
         continue;
       }
       // Rate limits reset per minute, so wait those out longer.
@@ -297,7 +316,7 @@ async function post(
           : `Connexion instable — nouvel essai ${attempt + 1}/${limit}…`,
       );
       await untilAborted(backoff(attempt, statusOf(err) === 429 ? 3_000 : 700), opts.signal);
-      if (opts.signal?.aborted) throw err;
+      if (opts.signal?.aborted) throw userStopError();
     }
   }
 }
@@ -335,6 +354,8 @@ type Callbacks = {
   retainSlices?: boolean;
   /** Keep the slices when the server has no room, so the file can wait. */
   keepForRoom?: boolean;
+  /** Arrêter: abort in-flight requests and keep progress. */
+  signal?: AbortSignal;
 };
 
 /** An unfinished import as the server knows it. */
@@ -347,8 +368,8 @@ export type ResumePoint = {
   next: string | null;
 };
 
-export async function findImport(job: PendingImport): Promise<{ point: ResumePoint | null; saved: boolean }> {
-  const data = await post({ uploadId: job.uploadId, phase: "resume" }, null, RUN_TIMEOUT_MS, undefined, { maxAttempts: 4 });
+export async function findImport(job: PendingImport, signal?: AbortSignal): Promise<{ point: ResumePoint | null; saved: boolean }> {
+  const data = await post({ uploadId: job.uploadId, phase: "resume" }, null, RUN_TIMEOUT_MS, undefined, { maxAttempts: 4, signal });
   if (data.saved) return { point: null, saved: true };
   if (!data.found || !data.state) return { point: null, saved: false };
   return { point: { job, state: data.state, progress: data.progress ?? null, done: data.done ?? [], next: data.next ?? null }, saved: false };
@@ -388,6 +409,9 @@ export async function diarizeServerMp3Parts(opts: Callbacks & {
   const known = again?.state ?? null;
   const stop = new AbortController();
   const signal = stop.signal;
+  const halt = () => stop.abort();
+  if (opts.signal?.aborted) stop.abort();
+  else opts.signal?.addEventListener("abort", halt, { once: true });
   let shown = "";
   const progress = (msg: string) => {
     if (signal.aborted) return;
@@ -437,6 +461,7 @@ export async function diarizeServerMp3Parts(opts: Callbacks & {
   let spared = false;
   let uploaded = Boolean(known?.uploaded);
   try {
+    throwIfStopped(opts.signal);
     if (opts.keepUntilSaved) {
       rememberImport({
         uploadId,
@@ -623,7 +648,7 @@ export async function diarizeServerMp3Parts(opts: Callbacks & {
         const refs = await post({ ...base(), phase: "refs", ...hints }, null, PART_TIMEOUT_MS, progress, { maxAttempts: 2, ...retry });
         if (refs.ready) seed = 0;
       } catch (err) {
-        if (signal.aborted || isAuthSessionError(err)) throw err;
+        if (signal.aborted || isAuthSessionError(err)) throw signal.aborted && opts.signal?.aborted ? userStopError() : err;
         if (err instanceof ApiError && (err.code === "database_full" || err.code === "staging_full")) throw err;
       }
       count(plan.covered);
@@ -659,7 +684,7 @@ export async function diarizeServerMp3Parts(opts: Callbacks & {
           data = await post(fields(), null, PART_TIMEOUT_MS, progress, { stopOn, onRetry, ...retry, long });
         }
       } catch (err) {
-        if (signal.aborted || !cutByHost(err)) throw err;
+        if (signal.aborted || !cutByHost(err)) throw signal.aborted && opts.signal?.aborted ? userStopError() : err;
         lanes.ease();
         data = { deferred: true, lengthSec: spanSec, diarizeMs: REQUEST_BUDGET_MS };
       }
@@ -683,11 +708,13 @@ export async function diarizeServerMp3Parts(opts: Callbacks & {
         report();
       },
       onFailure: () => stop.abort(),
+      signal,
     });
 
     if (long) {
       progress("Assemblage des voix…");
       await new Promise((r) => setTimeout(r, 50));
+      throwIfStopped(opts.signal);
     }
     const raw = assemblePieces(pieces, speakerCount);
     if (!raw.length) {
@@ -715,12 +742,15 @@ export async function diarizeServerMp3Parts(opts: Callbacks & {
       uploadParts: total,
     };
   } catch (err) {
-    const how = opts.keepUntilSaved ? canResume(err) : null;
+    const stopped = Boolean(opts.signal?.aborted) || isUserStop(err);
+    const kept = stopped ? userStopError() : err;
+    const how = opts.keepUntilSaved ? canResume(kept) : null;
     keep = Boolean(how);
     spared = Boolean(opts.keepUntilSaved && opts.keepForRoom && isRoomMissing(err) && spoolOf(opts.parts) && pendingImport(uploadId)?.spool === spoolOf(opts.parts));
     if (how) updateImport(uploadId, { held: how === "manual", engine });
-    throw err;
+    throw kept;
   } finally {
+    opts.signal?.removeEventListener("abort", halt);
     stop.abort();
     page.stop();
     if (!keep) {
@@ -753,6 +783,7 @@ export async function diarizePartsParallel(opts: Callbacks & {
         keepUntilSaved: opts.keepUntilSaved,
         retainSlices: opts.retainSlices,
         keepForRoom: opts.keepForRoom,
+        signal: opts.signal,
         streamed: opts.gateway.streamed,
         uploadId,
         options: opts.options,
@@ -765,7 +796,7 @@ export async function diarizePartsParallel(opts: Callbacks & {
     } catch (err) {
       if (statusOf(err) !== 413 || !size) {
         // After a lost session or a passing failure the same slices are sent again.
-        if (!opts.retainSlices && !(opts.keepForRoom && isRoomMissing(err)) && !isAuthSessionError(err) && !(opts.keepUntilSaved && canResume(err))) void dropSlices(parts);
+        if (!opts.retainSlices && !(opts.keepForRoom && isRoomMissing(err)) && !isAuthSessionError(err) && !(opts.keepUntilSaved && canResume(err)) && !isUserStop(err)) void dropSlices(parts);
         throw err;
       }
       opts.onRemaining?.(null);

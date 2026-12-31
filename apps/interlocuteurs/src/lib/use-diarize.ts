@@ -7,7 +7,7 @@ import { dropSlices, reopenSpool } from "./slice-store";
 import { pendingImport, pendingImports, type PendingImport } from "./import-store";
 import { holdScreenAwake } from "./page-lifecycle";
 import { hasPendingPiece } from "./cut-handoff";
-import { ImportQueue, importQueue, savedQueueImports, type QueueOutcome, type QueueSettings } from "./import-queue";
+import { ImportQueue, importQueue, savedQueueImports, STOPPED_MESSAGE, type QueueOutcome, type QueueSettings } from "./import-queue";
 import {
   apiFetch,
   AUTH_SESSION_MESSAGE,
@@ -24,8 +24,11 @@ import {
   ensureGatewayParts,
   findImport,
   isRoomMissing,
+  isUserStop,
   matchSlices,
   releaseImport,
+  throwIfStopped,
+  userStopError,
   type GatewayParts,
 } from "./diarize-chunks";
 import { resultMeta } from "./history-types";
@@ -96,6 +99,8 @@ const PAUSED = "Import en pause — la progression est gardée. Il reprendra au 
 
 const UNSAVED = "La dernière diarisation n’a pas pu être enregistrée dans l’historique. Les autres fichiers restent en attente.";
 const QUEUED_PAUSE = "L’import en cours est interrompu. Les autres fichiers restent en attente.";
+const STOPPED_ALONE =
+  "Traitement arrêté. Les fichiers déjà terminés restent dans l’historique. Ce fichier peut être repris ou abandonné.";
 
 const lockName = (uploadId: string) => `interlocuteurs-import-${uploadId}`;
 /** Imports this tab drives. */
@@ -210,6 +215,18 @@ export function useDiarize(
   const needsFileRef = useRef(new Set<string>());
   const unsavedRef = useRef(new Set<string>());
   const resumeRef = useRef<((uploadId?: string, auto?: boolean) => Promise<void>) | null>(null);
+  const workAbort = useRef<AbortController | null>(null);
+  const savingRef = useRef(false);
+  const haltWork = useCallback(() => {
+    if (savingRef.current) return;
+    workAbort.current?.abort();
+  }, []);
+  const armWork = useCallback(() => {
+    workAbort.current?.abort();
+    const ac = new AbortController();
+    workAbort.current = ac;
+    return ac.signal;
+  }, []);
 
   const listPaused = useCallback(async () => {
     // Imports of the waiting list are shown there.
@@ -395,6 +412,7 @@ export function useDiarize(
       slicesRef.current.delete(uploadId);
       setAuthSessionLost(false);
       setResumeNote(null);
+      savingRef.current = true;
       setStatusMsg("Enregistrement dans l’historique…");
       unsavedRef.current.add(uploadId);
       await createResult({ result, markdown: markdown.trim() || "", precision, uploadParts }, uploadId, () => {
@@ -406,6 +424,9 @@ export function useDiarize(
     },
     [createResult],
   );
+  const endSave = useCallback(() => {
+    savingRef.current = false;
+  }, []);
 
   const pause = useCallback((err: unknown, uploadId: string): QueueOutcome => {
     const message = err instanceof Error ? err.message : "";
@@ -413,12 +434,14 @@ export function useDiarize(
     if (isAuthSessionError(err)) {
       setAuthSessionLost(true);
       shown = withStep(message || AUTH_SESSION_MESSAGE, "import", "session");
+    } else if (isUserStop(err)) {
+      shown = STOPPED_ALONE;
     } else {
       const tag = message.match(FAILURE_TAG)?.[0] ?? "";
       shown = canResume(err) === "manual" ? message : `${PAUSED}${tag}`;
     }
     setStatusMsg(shown);
-    return { kind: "paused", uploadId, message: `${QUEUED_PAUSE} ${shown}` };
+    return { kind: "paused", uploadId, message: isUserStop(err) ? STOPPED_MESSAGE : `${QUEUED_PAUSE} ${shown}` };
   }, []);
 
   /** Carry on with an unfinished import, whose lock this tab holds. */
@@ -427,9 +450,11 @@ export function useDiarize(
       const id = job.uploadId;
       needsFileRef.current.delete(id);
       let unlock: (() => void) | null = null;
+      const signal = armWork();
       try {
         unlock = holdScreenAwake();
-        const { point, saved: stored } = await findImport(job);
+        throwIfStopped(signal);
+        const { point, saved: stored } = await findImport(job, signal);
         if (stored) {
           releaseImport(id);
           if (await openResult(id)) setStatusMsg(READY);
@@ -465,10 +490,12 @@ export function useDiarize(
           title: job.title,
           engine: lockOpenAi ? "openai" : job.engine,
           resume: point ?? { job, state: null, progress: null, done: [], next: null },
+          signal,
         });
         if (!retain) void dropSlices(parts);
         return await save(out);
       } catch (err) {
+        if (isUserStop(err) || workAbort.current?.signal.aborted) return pause(isUserStop(err) ? err : userStopError(), id);
         if (canResume(err)) return pause(err, id);
         releaseImport(id);
         slicesRef.current.delete(id);
@@ -477,9 +504,10 @@ export function useDiarize(
         return { kind: isRoomMissing(err) ? "room" : "failed", message };
       } finally {
         unlock?.();
+        endSave();
       }
     },
-    [callbacks, clearResult, lockOpenAi, openResult, pause, save],
+    [armWork, callbacks, clearResult, endSave, lockOpenAi, openResult, pause, save],
   );
 
   /** The waiting list says itself why a file waits or failed. */
@@ -567,13 +595,16 @@ export function useDiarize(
       clearResult();
       const queued = optsRun?.queued;
       let unreachable = false;
+      const signal = armWork();
 
       let gateway: GatewayParts | null = optsRun?.gatewayPrepared ?? null;
       const awake = holdScreenAwake();
       let step = "vérification";
       try {
+        throwIfStopped(signal);
         setStatusMsg("Vérification de la session Cursor…");
         const liveStatus = await refreshStatus();
+        throwIfStopped(signal);
         if (liveStatus) statusFailureRef.current = "HTTP 200 indisponible";
         if (!liveStatus) {
           unreachable = true;
@@ -623,8 +654,9 @@ export function useDiarize(
           if (!check.ok) throw new Error(check.detail ? `${check.error} ${check.detail}` : check.error);
           gateway = await ensureGatewayParts(picked, picked.name, undefined, (p) => {
             setStatusMsg(`Découpage · morceau ${p.index}/${p.total}…`);
-          });
+          }, signal);
         }
+        throwIfStopped(signal);
         const { parts } = gateway;
         for (const p of parts) {
           if (p.size > GATEWAY_MAX_BYTES) {
@@ -651,10 +683,20 @@ export function useDiarize(
             title: entryTitle,
             engine: effectiveEngine,
             options: optsRun?.options ?? { vocabulary: parseVocabulary(vocabulary) },
+            signal,
           });
           if (!queued) void dropSlices(attempt.parts);
           return await save(out);
         } catch (err) {
+          if (isUserStop(err) || signal.aborted) {
+            const stopped = isUserStop(err) ? err : userStopError();
+            if (attempt.id) {
+              if (!queued) slicesRef.current.set(attempt.id, attempt.parts);
+              return pause(stopped, attempt.id);
+            }
+            setStatusMsg(STOPPED_ALONE);
+            return queued ? { kind: "again" } : { kind: "failed", message: STOPPED_ALONE };
+          }
           if (canResume(err)) {
             if (!queued) slicesRef.current.set(attempt.id, attempt.parts);
             return pause(err, attempt.id);
@@ -674,6 +716,10 @@ export function useDiarize(
           await attempt.free();
         }
       } catch (err) {
+        if (isUserStop(err) || signal.aborted) {
+          setStatusMsg(STOPPED_ALONE);
+          return queued ? { kind: "again" } : { kind: "failed", message: STOPPED_ALONE };
+        }
         if (isAuthSessionError(err)) {
           setAuthSessionLost(true);
           if (gateway && !queued) pendingRetryRef.current = { file, gateway, options: optsRun?.options };
@@ -702,10 +748,11 @@ export function useDiarize(
         }
       } finally {
         awake();
+        endSave();
         finish();
       }
     },
-    [engine, lockOpenAi, refreshStatus, clearResult, vocabulary, start, finish, save, pause, callbacks, queue],
+    [engine, lockOpenAi, refreshStatus, clearResult, vocabulary, start, finish, save, pause, callbacks, queue, armWork, endSave],
   );
 
   runDiarizeRef.current = runDiarize;
@@ -763,9 +810,10 @@ export function useDiarize(
           return shownInQueue(outcome);
         },
         abandon: (uploadId) => releaseImport(uploadId),
+        halt: haltWork,
         save: (uploadId) => storeNow(uploadId),
       }),
-    [queue, carryOnOnce, start, finish, shownInQueue],
+    [queue, carryOnOnce, start, finish, shownInQueue, haltWork],
   );
 
   useEffect(() => {
@@ -812,17 +860,20 @@ export function useDiarize(
       beginImport(
         `Fichier sélectionné (${formatPickSize(file.size)}) — préparation…`,
       );
+      const signal = armWork();
       try {
         if (file.size > UPLOAD_MAX_BYTES) {
           throw new Error(`Fichier trop volumineux (max ${sizeCap(UPLOAD_MAX_BYTES)}).`);
         }
         const meta = await attachSniffedMetaToPickedFile(file);
+        throwIfStopped(signal);
         const check = await validatePlaudAudioFile(meta);
         if (!check.ok) throw new Error(check.detail ? `${check.error} ${check.detail}` : check.error);
         // Copy slices before the input is cleared: iOS drops the picker File then.
         const gateway = await ensureGatewayParts(meta, meta.name, undefined, (p) => {
           setStatusMsg(`Découpage · morceau ${p.index}/${p.total}…`);
-        });
+        }, signal);
+        throwIfStopped(signal);
         clearInput();
         const earlier = await sameAsPending(gateway.parts);
         if (earlier) {
@@ -838,6 +889,12 @@ export function useDiarize(
         setBusy(false);
       } catch (err) {
         clearInput();
+        if (isUserStop(err) || signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+          busyRef.current = false;
+          setBusy(false);
+          setStatusMsg("Traitement arrêté. Vous pouvez choisir le fichier à nouveau.");
+          return;
+        }
         const raw =
           err instanceof Error ? err.message : "Import audio impossible.";
         const msg = /failed to fetch|load failed|networkerror/i.test(raw)
@@ -851,7 +908,7 @@ export function useDiarize(
         setStatusMsg(withStep(msg, "lecture", "erreur locale"));
       }
     },
-    [beginImport, sameAsPending, continueWith, queue, setDraft],
+    [beginImport, sameAsPending, continueWith, queue, setDraft, armWork],
   );
 
   /** Any number of files: one alone takes the usual path, more go to the waiting list. */
@@ -940,6 +997,16 @@ export function useDiarize(
     [openResult, queue],
   );
 
+  const stopWork = useCallback(() => {
+    if (savingRef.current) {
+      queue.stop();
+      setStatusMsg("L’enregistrement en cours se termine : ce fichier rejoint l’historique. Le reste du traitement s’arrête ensuite.");
+      return;
+    }
+    haltWork();
+    queue.stop();
+  }, [haltWork, queue]);
+
   const reportError = useCallback((message: string) => {
     busyRef.current = false;
     setBusy(false);
@@ -974,10 +1041,17 @@ export function useDiarize(
       : awaiting,
     queue: queueView,
     queueDraft: drafting ? { count: draftCount, loading: draftLoading, more: queueView.items.some((i) => !i.draft && i.state !== "done" && i.state !== "failed") } : null,
+    canStop: busy || Boolean(elsewhereHere) || queueView.active,
+    stopWork,
     startQueue: () => queue.start(),
-    stopQueue: () => queue.stop(),
+    stopQueue: () => stopWork(),
     clearQueue: () => queue.clear(),
     removeQueued: (id: string) => queue.remove(id),
+    abandonQueued: (id: string) => {
+      const item = queue.snapshot().items.find((i) => i.id === id);
+      if (item?.uploadId) abandonImport(item.uploadId);
+      queue.remove(id);
+    },
     retryQueued: (id: string) => queue.retry(id),
     startImport,
     cancelImport,
