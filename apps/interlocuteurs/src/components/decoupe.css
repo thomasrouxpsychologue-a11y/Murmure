@@ -97,6 +97,8 @@
 .cut-form label, .cut-options span { font-size: 0.9rem; color: rgba(243, 239, 228, 0.75); }
 .cut-form > div { display: flex; gap: 0.5rem; }
 .cut-form .cut-btn { min-width: 7rem; }
+.cut-range { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.cut-range .cut-input { flex: 1 1 6.5rem; }
 
 .cut-list { display: grid; gap: 0.4rem; max-height: 26rem; overflow-y: auto; padding: 2px !important; }
 .cut-list li { display: flex; align-items: center; gap: 0.3rem; }

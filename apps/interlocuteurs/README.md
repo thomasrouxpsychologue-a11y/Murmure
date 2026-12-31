@@ -61,7 +61,7 @@
 
 ## Découpe
 
-- `/decoupe` affiche la forme d’onde d’un audio avec un axe temporel, un zoom, un défilement et la lecture. Les coupes se placent au toucher ou au glisser, en saisissant un temps, en N parties égales ou toutes les X secondes.
+- `/decoupe` affiche la forme d’onde d’un audio avec un axe temporel, un zoom, un défilement et la lecture. Les coupes se placent au toucher ou au glisser, en saisissant un temps, un début et une fin, en N parties égales ou toutes les X secondes. Un morceau déjà coupé peut être supprimé de la liste.
 - `/api/decoupe` reçoit le fichier en tranches de 192 Kio. ffmpeg calcule la forme d’onde et les coupes par étapes courtes ; chaque morceau revient en tranches de 192 Kio au plus. Aucun décodage Web Audio : la lecture passe par un élément `<audio>`, avec des extraits MP3 du serveur si le navigateur ne lit pas le format.
 - L’export garde le format d’origine quand c’est possible (MP3, M4A, OGG, Opus, WEBM, WAV, FLAC, AIFF, CAF, WMA), sinon MP3 ou WAV. « Tout exporter » produit une archive ZIP. Le navigateur garde au plus 256 Mio d’exports sur téléphone et tablette (2 Gio sur ordinateur) ; les conversions sont ajustées pour tenir dans cette limite. Un morceau de plus de 32 Mio est récupéré pendant sa découpe, par tranches d’environ 16 Mio aussitôt effacées de la base. Un morceau de plus de 256 Mio tiré d’un gros fichier est lu directement (MP3) ou construit par fenêtres (AAC, FLAC, WAV, MP3).
 - « Importer ce morceau » envoie le morceau vers `/mobile`, `/ipad` ou `/desktop`, où il suit l’import habituel, étape des personnes présentes comprise, ou rejoint la file d’attente s’il y en a une. « Importer les N morceaux » place tous les morceaux dans la file d’attente, chacun copié sur l’appareil dès qu’il est découpé.

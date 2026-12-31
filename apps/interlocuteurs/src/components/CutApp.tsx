@@ -9,17 +9,21 @@ import { MAX_AUDIO_SECONDS, sizeCap, STAGE_TOTAL_BYTES, UPLOAD_MAX_BYTES } from 
 import { CutSession, exportBudget, type CutFile, type Progress } from "../lib/cut-client";
 import { detectSurface, handOffPiece, type ImportSurface } from "../lib/cut-handoff";
 import {
-  addCut,
-  clampCut,
-  cutRefusal,
+  cutRange,
+  cutsOf,
+  dropPiece,
   fileBase,
   formatTime,
   LIST_PAGE,
+  movePieceCut,
   parseTime,
   pieceName,
   piecesOf,
+  removePieceCut,
   splitEqual,
   splitEvery,
+  splitPieceAt,
+  wholeFile,
   type CutFormat,
   type Piece,
   type SplitResult,
@@ -35,7 +39,7 @@ import "./decoupe.css";
 type Loaded = { session: CutSession; file: File; note: string | null };
 type Busy = { message: string; share: number | null };
 type Ready = { url: string; name: string; size: number };
-type Saved = { loaded: Loaded; cuts: number[]; format: CutFormat; surface: ImportSurface };
+type Saved = { loaded: Loaded; pieces: Piece[]; format: CutFormat; surface: ImportSurface };
 
 /** Survives a trip to an import page, so the cuts are still there on return. */
 let kept: Saved | null = null;
@@ -115,9 +119,9 @@ function TimeField({ ms, label, disabled, onCommit }: { ms: number; label: strin
 export function CutApp() {
   const router = useRouter();
   const [loaded, setLoaded] = useState<Loaded | null>(null);
-  const [cuts, setCutsState] = useState<number[]>([]);
-  const cutsRef = useRef<number[]>([]);
-  const [undo, setUndo] = useState<number[] | null>(null);
+  const [pieces, setPiecesState] = useState<Piece[]>([]);
+  const piecesRef = useRef<Piece[]>([]);
+  const [undo, setUndo] = useState<Piece[] | null>(null);
   const [selected, setSelected] = useState<number | null>(null);
   const [view, setView] = useState<View>({ start: 0, span: 1 });
   const [mode, setMode] = useState<TapMode>("cut");
@@ -135,6 +139,8 @@ export function CutApp() {
   const [format, setFormat] = useState<CutFormat>("original");
   const [surface, setSurface] = useState<ImportSurface>("desktop");
   const [typed, setTyped] = useState("");
+  const [fromText, setFromText] = useState("");
+  const [toText, setToText] = useState("");
   const [parts, setParts] = useState("2");
   const [every, setEvery] = useState("60");
   const [ready, setReady] = useState<Record<string, Ready>>({});
@@ -144,13 +150,13 @@ export function CutApp() {
   const [pageAt, setPageAt] = useState(0);
 
   const duration = loaded?.session.info.durationMs ?? 0;
-  const pieces = useMemo(() => (duration ? piecesOf(cuts, duration) : []), [cuts, duration]);
-  const page = Math.min(pageAt, Math.max(0, Math.ceil(pieces.length / LIST_PAGE) - 1));
+  const cuts = useMemo(() => cutsOf(pieces, duration), [pieces, duration]);
+  const page = Math.min(pageAt, Math.max(0, Math.ceil(Math.max(pieces.length, cuts.length) / LIST_PAGE) - 1));
   const from = page * LIST_PAGE;
 
-  const setCuts = useCallback((next: number[]) => {
-    cutsRef.current = next;
-    setCutsState(next);
+  const setPieces = useCallback((next: Piece[]) => {
+    piecesRef.current = next;
+    setPiecesState(next);
   }, []);
 
   const forget = useCallback(() => {
@@ -161,10 +167,10 @@ export function CutApp() {
   }, []);
 
   const show = useCallback(
-    (l: Loaded, c: number[]) => {
+    (l: Loaded, next: Piece[]) => {
       const d = l.session.info.durationMs;
       setLoaded(l);
-      setCuts(c);
+      setPieces(next.length ? next : wholeFile(d));
       setUndo(null);
       setSelected(null);
       setPageAt(0);
@@ -173,20 +179,20 @@ export function CutApp() {
       setHint(null);
       setEvery(String(d > 20 * 60_000 ? 600 : d > 3 * 60_000 ? 60 : Math.max(1, Math.round(d / 4000))));
     },
-    [setCuts],
+    [setPieces],
   );
 
   useEffect(() => {
     if (kept) {
-      show(kept.loaded, kept.cuts);
+      show(kept.loaded, kept.pieces);
       setFormat(kept.format);
       setSurface(kept.surface);
     } else setSurface(detectSurface());
   }, [show]);
 
   useEffect(() => {
-    if (loaded) kept = { loaded, cuts, format, surface };
-  }, [loaded, cuts, format, surface]);
+    if (loaded) kept = { loaded, pieces, format, surface };
+  }, [loaded, pieces, format, surface]);
 
   useEffect(() => () => {
     abort.current?.abort();
@@ -261,7 +267,7 @@ export function CutApp() {
       loaded?.session.close();
       forget();
       setFormat("original");
-      show({ session, file, note }, []);
+      show({ session, file, note }, wholeFile(session.info.durationMs));
     });
   }
 
@@ -273,53 +279,93 @@ export function CutApp() {
   };
 
   const add = (ms: number): number => {
-    const cur = cutsRef.current;
-    const why = cutRefusal(cur, ms, duration);
-    if (why) {
-      setHint(why);
+    const split = splitPieceAt(piecesRef.current, ms, duration);
+    if ("error" in split) {
+      setHint(split.error);
       return -1;
     }
-    const next = addCut(cur, ms);
-    setCuts(next);
-    const i = next.indexOf(Math.round(ms));
+    setPieces(split.pieces);
+    const i = cutsOf(split.pieces, duration).indexOf(Math.round(ms));
     select(i);
     setHint(null);
     return i;
   };
 
   const move = (i: number, ms: number) => {
-    const cur = cutsRef.current;
-    if (cur[i] === undefined) return;
-    const v = clampCut(cur, i, ms, duration);
-    if (v !== cur[i]) setCuts(cur.map((c, k) => (k === i ? v : c)));
+    const at = cutsOf(piecesRef.current, duration)[i];
+    if (at === undefined) return;
+    const next = movePieceCut(piecesRef.current, at, ms, duration);
+    if (next !== piecesRef.current) setPieces(next);
   };
 
   const retype = (i: number, ms: number) => {
-    const cur = cutsRef.current;
-    const why = cutRefusal(cur, ms, duration, i);
-    if (why) {
-      setHint(why === "Temps illisible." ? "Temps illisible. Exemples : 90, 1:30 ou 1:02:03,5." : why);
+    const at = cutsOf(piecesRef.current, duration)[i];
+    if (at === undefined) return false;
+    if (!Number.isFinite(ms)) {
+      setHint("Temps illisible. Exemples : 90, 1:30 ou 1:02:03,5.");
       return false;
     }
-    const next = addCut(cur.filter((_, k) => k !== i), ms);
-    setCuts(next);
-    select(next.indexOf(Math.round(ms)));
+    if (ms <= 0 || ms >= duration) {
+      setHint(`Choisissez un temps entre 0:00 et ${formatTime(duration)}.`);
+      return false;
+    }
+    const want = Math.round(ms);
+    const next = movePieceCut(piecesRef.current, at, want, duration);
+    const moved = cutsOf(next, duration);
+    if (!moved.includes(want)) {
+      setHint("Trop près du début ou de la fin d’un morceau (0,5 s minimum).");
+      return false;
+    }
+    setPieces(next);
+    select(moved.indexOf(want));
     setHint(null);
     return true;
   };
 
   const remove = (i: number) => {
-    setCuts(cutsRef.current.filter((_, k) => k !== i));
+    const at = cutsOf(piecesRef.current, duration)[i];
+    if (at === undefined) return;
+    const next = removePieceCut(piecesRef.current, at);
+    if (!next) {
+      setHint("Cette coupe borde un trou. Supprimez le morceau, ou déplacez la coupe.");
+      return;
+    }
+    setPieces(next);
     setSelected(null);
     setHint(null);
   };
 
   const replace = (r: SplitResult) => {
     if ("error" in r) return setHint(r.error);
-    setUndo(cutsRef.current.length ? cutsRef.current : null);
-    setCuts(r.cuts);
+    setUndo(piecesRef.current);
+    setPieces(piecesOf(r.cuts, duration));
     setSelected(null);
     setPageAt(0);
+    setHint(null);
+  };
+
+  const cutChosen = () => {
+    const start = parseTime(fromText);
+    const end = parseTime(toText);
+    if (start === null || end === null) return setHint("Temps illisible. Exemples : 90, 1:30 ou 1:02:03,5.");
+    const made = cutRange(piecesRef.current, start, end, duration);
+    if ("error" in made) return setHint(made.error);
+    setPieces(made.pieces);
+    const keptPiece = made.pieces.find((p) => p.startMs === Math.round(start) && p.endMs === Math.round(end));
+    if (keptPiece) {
+      const edge = cutsOf(made.pieces, duration).indexOf(keptPiece.startMs);
+      if (edge >= 0) select(edge);
+      else setPageAt(Math.floor(keptPiece.index / LIST_PAGE));
+    }
+    setFromText("");
+    setToText("");
+    setHint(null);
+    follow(start);
+  };
+
+  const drop = (index: number) => {
+    setPieces(dropPiece(piecesRef.current, index));
+    setSelected(null);
     setHint(null);
   };
 
@@ -391,6 +437,7 @@ export function CutApp() {
 
   const allKey = `all-${format}-${cuts.join(",")}`;
   function exportAll() {
+    if (!pieces.length) return;
     if (pieces.length === 1) return exportOne(pieces[0]!);
     const have = readyRef.current[allKey];
     if (have) return save(have);
@@ -438,6 +485,7 @@ export function CutApp() {
 
   /** Every piece joins the waiting list; each goes to the device's storage as soon as it is cut. */
   function importAll() {
+    if (pieces.length < 2) return;
     playerRef.current?.pause();
     setStatusAt("all");
     void task("Préparation des morceaux…", async (progress, signal) => {
@@ -575,6 +623,7 @@ export function CutApp() {
                 peaksPerSec={info.peaksPerSec}
                 durationMs={duration}
                 cuts={cuts}
+                pieces={pieces}
                 selected={selected}
                 timeMs={timeMs}
                 view={view}
@@ -632,6 +681,14 @@ export function CutApp() {
                   onBlurCapture={(e) => e.target.classList.contains("cut-time") && setHintAt("list")}
                 >
                 <h2 id="cut-points">Points de coupe</h2>
+                <form className="cut-form" onSubmit={submit(cutChosen)}>
+                  <label htmlFor="cut-start">Couper un morceau de … à …</label>
+                  <div className="cut-range">
+                    <input id="cut-start" className="cut-input" aria-label="Début du morceau" placeholder="Début" value={fromText} onChange={(e) => setFromText(e.target.value)} autoComplete="off" spellCheck={false} enterKeyHint="next" data-testid="cut-start" />
+                    <input id="cut-end" className="cut-input" aria-label="Fin du morceau" placeholder="Fin" value={toText} onChange={(e) => setToText(e.target.value)} autoComplete="off" spellCheck={false} enterKeyHint="done" data-testid="cut-end" />
+                    <button className="cut-btn" disabled={locked || !fromText.trim() || !toText.trim()} data-testid="cut-range">Couper</button>
+                  </div>
+                </form>
                 <form className="cut-form" onSubmit={submit(() => {
                   const v = parseTime(typed);
                   if (v === null) return setHint("Temps illisible. Exemples : 90, 1:30 ou 1:02:03,5.");
@@ -664,7 +721,7 @@ export function CutApp() {
 
                 {cuts.length ? (
                   <>
-                    <Pager page={page} total={pieces.length} what="coupes" onPage={setPageAt} />
+                    <Pager page={page} total={cuts.length} what="coupes" onPage={setPageAt} />
                     <ol className="cut-list">
                       {cuts.slice(from, from + LIST_PAGE).map((c, row) => {
                         const i = from + row;
@@ -685,8 +742,11 @@ export function CutApp() {
                 ) : (
                   <p className="cut-help">Aucune coupe pour l’instant. Les temps s’écrivent 90, 1:30 ou 1:02:03,5.</p>
                 )}
+                {pieces.length !== 1 || pieces[0]?.startMs !== 0 || pieces[0]?.endMs !== duration ? (
+                  <button type="button" className="cut-link" disabled={locked} onClick={() => replace({ cuts: [] })}>Reprendre tout l’audio</button>
+                ) : null}
                 {undo ? (
-                  <button type="button" className="cut-link" disabled={locked} onClick={() => { setCuts(undo); setUndo(null); setSelected(null); }}>Rétablir les coupes précédentes</button>
+                  <button type="button" className="cut-link" disabled={locked} onClick={() => { setPieces(undo); setUndo(null); setSelected(null); }}>Rétablir les coupes précédentes</button>
                 ) : null}
               </section>
 
@@ -712,8 +772,8 @@ export function CutApp() {
                 </div>
                 {!info.keepsOriginal ? <p className="cut-help">Le format {info.sourceLabel} ne peut pas être conservé : les morceaux sont convertis.</p> : null}
                 <div className="cut-all">
-                  <button type="button" className="solid-btn" disabled={locked} onClick={exportAll}>
-                    {pieces.length > 1 ? "Tout exporter (.zip)" : "Exporter le fichier"}
+                  <button type="button" className="solid-btn" disabled={locked || !pieces.length} onClick={exportAll}>
+                    {pieces.length > 1 ? "Tout exporter (.zip)" : pieces.length === 1 && pieces[0]!.startMs === 0 && pieces[0]!.endMs === duration ? "Exporter le fichier" : "Exporter le morceau"}
                   </button>
                   {pieces.length > 1 ? (
                     <button type="button" id="cut-import-all" className="cut-btn" disabled={locked} onClick={importAll}>Importer les {pieces.length} morceaux</button>
@@ -722,11 +782,12 @@ export function CutApp() {
                 </div>
                 {statusAt === "all" ? status : note ? <p className="cut-note">{note}</p> : null}
                 <Pager page={page} total={pieces.length} what="morceaux" onPage={setPageAt} />
+                {pieces.length ? (
                 <ol className="cut-pieces">
                   {pieces.slice(from, from + LIST_PAGE).map((p) => {
                     const r = ready[`${pieceKey(p, format)}-${p.index}`];
                     return (
-                      <li key={p.index} data-testid="cut-piece">
+                      <li key={`${p.startMs}-${p.endMs}`} data-testid="cut-piece" data-start={p.startMs} data-end={p.endMs}>
                         <div className="cut-piece-top">
                           <button
                             type="button"
@@ -749,12 +810,16 @@ export function CutApp() {
                             <button type="button" className="cut-btn" disabled={locked} onClick={() => exportOne(p)}>Exporter</button>
                           )}
                           <button type="button" className="cut-btn" disabled={locked} onClick={() => importOne(p)}>Importer ce morceau</button>
+                          <button type="button" className="cut-btn cut-del" disabled={locked} aria-label={`Supprimer le morceau ${p.index + 1}`} data-testid="cut-piece-delete" onClick={() => drop(p.index)}>Supprimer</button>
                         </div>
                         {statusAt === p.index && (busy || error) ? <div className="cut-piece-status">{status}</div> : null}
                       </li>
                     );
                   })}
                 </ol>
+                ) : (
+                  <p className="cut-help">Aucun morceau. Indiquez un début et une fin pour en créer un.</p>
+                )}
                 <Pager page={page} total={pieces.length} what="morceaux" onPage={setPageAt} />
               </section>
             </div>

@@ -934,7 +934,20 @@ async function main() {
     assert.ok(cut.cutRefusal([5000], 5200, 10_000) && cut.cutRefusal([], 200, 10_000) && !cut.cutRefusal([5000], 5200, 10_000, 0));
     assert.equal(cut.clampCut([2000, 5000, 8000], 1, 9000, 10_000), 7500);
     assert.deepEqual(cut.piecesOf([4000], 10_000).map((x) => [x.startMs, x.endMs]), [[0, 4000], [4000, 10_000]]);
+    const ranged = cut.cutRange(cut.wholeFile(10_000), 2000, 6000, 10_000);
+    assert.ok(!("error" in ranged));
+    if (!("error" in ranged)) {
+      assert.deepEqual(ranged.pieces.map((x) => [x.startMs, x.endMs]), [[0, 2000], [2000, 6000], [6000, 10_000]]);
+      const kept = ranged.pieces.find((x) => x.startMs === 2000 && x.endMs === 6000);
+      assert.deepEqual(kept && [kept.startMs, kept.endMs], [2000, 6000]);
+      const left = cut.dropPiece(ranged.pieces, 1);
+      assert.deepEqual(left.map((x) => [x.startMs, x.endMs]), [[0, 2000], [6000, 10_000]]);
+      assert.deepEqual(cut.cutsOf(left, 10_000), [2000, 6000]);
+    }
+    assert.ok("error" in cut.cutRange(cut.wholeFile(10_000), 6000, 2000, 10_000));
     assert.equal(cut.pieceName("Séance 1.mp3", 2, 5, "mp3"), "Seance_1_03.mp3");
+    assert.match(readFileSync(join(root, "src/components/CutApp.tsx"), "utf8"), /Début du morceau/);
+    assert.match(readFileSync(join(root, "src/components/CutApp.tsx"), "utf8"), /Supprimer le morceau/);
     assert.match(readFileSync(join(root, "src/components/LaunchChooser.tsx"), "utf8"), /href="\/decoupe"/);
     const zip = new Uint8Array(await (await zipFiles([{ name: "a.txt", blob: new Blob(["hello"]) }])).arrayBuffer());
     assert.equal(new DataView(zip.buffer).getUint32(14, true), 0x3610a686, "zip crc32");
