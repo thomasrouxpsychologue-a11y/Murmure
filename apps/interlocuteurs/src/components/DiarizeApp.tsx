@@ -15,6 +15,7 @@ import { DiarizeResultPanel } from "./DiarizeResultPanel";
 import { AddToQueue, ImportQueuePanel } from "./ImportQueuePanel";
 import { PausedImports } from "./PausedImports";
 import { PeopleStep } from "./PeopleStep";
+import { PlaudCloudPanel } from "./PlaudCloudPanel";
 
 export type DiarizeSurface = "mobile" | "ipad" | "desktop";
 
@@ -154,6 +155,12 @@ export function DiarizeApp({ surface }: Props) {
               <p className="plaud-badge" role="note">
                 Diarisation · Plaud → texte
               </p>
+
+              <PlaudCloudPanel
+                surface="mobile"
+                disabled={pickerOff}
+                onProcess={(files) => void d.importPlaudFiles(files)}
+              />
 
               <div className="cta-row">
                 {/*

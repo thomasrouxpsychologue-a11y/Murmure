@@ -193,6 +193,7 @@ export function useDiarize(
   const [engineTouched, setEngineTouched] = useState(false);
   const [awaiting, setAwaiting] = useState<{ name: string; size: string } | null>(null);
   const awaitingRef = useRef<{ file: File; gateway: GatewayParts; uploadId?: string } | null>(null);
+  const plaudRestRef = useRef<{ id: string; name: string }[]>([]);
   const [proposal, setProposal] = useState<CountProposal | null>(null);
   const proposalRef = useRef<CountProposal | null>(null);
   const setCountProposal = (next: CountProposal | null) => {
@@ -639,8 +640,8 @@ export function useDiarize(
         }
 
         step = "lecture";
-        if (!file.size && !queued) throw new Error("Fichier audio vide.");
-        if (file.size > UPLOAD_MAX_BYTES) {
+        if (!gateway?.remote && !file.size && !queued) throw new Error("Fichier audio vide.");
+        if (!gateway?.remote && file.size > UPLOAD_MAX_BYTES) {
           throw new Error(`Fichier trop volumineux (max ${sizeCap(UPLOAD_MAX_BYTES)}).`);
         }
 
@@ -955,6 +956,75 @@ export function useDiarize(
   );
 
   /** Any number of files: one alone takes the usual path, more go to the waiting list. */
+  const importPlaudFiles = useCallback(
+    async (files: { id: string; name: string }[]) => {
+      if (!files.length) return;
+      if (queue.hasWork() || busyRef.current || awaitingRef.current || draftingRef.current) {
+        setStatusMsg("Terminez ou annulez l’import en cours avant de traiter d’autres enregistrements Plaud.");
+        return;
+      }
+      const first = files[0]!;
+      beginImport(`Téléchargement de « ${first.name} » depuis Plaud…`);
+      const signal = armWork();
+      try {
+        const { pullPlaudRecording } = await import("./plaud-client");
+        const pulled = await pullPlaudRecording(first.id, (msg) => setStatusMsg(msg), signal);
+        throwIfStopped(signal);
+        const gateway: GatewayParts = {
+          parts: [],
+          chunked: pulled.chunkTotal > 1,
+          method: "server-mp3",
+          uploadName: pulled.name,
+          uploadMime: pulled.mime,
+          ...(pulled.streamed ? { streamed: true } : {}),
+          remote: { uploadId: pulled.uploadId, chunkTotal: pulled.chunkTotal, sliceBytes: pulled.sliceBytes, size: pulled.size },
+        };
+        const stub = new File([], pulled.name, { type: pulled.mime });
+        pendingRetryRef.current = null;
+        awaitingRef.current = { file: stub, gateway };
+        plaudRestRef.current = files.slice(1);
+        setAwaiting({ name: files.length > 1 ? `${pulled.name} et ${files.length - 1} autre${files.length > 2 ? "s" : ""}` : pulled.name, size: formatPickSize(pulled.size) });
+        setCountProposal({ state: "running", count: null });
+        setStatusMsg("Repérage du nombre de personnes…");
+        start();
+        const proposeSignal = armWork();
+        try {
+          const proposed = await prepareAndPropose({
+            gateway,
+            title: displayTitleFromFileName(pulled.name) || "Diarisation",
+            engine: lockOpenAi ? "openai" : engine,
+            signal: proposeSignal,
+            onProgress: (msg) => setStatusMsg(msg),
+          });
+          if (awaitingRef.current) awaitingRef.current = { ...awaitingRef.current, uploadId: proposed.uploadId };
+          setCountProposal(proposed.speakerCount ? { state: "ready", count: proposed.speakerCount } : { state: "failed", count: null });
+          setStatusMsg(null);
+        } catch (err) {
+          if (isUserStop(err) || proposeSignal.aborted) {
+            setCountProposal({ state: "stopped", count: null });
+            setStatusMsg("Repérage arrêté. Vous pouvez choisir le nombre de personnes.");
+          } else {
+            setCountProposal({ state: "failed", count: null });
+            setStatusMsg(null);
+          }
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
+      } catch (err) {
+        busyRef.current = false;
+        setBusy(false);
+        if (isUserStop(err) || signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+          setStatusMsg("Traitement arrêté. Vous pouvez choisir les enregistrements à nouveau.");
+          return;
+        }
+        if (isAuthSessionError(err)) setAuthSessionLost(true);
+        setStatusMsg(err instanceof Error ? err.message : "Téléchargement Plaud impossible.");
+      }
+    },
+    [beginImport, queue, armWork, start, lockOpenAi, engine],
+  );
+
   const importPickedFiles = useCallback(
     async (files: File[], clearInput: () => void) => {
       if (!files.length) return;
@@ -1004,8 +1074,32 @@ export function useDiarize(
       setAwaiting(null);
       setCountProposal(null);
       await runDiarize(waiting.file, { gatewayPrepared: waiting.gateway, options, uploadId: waiting.uploadId });
+      const rest = plaudRestRef.current;
+      plaudRestRef.current = [];
+      for (const item of rest) {
+        if (busyRef.current) break;
+        beginImport(`Téléchargement de « ${item.name} » depuis Plaud…`);
+        const signal = armWork();
+        try {
+          const { pullPlaudRecording } = await import("./plaud-client");
+          const pulled = await pullPlaudRecording(item.id, (msg) => setStatusMsg(msg), signal);
+          const gateway: GatewayParts = {
+            parts: [],
+            chunked: pulled.chunkTotal > 1,
+            method: "server-mp3",
+            uploadName: pulled.name,
+            uploadMime: pulled.mime,
+            ...(pulled.streamed ? { streamed: true } : {}),
+            remote: { uploadId: pulled.uploadId, chunkTotal: pulled.chunkTotal, sliceBytes: pulled.sliceBytes, size: pulled.size },
+          };
+          await runDiarize(new File([], pulled.name, { type: pulled.mime }), { gatewayPrepared: gateway, options, uploadId: pulled.uploadId, titleHint: item.name });
+        } catch (err) {
+          setStatusMsg(err instanceof Error ? err.message : "Téléchargement Plaud impossible.");
+          break;
+        }
+      }
     },
-    [runDiarize, vocabulary, queue, setDraft, engine, lockOpenAi, haltWork],
+    [runDiarize, vocabulary, queue, setDraft, engine, lockOpenAi, haltWork, beginImport, armWork],
   );
 
   const cancelImport = useCallback(() => {
@@ -1021,6 +1115,7 @@ export function useDiarize(
       void dropSlices(awaitingRef.current.gateway.parts);
     }
     awaitingRef.current = null;
+    plaudRestRef.current = [];
     setAwaiting(null);
     setCountProposal(null);
     void queue.drive();
@@ -1120,6 +1215,7 @@ export function useDiarize(
     runDiarize,
     importPickedFile,
     importPickedFiles,
+    importPlaudFiles,
     beginImport,
     onRename: saved.rename,
     reopen,
