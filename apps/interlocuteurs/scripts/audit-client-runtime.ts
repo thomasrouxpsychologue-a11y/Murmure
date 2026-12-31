@@ -1009,7 +1009,9 @@ async function auditQueue(app: string) {
     assert.match(page, /Arrêter/);
     assert.match(page, /id="stop-work"/);
   }
-  assert.match(readFileSync(join(root, "src/components/CutApp.tsx"), "utf8"), /Arrêter/);
+  const cut = readFileSync(join(root, "src/components/CutApp.tsx"), "utf8");
+  assert.match(cut, /Arrêter/);
+  assert.doesNotMatch(cut, /statusAt === "all" \? status : null\}\s*\{note \?/);
 
   const realFetch = globalThis.fetch;
   const refusal = async (body: object) => {

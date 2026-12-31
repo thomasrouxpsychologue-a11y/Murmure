@@ -720,8 +720,7 @@ export function CutApp() {
                   ) : null}
                   {all ? <a className="cut-link" href={all.url} download={all.name}>Télécharger {all.name} ({sizeLabel(all.size)})</a> : null}
                 </div>
-                {statusAt === "all" ? status : null}
-                {note ? <p className="cut-note">{note}</p> : null}
+                {statusAt === "all" ? status : note ? <p className="cut-note">{note}</p> : null}
                 <Pager page={page} total={pieces.length} what="morceaux" onPage={setPageAt} />
                 <ol className="cut-pieces">
                   {pieces.slice(from, from + LIST_PAGE).map((p) => {

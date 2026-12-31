@@ -103,7 +103,7 @@
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-31a`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-31b`).
 
 | Secret | Rôle |
 |--------|------|
