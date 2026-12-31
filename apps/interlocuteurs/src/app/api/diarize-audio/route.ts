@@ -84,6 +84,7 @@ function failure(err: unknown, where: string) {
       detail: detail.slice(0, 400),
       retryable: err.retryable,
       ...(err.code ? { code: err.code } : {}),
+      ...(err.alone ? { alone: true } : {}),
     });
   }
   // Unexpected failures (database, runtime) are worth another attempt.

@@ -88,6 +88,7 @@ export async function auditStorageServer() {
     for (let i = 0; i < 7; i++) await stageCutSlice("bob", "fill_cut_1", i, 7, filler, "x");
     const noRoom = await upload(diarize, mp3, "s.mp3");
     refused(noRoom.r, "staging_full");
+    assert.equal(noRoom.r.json.alone, undefined);
     assert.match(noRoom.r.json.error, /espace temporaire/);
     assert.equal(await left(noRoom.base.uploadId), 0);
     refused((await upload(decoupe, mp3, "s.mp3")).r, "staging_full");
@@ -107,7 +108,9 @@ export async function auditStorageServer() {
     budget.setStagingBudget(3 * MIB);
     const grows = await upload(diarize, mp3, "s.mp3");
     assert.equal(grows.r.status, 200);
-    refused(await prepare(grows.base), "staging_full");
+    const tooBig = await prepare(grows.base);
+    refused(tooBig, "staging_full");
+    assert.equal(tooBig.json.alone, true, "a file too large on its own is told apart");
     assert.equal(await left(grows.base.uploadId), 0);
     budget.setStagingBudget(undefined);
     console.log("ok one staging budget across imports, cutting sessions and viewers");

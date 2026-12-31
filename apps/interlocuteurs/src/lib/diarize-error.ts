@@ -5,6 +5,8 @@ export class DiarizeError extends Error {
     readonly status: number,
     readonly retryable = false,
     readonly code?: string,
+    /** The file alone exceeds the shared budget, so waiting will not help. */
+    readonly alone = false,
   ) {
     super(message);
     this.name = "DiarizeError";

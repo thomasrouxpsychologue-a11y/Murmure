@@ -953,6 +953,181 @@ async function main() {
     assert.doesNotMatch(picked, /runDiarize\(/);
     console.log("ok decoupe cut points, time parsing, slices and re-upload");
   }
+  await auditQueue(app);
+}
+
+/** Any number of files may wait; one is imported at a time and a full server keeps them waiting. */
+async function auditQueue(app: string) {
+  const { ImportQueue, ROOM_MESSAGE } = await import("../src/lib/import-queue");
+  type Outcome = import("../src/lib/import-queue").QueueOutcome;
+  const { diarizePartsParallel, isRoomMissing } = await import("../src/lib/diarize-chunks");
+  const desk = readFileSync(join(root, "src/components/DesktopLayout.tsx"), "utf8");
+  for (const page of [app, desk]) {
+    assert.match(page, /type="file"\s+multiple/);
+    assert.match(page, /importPickedFiles\(files/);
+    assert.match(page, /<ImportQueuePanel /);
+  }
+
+  const realFetch = globalThis.fetch;
+  const refusal = async (body: object) => {
+    globalThis.fetch = (async () => Response.json({ error: "Plein.", retryable: false, ...body }, { status: 507 })) as typeof fetch;
+    const gateway = { parts: [new File([new Uint8Array(100)], "a.bin")], chunked: false, method: "server-mp3" as const, uploadName: "a.mp3", uploadMime: "audio/mpeg" };
+    return diarizePartsParallel({ gateway, title: "t", engine: "openai", keepUntilSaved: true, retainSlices: true }).catch((err: unknown) => err);
+  };
+  assert.ok(isRoomMissing(await refusal({ code: "staging_full" })));
+  assert.ok(isRoomMissing(await refusal({ code: "database_full" })));
+  assert.ok(!isRoomMissing(await refusal({ code: "staging_full", alone: true })));
+  globalThis.fetch = realFetch;
+
+  const files = (n: number) => Array.from({ length: n }, (_, i) => new File([new Uint8Array(200)], `seance-${i + 1}.mp3`, { type: "audio/mpeg" }));
+  const settings = { engine: "openai" as const, options: { speakerCount: 2 } };
+  const until = async (ok: () => boolean) => {
+    for (let i = 0; i < 500 && !ok(); i++) await new Promise((r) => setTimeout(r, 10));
+    assert.ok(ok());
+  };
+  const q = new ImportQueue([150]);
+  const seen: string[] = [];
+  let running = 0;
+  let most = 0;
+  let script: Outcome[] = [];
+  let n = 0;
+  const runner = {
+    idle: () => true,
+    run: async (job: { name: string; settings: { options: { speakerCount?: number } } }): Promise<Outcome> => {
+      most = Math.max(most, ++running);
+      await new Promise((r) => setTimeout(r, 1));
+      running--;
+      assert.equal(job.settings.options.speakerCount, 2);
+      const o = script.shift() ?? { kind: "done" as const, uploadId: `audio_queue_${n++}` };
+      if (o.kind === "done") seen.push(job.name);
+      return o;
+    },
+    resume: async (uploadId: string): Promise<Outcome> => ({ kind: "done", uploadId }),
+    abandon: () => undefined,
+    save: async () => true,
+  };
+  q.attach(runner);
+  const states = () => q.snapshot().items.map((i) => i.state);
+  await q.add(files(60), null);
+  assert.equal(states().filter((s) => s === "waiting").length, 60);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(seen.length, 0, "nothing starts before the people step is confirmed");
+
+  script = [{ kind: "room", message: "plein" }];
+  q.confirm(settings);
+  await until(() => q.snapshot().hold?.reason === "room");
+  assert.equal(q.snapshot().hold?.message, ROOM_MESSAGE);
+  assert.equal(states().filter((s) => s === "waiting").length, 60, "a full server keeps every file waiting");
+  await until(() => states().every((s) => s === "done"));
+  assert.deepEqual(seen, files(60).map((f) => f.name));
+  assert.equal(most, 1, "one file at a time");
+
+  script = [{ kind: "failed", message: "vide" }, { kind: "paused", uploadId: "audio_paused_1", message: "pause" }];
+  await q.add([...files(4), new File([new Uint8Array(200)], "notes.pdf", { type: "application/pdf" })], settings);
+  assert.equal(states().length, 5, "a finished list makes way");
+  q.start();
+  await until(() => q.snapshot().hold?.reason === "paused");
+  assert.deepEqual(states(), ["failed", "paused", "waiting", "waiting", "failed"]);
+  assert.ok(q.owns("audio_paused_1"));
+  assert.ok(!q.resume("audio_other_1"));
+  assert.ok(q.resume("audio_paused_1", true));
+  await until(() => !q.hasWork());
+  assert.deepEqual(states(), ["failed", "done", "done", "done", "failed"]);
+  q.retry(q.snapshot().items[0]!.id);
+  await until(() => states()[0] === "done");
+  q.clear();
+  assert.equal(states().length, 0);
+
+  script = Array.from({ length: 3 }, () => ({ kind: "failed" as const, message: "x" }));
+  await q.add(files(5), settings);
+  q.start();
+  await until(() => q.snapshot().hold?.reason === "failures");
+  assert.equal(states().filter((s) => s === "waiting").length, 2);
+  q.clear();
+  await q.add(files(3), null);
+  q.cancelDrafts();
+  assert.equal(states().length, 0);
+  console.log("ok any number of files wait, one at a time, and stay queued while the server is full");
+
+  // Without device storage, Safari keeps the picked files unread and prepares each at its turn.
+  const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { value: { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1" }, configurable: true });
+  try {
+    const chunk = new Uint8Array(1024 * 1024);
+    const large = new File(Array.from({ length: 130 }, () => chunk), "grande.m4a", { type: "audio/mp4" });
+    const phone = new ImportQueue([150]);
+    let sent = 0;
+    let cleared = 0;
+    phone.attach({
+      ...runner,
+      run: async (job: { name: string; gateway?: { parts: File[] } }): Promise<Outcome> => {
+        sent += job.gateway!.parts.reduce((n, p) => n + p.size, 0);
+        return { kind: "done", uploadId: `audio_queue_${n++}` };
+      },
+    });
+    await phone.add([large, ...files(1)], settings, () => cleared++);
+    assert.deepEqual(phone.snapshot().items.map((i) => [i.state, i.unstored]), [["waiting", true], ["waiting", true]]);
+    assert.equal(cleared, 0, "the picker keeps its files while they wait");
+    phone.start();
+    await until(() => !phone.hasWork());
+    assert.deepEqual(phone.snapshot().items.map((i) => i.state), ["done", "done"]);
+    assert.equal(sent, large.size + 200);
+    assert.equal(cleared, 1);
+
+    // A large file already prepared alone is kept when it joins the list.
+    const parts = Array.from({ length: 130 }, (_, i) => new File([chunk], `p${i}.bin`));
+    await phone.addPrepared("seule.m4a", large.size, { parts, chunked: true, method: "server-mp3", uploadName: "seule.m4a", uploadMime: "audio/mp4" }, settings);
+    assert.equal(phone.snapshot().items[0]!.state, "waiting");
+    phone.clear();
+  } finally {
+    if (nav) Object.defineProperty(globalThis, "navigator", nav);
+    else delete (globalThis as { navigator?: unknown }).navigator;
+  }
+  console.log("ok files over 128 MiB wait on Safari without device storage");
+
+  // A list that was running carries on after a reload; one the user stopped waits.
+  const store = new Map<string, string>();
+  const ls = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k), key: (i: number) => [...store.keys()][i] ?? null, get length() { return store.size; } },
+  });
+  Object.defineProperty(globalThis, "navigator", { value: { userAgent: "node" }, configurable: true });
+  try {
+    const { rememberImport } = await import("../src/lib/import-store");
+    const seed = (go: object | null, held = false) => {
+      store.clear();
+      const stored = { uploadName: "a.mp3", uploadMime: "audio/mpeg", size: 200, spool: "1-a" };
+      store.set("interlocuteurs.queue.v1", JSON.stringify([{ id: "file_one_1", name: "a.mp3", size: 200, uploadId: "audio_back_1", settings, stored }, { id: "file_two_2", name: "b.mp3", size: 200, settings, stored }]));
+      if (go) store.set("interlocuteurs.queue.go.v1", JSON.stringify(go));
+      rememberImport({ uploadId: "audio_back_1", title: "a", createdAt: new Date().toISOString(), engine: "openai", options: {}, uploadName: "a.mp3", uploadMime: "audio/mpeg", chunkTotal: 1, sliceBytes: 200, size: 200, streamed: false, fingerprint: "", held, at: Date.now() });
+    };
+    const reopen = async () => {
+      const back = new ImportQueue([150]);
+      const resumed: string[] = [];
+      back.attach({ ...runner, resume: async (uploadId: string): Promise<Outcome> => (resumed.push(uploadId), { kind: "done", uploadId }) });
+      await back.restore();
+      back.goOn();
+      await new Promise((r) => setTimeout(r, 30));
+      return { back, resumed };
+    };
+    seed({ at: Date.now(), entry: "file_one_1", reloads: 0 });
+    const going = await reopen();
+    assert.deepEqual(going.resumed, ["audio_back_1"]);
+    assert.ok(!going.back.hasWork(), "the rest of the list follows");
+    for (const [go, held] of [[null, false], [{ at: Date.now(), entry: "file_one_1", reloads: 3 }, false], [{ at: Date.now(), reloads: 0 }, true], [{ at: Date.now() - 14 * 3600_000, reloads: 0 }, false]] as const) {
+      seed(go, held);
+      const waiting = await reopen();
+      assert.deepEqual(waiting.resumed, []);
+      assert.equal(waiting.back.snapshot().hold?.reason, "restored");
+    }
+  } finally {
+    if (ls) Object.defineProperty(globalThis, "localStorage", ls);
+    else delete (globalThis as { localStorage?: unknown }).localStorage;
+    if (nav) Object.defineProperty(globalThis, "navigator", nav);
+    else delete (globalThis as { navigator?: unknown }).navigator;
+  }
+  console.log("ok a running list carries on after a reload");
 }
 
 main().catch((err) => {

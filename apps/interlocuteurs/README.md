@@ -20,6 +20,16 @@
 - L’option « Noms donnés dans l’ordre de prise de parole » attribue les noms dans cet ordre.
 - La dernière liste est gardée sur l’appareil et peut être reprise ou oubliée.
 
+## File d’attente
+
+- Sur `/mobile`, `/ipad` et `/desktop`, on peut choisir ou déposer autant de fichiers que l’on veut, et en ajouter d’autres pendant le traitement. Un fichier choisi seul suit le parcours habituel ; « Ajouter d’autres fichiers » le place dans la file d’attente.
+- L’étape des personnes présentes et le vocabulaire valent pour tous les fichiers choisis ensemble. Les fichiers ajoutés ensuite, même pendant le traitement, ont leur propre étape des personnes présentes ; le fichier en cours continue pendant ce temps.
+- Les fichiers sont traités un par un, dans l’ordre, par le même chemin qu’un import seul. Chaque résultat rejoint l’historique.
+- En attendant leur tour, les fichiers restent sur l’appareil, copiés dans IndexedDB, et n’occupent aucune place sur le serveur. Après un rechargement, une liste en cours reprend toute seule ; une liste mise en pause, arrêtée par des échecs ou laissée plus de 13 h attend « Reprendre la file d’attente ».
+- Quand le stockage de l’appareil est plein ou indisponible, les fichiers suivants restent en attente sans copie : un message demande de garder la page ouverte, et chaque fichier est lu seulement à son tour, sans limite de taille propre à la file d’attente.
+- Quand l’espace temporaire du serveur ou la base est plein, un message l’indique, les fichiers restent en attente et un nouvel essai part tout seul (après 30 s, puis jusqu’à toutes les 5 min). Un fichier seul refusé pour cette raison rejoint aussi la file d’attente.
+- Un fichier en échec n’arrête pas les suivants, sauf après trois échecs de suite. Une coupure, une session expirée, des crédits épuisés ou un résultat non enregistré mettent la liste en pause.
+
 ## Pipeline anti-502
 
 - Tous les formats, téléphone et ordinateur : le fichier est envoyé en tranches de 192 Kio (`phase=stage`) stockées en SQL. Aucun décodage Web Audio.
@@ -52,7 +62,7 @@
 - `/decoupe` affiche la forme d’onde d’un audio avec un axe temporel, un zoom, un défilement et la lecture. Les coupes se placent au toucher ou au glisser, en saisissant un temps, en N parties égales ou toutes les X secondes.
 - `/api/decoupe` reçoit le fichier en tranches de 192 Kio. ffmpeg calcule la forme d’onde et les coupes par étapes courtes ; chaque morceau revient en tranches de 192 Kio au plus. Aucun décodage Web Audio : la lecture passe par un élément `<audio>`, avec des extraits MP3 du serveur si le navigateur ne lit pas le format.
 - L’export garde le format d’origine quand c’est possible (MP3, M4A, OGG, Opus, WEBM, WAV, FLAC, AIFF, CAF, WMA), sinon MP3 ou WAV. « Tout exporter » produit une archive ZIP. Le navigateur garde au plus 256 Mio d’exports sur téléphone et tablette (2 Gio sur ordinateur) ; les conversions sont ajustées pour tenir dans cette limite. Un morceau de plus de 32 Mio est récupéré pendant sa découpe, par tranches d’environ 16 Mio aussitôt effacées de la base. Un morceau de plus de 256 Mio tiré d’un gros fichier est lu directement (MP3) ou construit par fenêtres (AAC, FLAC, WAV, MP3).
-- « Importer ce morceau » envoie le morceau vers `/mobile`, `/ipad` ou `/desktop`, où il suit l’import habituel, étape des personnes présentes comprise.
+- « Importer ce morceau » envoie le morceau vers `/mobile`, `/ipad` ou `/desktop`, où il suit l’import habituel, étape des personnes présentes comprise, ou rejoint la file d’attente s’il y en a une. « Importer les N morceaux » place tous les morceaux dans la file d’attente, chacun copié sur l’appareil dès qu’il est découpé.
 - Jusqu’à 8 h et 256 Mio envoyés (environ 74 kbit/s sur 8 h) : le fichier est gardé entier dans la base. Un WAV PCM plus lourd (jusqu’à 4 Gio) est réduit en mono pendant l’envoi. Jusqu’à 2000 morceaux, affichés par pages de 200.
 
 ## Limites
@@ -63,7 +73,8 @@
 | Durée d’un enregistrement | 8 h | L’audio préparé occupe 28 Mio par heure dans ce budget, soit 221 Mio pour 8 h ; la page ouverte pilote tout l’import, environ 10 min par heure d’audio. |
 | MP3 ou AAC brut importé | 1,25 Gio | Couvre 8 h jusqu’à environ 370 kbit/s, donc les 256 kbit/s annoncés par Plaud (879 Mio) et le maximum du MP3, 320 kbit/s (1,1 Gio). |
 | Autres formats et `/decoupe` | 256 Mio envoyés (4 Gio pour un WAV PCM) | Le fichier gardé entier et 8 h d’audio préparé tiennent ensemble dans le budget ; 4 Gio est le maximum d’un en-tête WAV. |
-| Imports ouverts par utilisateur | 8 | Une séance de 2 h occupe environ 60 Mio, huit remplissent le budget. Pour des imports de 8 h, le budget en arrête au-delà de deux. Au neuvième, le plus ancien est effacé. |
+| Fichiers en attente | Illimité | Les fichiers attendent sur l’appareil et sont traités un par un. |
+| Imports ouverts par utilisateur | Aucun nombre fixe | Seul le budget d’audio temporaire de 512 Mio les limite ; chaque import y compte 256 Kio en plus de son audio. Les imports abandonnés cèdent leur place ou expirent après 12 h ; quand il est plein, la file d’attente patiente. |
 | Export de `/decoupe` | 2 Gio sur ordinateur, 256 Mio sur téléphone et tablette | En-têtes WAV et ZIP ; mémoire d’un onglet iOS Safari. |
 | Morceaux dans `/decoupe` | 2000 | Chaque morceau demande ses propres requêtes. |
 | Personnes présentes ou nombre choisi | 1 à 20 | Au-delà de 6 voix dans un même passage de 45 s, le rapprochement des voix perd en fiabilité. |
@@ -91,7 +102,7 @@
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-30h`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-30i`).
 
 | Secret | Rôle |
 |--------|------|
