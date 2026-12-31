@@ -22,6 +22,7 @@ Application web (téléphone + ordinateur) pour **résumer** une diarisation **t
 - Recevoir une narration depuis Interlocuteurs (handoff / presse-papiers / JSON Compte)
 - Importer un fichier texte (`.md`, `.txt`) ou coller une diarisation
 - Lire les notes mises en forme (titres, locuteurs en couleur, paragraphes), texte intégral ; « Modifier le texte » ouvre l’éditeur
+- Si la diarisation contient plusieurs séances, réunions ou dipôles, chaque partie s’affiche à part (notes et locuteurs) ; le plan et le compte rendu se choisissent partie par partie
 - `/ipad` : confort tactile, une colonne en portrait, plan à côté des notes en paysage
 - Choisir un plan de compte rendu (séance / réunion / dipôle), rédiger, valider dans le journal
 - Persistance IndexedDB (v1 — pas de sync multi-appareil)
@@ -71,7 +72,7 @@ npm run dev
 
 Ouvrir [http://127.0.0.1:3000](http://127.0.0.1:3000) → choisir Téléphone, iPad ou Ordinateur.
 
-Tests de la mise en forme, des textes longs et de l’échange avec Interlocuteurs : `npm test` (Node 22.18+).
+Tests de la mise en forme, des textes longs, de l’échange avec Interlocuteurs et du découpage en parties : `npm test` (Node 22.18+).
 
 Sans `OPENAI_API_KEY`, l’app fonctionne en mode démo (squelettes Markdown).
 

@@ -9,7 +9,13 @@ import { JournalList } from "./JournalList";
 import { EntryDetail } from "./EntryDetail";
 import { DocPreview } from "./DocPreview";
 import { EditableNotes } from "./NotesView";
+import { SessionPartsPanel } from "./SessionPartsPanel";
 import { resolveNotes } from "../lib/notes-format";
+import {
+  sourceForSplit,
+  splitSessions,
+  type SessionPart,
+} from "../lib/session-parts";
 import { ReportKindPicker } from "./ReportKindPicker";
 import { ReportProgress } from "./ReportProgress";
 import { isLongReport, REPORT_MAX_CHARS, REPORT_TOO_LONG, type LongProgress } from "../lib/long-report";
@@ -65,7 +71,39 @@ type Draft = {
   reportMd?: string;
   diarizationMd?: string;
   diarization?: DiarizationResult;
+  parts?: SessionPart[];
+  selectedPart?: number;
+  savedParts?: boolean[];
+  treatAsSingle?: boolean;
 };
+
+function multiParts(draft: Draft | null): SessionPart[] | null {
+  if (!draft?.parts || draft.treatAsSingle || draft.parts.length < 2) return null;
+  return draft.parts;
+}
+
+function selectedSession(draft: Draft): SessionPart | null {
+  const parts = multiParts(draft);
+  if (!parts) return null;
+  return parts[draft.selectedPart ?? 0] ?? parts[0] ?? null;
+}
+
+function applySplit(draft: Draft): Draft {
+  const split = splitSessions(
+    sourceForSplit({ diarizationMd: draft.diarizationMd, transcript: draft.transcript }),
+  );
+  if (!split.multiple) {
+    return { ...draft, parts: undefined, selectedPart: 0, savedParts: undefined, treatAsSingle: false };
+  }
+  return {
+    ...draft,
+    parts: split.parts,
+    selectedPart: Math.min(draft.selectedPart ?? 0, split.parts.length - 1),
+    savedParts: split.parts.map((_, i) => Boolean(draft.savedParts?.[i])),
+    treatAsSingle: draft.treatAsSingle ?? false,
+    title: split.parts[0]?.title || draft.title,
+  };
+}
 
 function newId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
@@ -131,6 +169,39 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
   const ingestInterlocuteursHandoff = useCallback(
     async (handoff: InterlocuteursHandoffV1) => {
       const ingested = ingestInterlocuteursPayload(handoff);
+      const split = splitSessions(
+        sourceForSplit({
+          diarizationMd: ingested.diarizationMd,
+          transcript: ingested.transcript,
+        }),
+      );
+      if (split.multiple) {
+        const next = applySplit({
+          fileName: ingested.sourceLabel,
+          transcript: ingested.transcript,
+          title: ingested.title.trim() || defaultTitle(new Date()),
+          demoMode: false,
+          diarizationMd: ingested.diarizationMd,
+          diarization:
+            ingested.diarization &&
+            typeof ingested.diarization === "object" &&
+            Array.isArray((ingested.diarization as DiarizationResult).segments)
+              ? (ingested.diarization as DiarizationResult)
+              : undefined,
+        });
+        setDraft(next);
+        if (next.parts?.[0]?.kindHint) setReportKind(next.parts[0].kindHint);
+        setImportPhase({
+          kind: "plan",
+          fileName: ingested.sourceLabel,
+          transcript: ingested.transcript,
+        });
+        setView("home");
+        announceStepDone(
+          `${split.parts.length} parties détectées. Chaque partie se traite à part.`,
+        );
+        return;
+      }
       const now = new Date().toISOString();
       const entry: DiaryEntry = {
         id: newId(),
@@ -253,29 +324,33 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
   const draftTranscript = draft?.transcript;
   const draftMd = draft?.diarizationMd;
   const draftDiarization = draft?.diarization;
+  const draftPart = draft ? selectedSession(draft) : null;
   const draftNotes = useMemo(
     () =>
       draftTranscript === undefined
         ? null
         : resolveNotes({
-            transcript: draftTranscript,
-            diarizationMd: draftMd,
-            diarization: draftDiarization,
+            transcript: draftPart?.transcript ?? draftTranscript,
+            diarizationMd: draftPart?.text ?? draftMd,
+            diarization: draftPart ? undefined : draftDiarization,
           }).notes,
-    [draftTranscript, draftMd, draftDiarization],
+    [draftTranscript, draftMd, draftDiarization, draftPart],
   );
 
   /** Edit the Markdown source when there is one, so its structure follows. */
   function editDraftText(value: string) {
     if (!draft) return;
     if (draft.diarizationMd !== undefined) {
-      setDraft({
-        ...draft,
-        diarizationMd: value,
-        transcript: markdownToPlainTranscript(value),
-      });
+      setDraft(
+        applySplit({
+          ...draft,
+          diarizationMd: value,
+          transcript: markdownToPlainTranscript(value),
+          treatAsSingle: false,
+        }),
+      );
     } else {
-      setDraft({ ...draft, transcript: value });
+      setDraft(applySplit({ ...draft, transcript: value, treatAsSingle: false }));
     }
   }
 
@@ -305,7 +380,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
         return;
       }
 
-      const next: Draft = {
+      const next = applySplit({
         fileName: ingested.sourceLabel,
         transcript: ingested.transcript,
         title: ingested.title.trim() || defaultTitle(new Date()),
@@ -319,15 +394,20 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
           )
             ? (ingested.diarization as DiarizationResult)
             : undefined,
-      };
+      });
       if (gen !== importGenRef.current) return;
       setDraft(next);
+      if (next.parts?.[0]?.kindHint) setReportKind(next.parts[0].kindHint);
       setImportPhase({
         kind: "plan",
         fileName: ingested.sourceLabel,
         transcript: ingested.transcript,
       });
-      announceStepDone("Étape terminée : texte prêt. Choisissez le plan.");
+      announceStepDone(
+        next.parts && next.parts.length > 1
+          ? `Étape terminée : ${next.parts.length} parties détectées. Choisissez une partie, puis le plan.`
+          : "Étape terminée : texte prêt. Choisissez le plan.",
+      );
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : "Import texte impossible.";
@@ -340,7 +420,34 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
 
   async function saveRawTranscriptOnly() {
     if (!draft?.transcript.trim()) return;
+    const parts = multiParts(draft);
     const now = new Date();
+    if (parts) {
+      let lastId = "";
+      for (const part of parts) {
+        const entry: DiaryEntry = {
+          id: newId(),
+          createdAt: now.toISOString(),
+          updatedAt: now.toISOString(),
+          title: part.title,
+          transcript: part.transcript,
+          diarizationMd: part.text.trim() || undefined,
+          source: "upload",
+          demoMode: draft.demoMode,
+        };
+        await withIdbTimeout(() => saveEntry(entry), 4000, "saveRawPart");
+        lastId = entry.id;
+      }
+      await refresh();
+      announceStepDone(
+        `${parts.length} parties enregistrées séparément dans le journal.`,
+      );
+      setActiveId(lastId);
+      setView("journal");
+      setDraft(null);
+      setImportPhase({ kind: "done", fileName: draft.fileName });
+      return;
+    }
     const entry: DiaryEntry = {
       id: newId(),
       createdAt: now.toISOString(),
@@ -369,9 +476,20 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
     setImportPhase({ kind: "plan", fileName: draft.fileName, transcript: draft.transcript });
   }
 
+  function writingSlice(current: Draft) {
+    const part = selectedSession(current);
+    return {
+      transcript: part?.transcript ?? current.transcript,
+      title: part?.title ?? current.title,
+      markdown: part?.text ?? current.diarizationMd,
+    };
+  }
+
   /** Step 3 → 4 : plan chosen, ChatGPT writes, show docx preview. */
   async function runPlanAndShowDocx() {
     if (!draft?.transcript.trim()) return;
+    const slice = writingSlice(draft);
+    if (!slice.transcript.trim()) return;
     const tpl = getReportTemplate(reportKind);
     setWriteBusy(true);
     setImportPhase({
@@ -380,18 +498,22 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
       planLabel: tpl.shortLabel,
       writing: true,
     });
-    announceStepDone(`Étape terminée : plan « ${tpl.shortLabel} » choisi.`);
+    announceStepDone(
+      selectedSession(draft)
+        ? `Étape terminée : plan « ${tpl.shortLabel} » choisi pour « ${slice.title} ».`
+        : `Étape terminée : plan « ${tpl.shortLabel} » choisi.`,
+    );
 
     let markdown = "";
-    const date = sessionDate({ markdown: draft.diarizationMd, transcript: draft.transcript });
-    if (isLongReport(draft.transcript, reportKind)) {
+    const date = sessionDate({ markdown: slice.markdown, transcript: slice.transcript });
+    if (isLongReport(slice.transcript, reportKind)) {
       const stop = new AbortController();
       writeStop.current = stop;
       setWriteError(null);
       try {
         const rData = await requestLongReport({
-          transcript: draft.transcript,
-          title: draft.title,
+          transcript: slice.transcript,
+          title: slice.title,
           createdAt: new Date().toISOString(),
           sessionDate: date,
           kind: reportKind,
@@ -425,8 +547,8 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
-                transcript: draft.transcript,
-                title: draft.title,
+                transcript: slice.transcript,
+                title: slice.title,
                 createdAt: new Date().toISOString(),
                 sessionDate: date,
                 kind: reportKind,
@@ -462,10 +584,10 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
     if (!markdown) {
       markdown = emptyReportMarkdown({
         kind: reportKind,
-        title: draft.title,
+        title: slice.title,
         createdAt: new Date().toISOString(),
         sessionDate: date,
-        transcriptHint: draft.transcript,
+        transcriptHint: slice.transcript,
       });
     }
 
@@ -490,14 +612,15 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
       planLabel: tpl.shortLabel,
     });
     const now = new Date();
+    const part = selectedSession(draft);
     const entry: DiaryEntry = {
       id: newId(),
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
-      title: draft.title,
-      transcript: draft.transcript,
-      diarizationMd: draft.diarizationMd?.trim() || undefined,
-      diarization: draft.diarization,
+      title: part?.title ?? draft.title,
+      transcript: part?.transcript ?? draft.transcript,
+      diarizationMd: (part?.text ?? draft.diarizationMd)?.trim() || undefined,
+      diarization: part ? undefined : draft.diarization,
       reportKind: draft.reportKind || reportKind,
       reportMd: draft.reportMd,
       source: "upload",
@@ -505,6 +628,33 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
     };
     await withIdbTimeout(() => saveEntry(entry), 4000, "saveEntry");
     await refresh();
+    const parts = multiParts(draft);
+    if (parts) {
+      const savedParts = parts.map((_, i) =>
+        i === (draft.selectedPart ?? 0) ? true : Boolean(draft.savedParts?.[i]),
+      );
+      const nextUnsaved = savedParts.findIndex((done) => !done);
+      if (nextUnsaved >= 0) {
+        setDraft({
+          ...draft,
+          savedParts,
+          selectedPart: nextUnsaved,
+          reportMd: undefined,
+          reportKind: undefined,
+        });
+        const hint = parts[nextUnsaved]?.kindHint;
+        if (hint) setReportKind(hint);
+        setImportPhase({
+          kind: "plan",
+          fileName: draft.fileName,
+          transcript: draft.transcript,
+        });
+        announceStepDone(
+          `Partie ${(draft.selectedPart ?? 0) + 1} enregistrée. Passez à la partie ${nextUnsaved + 1}.`,
+        );
+        return;
+      }
+    }
     setImportPhase({
       kind: "done",
       fileName: draft.fileName,
@@ -622,7 +772,9 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
     importPhase.kind === "error" ||
     importPhase.kind === "done";
   const tpl = getReportTemplate(reportKind);
-  const tooLong = (draft?.transcript.trim().length ?? 0) > REPORT_MAX_CHARS;
+  const writeSlice = draft ? writingSlice(draft) : null;
+  const tooLong = (writeSlice?.transcript.trim().length ?? 0) > REPORT_MAX_CHARS;
+  const partsNow = multiParts(draft);
 
   return (
     <div className={`shell shell-${surface}`}>
@@ -662,8 +814,8 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
 
       <main className="main">
         {view === "home" ? (
-          <div
-              className={`home home-${surface}${showFileStep ? "" : " has-draft"}`}
+            <div
+              className={`home home-${surface}${showFileStep ? "" : " has-draft"}${partsNow && importPhase.kind === "plan" ? " has-parts" : ""}`}
             >
             <nav className="surface-nav" aria-label="Surface">
               <Link href="/" className="nav-home">
@@ -739,22 +891,54 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
               >
                 <div className="pipeline-main">
                   <p className="pipeline-step-label">2 — Texte (intégral)</p>
-                  <EditableNotes
-                    notes={draftNotes}
-                    fallbackTitle={draft.title}
-                    value={draft.diarizationMd ?? draft.transcript}
-                    onChange={editDraftText}
-                    editorLabel="Texte complet"
-                    extraActions={
-                      <a href="#choix-du-plan" className="ghost-btn jump-to-plan">
-                        Choisir le plan ↓
-                      </a>
-                    }
-                  />
+                  {partsNow ? (
+                    <>
+                      <SessionPartsPanel
+                        parts={partsNow}
+                        selected={draft.selectedPart ?? 0}
+                        saved={draft.savedParts}
+                        onSelect={(index) => {
+                          const hint = partsNow[index]?.kindHint;
+                          setDraft({ ...draft, selectedPart: index, reportMd: undefined });
+                          if (hint) setReportKind(hint);
+                        }}
+                        onTreatAsSingle={() =>
+                          setDraft({ ...draft, treatAsSingle: true, selectedPart: 0 })
+                        }
+                      />
+                      <details className="session-source">
+                        <summary>Modifier le texte importé</summary>
+                        <label className="field">
+                          <span>Texte complet</span>
+                          <textarea
+                            className="raw-full-editor notes-editor"
+                            rows={12}
+                            value={draft.diarizationMd ?? draft.transcript}
+                            onChange={(e) => editDraftText(e.target.value)}
+                          />
+                        </label>
+                      </details>
+                    </>
+                  ) : (
+                    <EditableNotes
+                      notes={draftNotes}
+                      fallbackTitle={draft.title}
+                      value={draft.diarizationMd ?? draft.transcript}
+                      onChange={editDraftText}
+                      editorLabel="Texte complet"
+                      extraActions={
+                        <a href="#choix-du-plan" className="ghost-btn jump-to-plan">
+                          Choisir le plan ↓
+                        </a>
+                      }
+                    />
+                  )}
                   <p className="pipeline-note">
-                    Totalité du texte conservée
+                    {partsNow
+                      ? `${partsNow.length} parties distinctes. Le compte rendu ne lit que la partie choisie`
+                      : "Totalité du texte conservée"}
                     {draft.transcript.length
-                      ? ` (${draft.transcript.length.toLocaleString("fr-FR")} caractères)`
+                      ? ` (${(writeSlice?.transcript ?? draft.transcript).length.toLocaleString("fr-FR")} caractères)`
                       : ""}
                     {draft.diarizationMd
                       ? " · diarisation Markdown jointe"
@@ -766,11 +950,19 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                     className="ghost-btn"
                     onClick={() => void saveRawTranscriptOnly()}
                   >
-                    Enregistrer le texte brut dans le journal
+                    {partsNow
+                      ? "Enregistrer chaque partie dans le journal"
+                      : "Enregistrer le texte brut dans le journal"}
                   </button>
                 </div>
                 <aside className="pipeline-aside" id="choix-du-plan">
                   <p className="pipeline-step-label">3 — Choix du plan</p>
+                  {partsNow ? (
+                    <p className="pipeline-note">
+                      Plan pour la partie {(draft.selectedPart ?? 0) + 1} —{" "}
+                      {partsNow[draft.selectedPart ?? 0]?.title}
+                    </p>
+                  ) : null}
                   <ReportKindPicker
                     value={reportKind}
                     onChange={setReportKind}
@@ -788,7 +980,11 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                     disabled={writeBusy || tooLong}
                     onClick={() => void runPlanAndShowDocx()}
                   >
-                    {writeBusy ? "Rédaction…" : `Rédiger « ${tpl.shortLabel} » → document`}
+                    {writeBusy
+                      ? "Rédaction…"
+                      : partsNow
+                        ? `Rédiger « ${tpl.shortLabel} » pour cette partie → document`
+                        : `Rédiger « ${tpl.shortLabel} » → document`}
                   </button>
                 </aside>
               </section>
@@ -824,7 +1020,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                       className="ghost-btn"
                       onClick={() =>
                         downloadMarkdownAsDocx(
-                          `${getReportTemplate(draft.reportKind || reportKind).shortLabel}_${draft.title}`,
+                          `${getReportTemplate(draft.reportKind || reportKind).shortLabel}_${writeSlice?.title ?? draft.title}`,
                           draft.reportMd!,
                         )
                       }
