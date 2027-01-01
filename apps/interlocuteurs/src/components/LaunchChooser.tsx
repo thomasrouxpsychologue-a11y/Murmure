@@ -10,7 +10,9 @@ import { resultMeta } from "../lib/history-types";
 import type { ApiStatus } from "../lib/use-diarize";
 import { useSavedResult } from "../lib/use-history";
 import { DiarizationHistory } from "./DiarizationHistory";
+import { handOffPiece } from "../lib/cut-handoff";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
+import type { PartResume } from "./SessionAudioParts";
 
 /**
  * Root entry: choose phone, iPad or desktop surface.
@@ -127,6 +129,11 @@ export function LaunchChooser() {
             saveState={saved.saveState}
             saveError={saved.saveError}
             onRetrySave={saved.retrySave}
+            historyId={saved.entry.id}
+            onResumePart={(resume: PartResume) => {
+              handOffPiece(resume.file, { speakerCount: resume.speakerCount, people: resume.people });
+              router.push(`/${surface}`);
+            }}
           />
         ) : null}
 

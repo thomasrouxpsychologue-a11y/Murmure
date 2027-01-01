@@ -9,6 +9,7 @@ import type { useDiarize } from "../lib/use-diarize";
 import { useKeptPicker } from "../lib/use-kept-picker";
 import { DiarizationHistory } from "./DiarizationHistory";
 import { DiarizeResultPanel } from "./DiarizeResultPanel";
+import type { PartResume } from "./SessionAudioParts";
 import { ImportQueuePanel } from "./ImportQueuePanel";
 import { PausedImports } from "./PausedImports";
 import { PlaudCloudPanel } from "./PlaudCloudPanel";
@@ -314,6 +315,13 @@ export function DesktopLayout({ d, canImport, step, ipad = false }: Props) {
               transcriptFirst={ipad}
               // iPad hands off to Murmure the Safari-safe way, like the phone.
               surface={ipad ? "mobile" : "desktop"}
+              historyId={d.saved.entry?.id ?? null}
+              onResumePart={(resume: PartResume) => {
+                void d.importPickedFile(resume.file, () => undefined, {
+                  speakerCount: resume.speakerCount,
+                  people: resume.people,
+                });
+              }}
             />
           ) : null}
         </div>

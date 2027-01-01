@@ -509,6 +509,42 @@ async function main() {
   assert.deepEqual(nameSpeakers(talkOf(silent), { people: ["Paul", "Nadia"], count: 2 }).people, ["Paul", "Nadia"]);
   console.log("ok people present: names, implied count, reuse, reliable naming only");
 
+  {
+    const { detectPartStarts, partsFromStarts, splitDiarization } = await import("../src/lib/diarization-parts");
+    const result = {
+      title: "Deux séances",
+      createdAt: "2027-01-01T00:00:00.000Z",
+      method: "demo",
+      durationSec: 40,
+      rawSegmentCount: 6,
+      speakers: [
+        { id: "s1", label: "Camille" },
+        { id: "s2", label: "Thomas" },
+        { id: "s3", label: "Léa" },
+      ],
+      segments: [
+        { id: "a", speakerId: "s1", start: 0.2, end: 4, text: "Bonjour, on commence la séance." },
+        { id: "b", speakerId: "s2", start: 4.2, end: 9, text: "Oui, je suis prêt à parler de la semaine." },
+        { id: "c", speakerId: "s1", start: 9.2, end: 14, text: "Merci, à la semaine prochaine. Fin de la séance." },
+        { id: "d", speakerId: "s1", start: 18, end: 22, text: "Bonjour, on ouvre la séance suivante." },
+        { id: "e", speakerId: "s3", start: 22.2, end: 28, text: "Je suis Léa, je participe aussi aujourd’hui." },
+        { id: "f", speakerId: "s2", start: 28.2, end: 36, text: "Nous pouvons commencer cette nouvelle réunion." },
+      ],
+    };
+    const starts = detectPartStarts(result.segments);
+    assert.deepEqual(starts, [3]);
+    const parts = splitDiarization(result);
+    assert.equal(parts.length, 2);
+    assert.equal(parts[0]!.speakerCount, 2);
+    assert.equal(parts[1]!.speakerCount, 3);
+    assert.equal(parts[0]!.startMs, 0);
+    assert.equal(parts[0]!.endMs, 18000);
+    assert.equal(parts[1]!.startMs, 18000);
+    assert.equal(parts[1]!.endMs, 40000);
+    assert.equal(partsFromStarts(result, [3])[1]!.speakerLabels.join(","), "Camille,Léa,Thomas");
+    console.log("ok diarization parts keep each span and its exact speaker count");
+  }
+
   // A failed import stops its other requests and names the failing step.
   const realFetch = globalThis.fetch;
   {
@@ -1065,7 +1101,7 @@ async function main() {
     assert.ok(handoff.hasPendingPiece());
     assert.equal(handoff.takePendingPiece(), sent);
     assert.ok(!handoff.hasPendingPiece());
-    assert.match(app, /takePendingPiece\(\);\s*if \(file\) void importPickedFile\(file/);
+    assert.match(app, /takePendingPiece\(\);\s*(?:const hint = takePendingResume\(\);\s*)?if \(file\) void importPickedFile\(file/);
     const hook = readFileSync(join(root, "src/lib/use-diarize.ts"), "utf8");
     const picked = hook.slice(hook.indexOf("const importPickedFile"), hook.indexOf("const startImport"));
     assert.match(picked, /setAwaiting\(/);

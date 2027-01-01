@@ -2,10 +2,17 @@
 
 export type ImportSurface = "mobile" | "ipad" | "desktop";
 
-let pending: File | null = null;
+export type ResumeHint = {
+  speakerCount: number;
+  people: string[];
+};
 
-export function handOffPiece(file: File) {
+let pending: File | null = null;
+let resume: ResumeHint | null = null;
+
+export function handOffPiece(file: File, hint?: ResumeHint) {
   pending = file;
+  resume = hint ?? null;
 }
 
 export function hasPendingPiece(): boolean {
@@ -16,6 +23,12 @@ export function takePendingPiece(): File | null {
   const f = pending;
   pending = null;
   return f;
+}
+
+export function takePendingResume(): ResumeHint | null {
+  const hint = resume;
+  resume = null;
+  return hint;
 }
 
 export function detectSurface(): ImportSurface {
