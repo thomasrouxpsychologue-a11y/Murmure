@@ -965,7 +965,13 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
             <h1 className="headline">Résumé</h1>
             <p className="lede">
               1 diarisation texte → 2 texte prêt → 3 plan → 4 document → 5
-              validation. Pas d’audio — l’étape 1 se fait dans Interlocuteurs.
+              validation. Pas d’audio pour le résumé — l’étape 1 se fait dans
+              Interlocuteurs. Le découpage d’un enregistrement par séance est
+              sur{" "}
+              <Link href="/seances" className="sister-link">
+                Audio par séance
+              </Link>
+              .
             </p>
             <p className="lede sister-lede">
               Diarisation Plaud :{" "}

@@ -2,7 +2,7 @@
 
 Application web (téléphone + ordinateur) pour **résumer** une diarisation **texte** : plan → document → journal.
 
-**Pas d’audio dans Murmure.** La diarisation Plaud vit dans l’app sœur **Interlocuteurs** (`apps/interlocuteurs`).
+Le **résumé** de Murmure part d’un texte. La diarisation Plaud vit dans l’app sœur **Interlocuteurs** (`apps/interlocuteurs`). Murmure peut aussi **découper un enregistrement par séance** (`/seances`) : une copie par séance, original intact, sans diarisation.
 
 ## Deux apps
 
@@ -24,6 +24,7 @@ Application web (téléphone + ordinateur) pour **résumer** une diarisation **t
 - Lire les notes mises en forme (titres, locuteurs en couleur, paragraphes), texte intégral ; « Modifier le texte » ouvre l’éditeur
 - Si la diarisation contient plusieurs séances, réunions ou dipôles, chaque partie s’affiche à part (notes et locuteurs) ; le plan et le compte rendu se choisissent partie par partie
 - Découper automatiquement une diarisation d’après le texte (titres, dates, séparateurs, fins de séance, contenu de la narration). Si le texte est une seule partie, Murmure le dit. Les coupes restent modifiables à la main : horodatage, passage, ou point du texte. Chaque coupe crée une partie, avec ses notes et son propre résumé
+- Découper un enregistrement audio par séance (`/seances`) : l’original est conservé tel quel, chaque séance reçoit un fichier à part. Ce n’est pas une diarisation
 - `/ipad` : confort tactile, une colonne en portrait, plan à côté des notes en paysage
 - Choisir un plan de compte rendu (séance / réunion / dipôle), rédiger, valider dans le journal
 - Persistance IndexedDB (v1 — pas de sync multi-appareil)
@@ -62,7 +63,7 @@ En local, lancer Murmure sur le port 3000 et Interlocuteurs sur le port 3010.
 
 ## HTTP 413 (Payload Too Large)
 
-Sur l’hébergement Cursor, un **413** signifie que la requête dépasse la limite de taille de la passerelle. Historiquement, Murmure le déclenchait en envoyant de l’**audio** (`/api/transcribe`, `/api/diarize-audio`). Ces routes ont été **retirées** : plus d’upload audio, donc plus de 413 « fichier trop lourd » côté Murmure. Les routes texte (`/api/report`, `/api/diarize`) refusent aussi les corps excessifs avec un message clair.
+Sur l’hébergement Cursor, un **413** signifie que la requête dépasse la limite de taille de la passerelle. Historiquement, Murmure le déclenchait en envoyant de l’**audio** pour transcription ou diarisation (`/api/transcribe`, `/api/diarize-audio`). Ces routes ont été **retirées**. Le résumé n’envoie toujours pas d’audio. Le découpage par séance (`/api/seances`) accepte un enregistrement borné et refuse un fichier trop volumineux. Les routes texte (`/api/report`, `/api/diarize`) refusent aussi les corps excessifs avec un message clair.
 
 ## Démarrage local
 
@@ -73,7 +74,7 @@ npm run dev
 
 Ouvrir [http://127.0.0.1:3000](http://127.0.0.1:3000) → choisir Téléphone, iPad ou Ordinateur.
 
-Tests de la mise en forme, des textes longs, de l’échange avec Interlocuteurs et du découpage en parties : `npm test` (Node 22.18+).
+Tests de la mise en forme, des textes longs, de l’échange avec Interlocuteurs, du découpage en parties et du découpage audio par séance : `npm test` (Node 22.18+).
 
 Sans `OPENAI_API_KEY`, l’app fonctionne en mode démo (squelettes Markdown).
 
@@ -87,7 +88,7 @@ Interlocuteurs en local : `cd apps/interlocuteurs && npm run dev` → port 3010.
 
 ## Structure
 
-- `src/app` — Murmure (pages `/`, `/mobile`, `/ipad`, `/desktop` + API report / diarize texte / status / summarize / interlocuteurs)
+- `src/app` — Murmure (pages `/`, `/mobile`, `/ipad`, `/desktop`, `/seances` + API report / diarize texte / status / summarize / interlocuteurs / seances)
 - `src/components` — UI (chooser, import texte, journal, détail)
 - `src/lib` — IndexedDB, OpenAI texte, templates CR, ingest texte, mise en forme des notes (`notes-format.ts`)
 - `apps/interlocuteurs` — diarisation audio dédiée
