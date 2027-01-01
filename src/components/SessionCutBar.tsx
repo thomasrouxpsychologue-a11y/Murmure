@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import {
   autoCutProposal,
   cutsForPartCount,
+  cutsFromEndMarker,
   cutsFromMarkers,
   findCutByClock,
   findCutByPassage,
@@ -104,6 +105,20 @@ export function SessionCutBar({
     onCutInto?.(found.cuts, found.cuts.length + 1);
   }
 
+  function applyEndMarker(end: number) {
+    const found = cutsFromEndMarker(source, end, cutLines);
+    if (!found.ok) {
+      setNotice(null);
+      setError(found.error);
+      return;
+    }
+    setError(null);
+    setNotice(
+      "La partie en cours s’arrête à ce marqueur de fin. Le texte suivant commence la partie suivante.",
+    );
+    onCutInto?.(found.cuts, found.cuts.length + 1);
+  }
+
   function placeMovedCut(line: number) {
     if (movingFrom == null || !onMoveCut) return;
     if (line === movingFrom) {
@@ -130,9 +145,10 @@ export function SessionCutBar({
         Découpez automatiquement d’après le texte, y compris les mots de début
         comme bonjour ou bonsoir, les mots de fin comme au revoir, à bientôt
         ou bonne journée, et un changement de noms ou de prénoms. Vous pouvez
-        aussi indiquer le nombre de parties, poser un marqueur de début et un
-        marqueur de fin dans le texte, ou couper à un horodatage, à un passage,
-        ou à un point du texte. Ensuite, déplacez, ajoutez ou retirez une coupe.
+        aussi indiquer le nombre de parties, poser un marqueur de fin dans le
+        texte pour arrêter la partie en cours, poser un marqueur de début et
+        un marqueur de fin, ou couper à un horodatage, à un passage, ou à un
+        point du texte. Ensuite, déplacez, ajoutez ou retirez une coupe.
       </p>
 
       <div className="session-cut-auto">
@@ -256,8 +272,10 @@ export function SessionCutBar({
       <div className="session-cut-markers" data-testid="session-cut-markers">
         <p className="session-cut-kicker">Marqueurs dans le texte</p>
         <p className="pipeline-note">
-          Posez un marqueur de début et un marqueur de fin sur deux passages.
-          Dès que les deux sont posés, le texte entre les deux devient une partie distincte.
+          Posez un marqueur de fin sur un passage : la partie en cours s’arrête
+          là, même sans marqueur de début, et le texte suivant devient le début
+          de la partie suivante. Un marqueur de début et un marqueur de fin
+          délimitent encore le passage entre les deux.
         </p>
         <p className="status-line" role="status" data-testid="session-marker-status">
           {markerStart == null && markerEnd == null
@@ -309,7 +327,7 @@ export function SessionCutBar({
                       setMarkerEnd(point.line);
                       setError(null);
                       if (markerStart != null) applyMarkers(markerStart, point.line);
-                      else setNotice("Marqueur de fin posé dans le texte.");
+                      else applyEndMarker(point.line);
                     }}
                   >
                     {isEnd ? "Fin posée" : "Marqueur de fin"}
@@ -339,10 +357,11 @@ export function SessionCutBar({
           type="button"
           className="solid-btn"
           data-testid="session-marker-apply"
-          disabled={markerStart == null || markerEnd == null}
+          disabled={markerEnd == null}
           onClick={() => {
-            if (markerStart == null || markerEnd == null) return;
-            applyMarkers(markerStart, markerEnd);
+            if (markerEnd == null) return;
+            if (markerStart != null) applyMarkers(markerStart, markerEnd);
+            else applyEndMarker(markerEnd);
           }}
         >
           Délimiter cette partie

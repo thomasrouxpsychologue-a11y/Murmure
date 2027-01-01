@@ -11,6 +11,7 @@ import {
   partsFromStarts,
   resultForParts,
   startsForPartCount,
+  startsFromEndMarker,
   startsFromMarkers,
   type DiarizationPart,
 } from "../lib/diarization-parts";
@@ -115,6 +116,17 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
     setSelected(0);
   }
 
+  function applyEndMarker(end: number) {
+    const found = startsFromEndMarker(partResult, end, starts);
+    if (!found.ok) {
+      setError(found.error);
+      return;
+    }
+    setError(null);
+    applyStarts(found.starts);
+    setSelected(0);
+  }
+
   async function onPick(file: File | undefined) {
     if (!file || !historyId) return;
     await bindSourceFile(historyId, file);
@@ -163,7 +175,7 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
       <p className="session-parts-lede">
         {parts.length > 1
           ? `${parts.length} parties. Les coupes suivent les mots de début comme bonjour, les mots de fin comme au revoir ou à bientôt, et un changement de noms ou de prénoms. Les onglets en haut ouvrent chaque partie. Redécoupez l’audio selon ces coupes, puis reprenez chaque fichier avec le nombre exact d’interlocuteurs de cette partie.`
-          : "Une seule partie. Les mots de début et de fin, et les noms, n’ont pas séparé plusieurs séances. Posez un marqueur de début et un marqueur de fin, ou coupez avant un tour, puis redécoupez l’audio."}
+          : "Une seule partie. Les mots de début et de fin, et les noms, n’ont pas séparé plusieurs séances. Posez un marqueur de fin, ou un marqueur de début et un marqueur de fin, ou coupez avant un tour, puis redécoupez l’audio."}
       </p>
 
       {parts.length > 1 || manual ? (
@@ -236,7 +248,7 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
 
       <div className="session-cut-markers" data-testid="session-cut-markers">
         <p className="session-parts-lede">
-          Posez un marqueur de début et un marqueur de fin dans le texte. Dès que les deux sont posés, le passage entre les deux devient une partie distincte.
+          Posez un marqueur de fin : la partie en cours s’arrête là, même sans marqueur de début, et le texte suivant commence la partie suivante. Un marqueur de début et un marqueur de fin délimitent encore le passage entre les deux.
         </p>
         <p className="status-line" role="status" data-testid="session-marker-status">
           {markerStart == null && markerEnd == null
@@ -283,6 +295,7 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
                       setMarkerEnd(index);
                       setError(null);
                       if (markerStart != null) applyMarkerSpan(markerStart, index);
+                      else applyEndMarker(index);
                     }}
                   >
                     {isEnd ? "Fin posée" : "Marqueur de fin"}
@@ -296,10 +309,11 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
           type="button"
           className="solid-btn"
           data-testid="session-marker-apply"
-          disabled={locked || markerStart == null || markerEnd == null}
+          disabled={locked || markerEnd == null}
           onClick={() => {
-            if (markerStart == null || markerEnd == null) return;
-            applyMarkerSpan(markerStart, markerEnd);
+            if (markerEnd == null) return;
+            if (markerStart != null) applyMarkerSpan(markerStart, markerEnd);
+            else applyEndMarker(markerEnd);
           }}
         >
           Délimiter cette partie

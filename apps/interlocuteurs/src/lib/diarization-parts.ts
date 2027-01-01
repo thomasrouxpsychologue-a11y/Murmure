@@ -318,6 +318,38 @@ export type MarkerStarts =
   | { ok: true; starts: number[] }
   | { ok: false; error: string };
 
+/**
+ * An end marker alone ends the current part. The next turn starts the following part.
+ * Existing cuts stay, including those already placed after this end.
+ */
+export function startsFromEndMarker(
+  result: DiarizationResult,
+  endIndex: number,
+  existing: number[] = [],
+): MarkerStarts {
+  const segments = result.segments;
+  if (!Number.isInteger(endIndex)) {
+    return { ok: false, error: "Posez un marqueur de fin dans le texte." };
+  }
+  if (endIndex < 0 || endIndex >= segments.length) {
+    return { ok: false, error: "Ce marqueur sort du texte." };
+  }
+  const after = endIndex + 1 < segments.length ? endIndex + 1 : null;
+  if (after == null) {
+    return {
+      ok: false,
+      error: "Ce marqueur de fin est déjà à la fin du texte. Choisissez un tour plus haut.",
+    };
+  }
+  const starts = [...new Set([...existing, after])]
+    .filter((n) => n > 0 && n < segments.length)
+    .sort((a, b) => a - b);
+  if (!starts.includes(after)) {
+    return { ok: false, error: "Ce marqueur de fin ne délimite pas une partie distincte." };
+  }
+  return { ok: true, starts };
+}
+
 /** Cuts that keep the span between a start marker and an end marker as one part. */
 export function startsFromMarkers(
   result: DiarizationResult,

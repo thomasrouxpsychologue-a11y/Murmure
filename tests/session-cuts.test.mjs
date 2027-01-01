@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   cutsForPartCount,
+  cutsFromEndMarker,
   cutsFromMarkers,
   findCutByClock,
   findCutByPassage,
@@ -184,6 +185,46 @@ Décision : formation oui, mobilier plus tard cette année.
   assert.doesNotMatch(marked.transcript, /On peut revenir/);
   assert.doesNotMatch(marked.transcript, /formation oui/);
   assert.match(marked.text, /budget de l’équipe/);
+});
+
+test("un marqueur de fin seul termine la partie en cours", () => {
+  const points = listNarrationPoints(ONE);
+  assert.ok(points.length >= 4);
+  const end = points[1];
+  const found = cutsFromEndMarker(ONE, end.line, []);
+  assert.equal(found.ok, true);
+  if (!found.ok) return;
+  const parts = partsFromCutLines(ONE, found.cuts);
+  assert.equal(parts.length, 2);
+  assert.match(parts[0].transcript, /comment s’est passée/);
+  assert.match(parts[0].transcript, /dispute de mardi/);
+  assert.doesNotMatch(parts[0].transcript, /On peut reprendre/);
+  assert.match(parts[1].transcript, /On peut reprendre/);
+  assert.match(parts[1].text, /sommeil/);
+  assert.doesNotMatch(parts[1].transcript, /dispute de mardi/);
+});
+
+test("le texte après un marqueur de fin commence la partie suivante", () => {
+  const points = listNarrationPoints(ONE);
+  const end = points[2];
+  const found = cutsFromEndMarker(ONE, end.line, []);
+  assert.equal(found.ok, true);
+  if (!found.ok) return;
+  assert.equal(found.endCut, points[3].line);
+  const parts = partsFromCutLines(ONE, found.cuts);
+  assert.equal(parts.length, 2);
+  assert.match(parts[1].text, /### Patient/);
+  assert.match(parts[1].transcript, /sommeil/);
+  assert.doesNotMatch(parts[0].transcript, /sommeil/);
+});
+
+test("un marqueur de fin sur le dernier tour ne coupe pas", () => {
+  const points = listNarrationPoints(ONE);
+  const end = points[points.length - 1];
+  const found = cutsFromEndMarker(ONE, end.line, []);
+  assert.equal(found.ok, false);
+  if (found.ok) return;
+  assert.match(found.error, /déjà à la fin/);
 });
 
 test("un marqueur de fin sur le dernier tour garde tout ce tour", () => {
