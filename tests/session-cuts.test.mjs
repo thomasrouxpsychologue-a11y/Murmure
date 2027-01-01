@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  cutsForPartCount,
   findCutByClock,
   findCutByPassage,
   insertCutLine,
@@ -85,6 +86,18 @@ test("les points du texte suivent les tours de parole", () => {
     const parts = partsFromCutLines(ONE, [clock.line]);
     assert.match(parts[1].text, /^### Camille/m);
   }
+});
+
+test("le nombre de parties indiqué découpe le texte en autant de parties", () => {
+  const found = cutsForPartCount(ONE, "3");
+  assert.equal(found.ok, true);
+  if (!found.ok) return;
+  assert.equal(found.partCount, 3);
+  assert.equal(found.cuts.length, 2);
+  const parts = partsFromCutLines(ONE, found.cuts);
+  assert.equal(parts.length, 3);
+  assert.match(parts[0].text, /comment s’est passée/);
+  assert.match(parts[2].text, /sommeil/);
 });
 
 test("sans horodatage, la coupe au temps l’explique", () => {

@@ -4,6 +4,7 @@ import {
   hintsFrom,
   parseNotes,
   resolveNotes,
+  shownSpeakers,
   splitParagraphs,
 } from "../src/lib/notes-format.ts";
 
@@ -121,4 +122,49 @@ test("edited Markdown wins over segments", () => {
 test("a different transcript is flagged", () => {
   assert.equal(resolveNotes({ transcript: flat(MD), diarizationMd: MD }).coversTranscript, true);
   assert.equal(resolveNotes({ transcript: "Autre texte.", diarizationMd: MD }).coversTranscript, false);
+});
+
+test("un locuteur à 0 % disparaît de la liste et du compte", () => {
+  const silent = parseNotes(`# Séance
+
+## Diarisation
+
+### Camille
+
+Bonjour, comment allez-vous aujourd'hui ? Je voulais revenir sur la semaine et le travail.
+
+### Julien
+
+Très bien merci. J'ai beaucoup pensé au travail cette semaine et à la dispute de mardi.
+
+### Locuteur 3
+`);
+  assert.deepEqual(
+    silent.speakers.map((s) => s.label),
+    ["Camille", "Julien"],
+  );
+  assert.equal(silent.turns, 2);
+  assert.equal(shownSpeakers(silent).length, 2);
+
+  const tiny = parseNotes(`# Séance
+
+## Diarisation
+
+### Camille
+
+${"Bonjour comment allez vous aujourd hui je voulais revenir sur la semaine et le travail. ".repeat(40)}
+
+### Julien
+
+${"Tres bien merci j ai beaucoup pense au travail cette semaine et a la dispute. ".repeat(40)}
+
+### Locuteur 3
+
+Oui.
+`);
+  assert.equal(tiny.speakers.some((s) => s.label === "Locuteur 3"), true);
+  assert.deepEqual(
+    shownSpeakers(tiny).map((s) => s.label),
+    ["Camille", "Julien"],
+  );
 });

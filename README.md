@@ -21,9 +21,9 @@ Application web (téléphone + ordinateur) pour **résumer** une diarisation **t
 - **Depuis Interlocuteurs** : choisir un de ses fichiers Markdown enregistrés dans Interlocuteurs ; il devient une note du journal, comme avec le handoff
 - Recevoir une narration depuis Interlocuteurs (handoff / presse-papiers / JSON Compte)
 - Importer un fichier texte (`.md`, `.txt`) ou coller une diarisation
-- Lire les notes mises en forme (titres, locuteurs en couleur, paragraphes), texte intégral ; « Modifier le texte » ouvre l’éditeur
+- Lire les notes mises en forme (titres, locuteurs en couleur, paragraphes), texte intégral ; « Modifier le texte » ouvre l’éditeur. Un locuteur à 0 % n’apparaît plus dans la liste, les pourcentages ni le nombre d’interlocuteurs
 - Si la diarisation contient plusieurs séances, réunions ou dipôles, chaque partie s’affiche à part (notes et locuteurs) ; le plan et le compte rendu se choisissent partie par partie
-- Découper automatiquement une diarisation d’après le texte (titres, dates, séparateurs, fins de séance, contenu de la narration). Si le texte est une seule partie, Murmure le dit. Les coupes restent modifiables à la main : horodatage, passage, ou point du texte. Chaque coupe crée une partie, avec ses notes et son propre résumé
+- Découper automatiquement une diarisation d’après le texte (titres, dates, séparateurs, fins de séance, contenu de la narration). Si le texte est une seule partie, Murmure le dit. On peut indiquer le nombre de parties voulu, puis découper en ce nombre. « Relancer la détection » relit le texte déjà importé. Les coupes restent modifiables à la main : horodatage, passage, ou point du texte. Chaque coupe crée une partie, avec ses notes et son propre résumé
 - `/ipad` : confort tactile, une colonne en portrait, plan à côté des notes en paysage
 - Choisir un plan de compte rendu (séance / réunion / dipôle), rédiger, valider dans le journal
 - Persistance IndexedDB (v1 — pas de sync multi-appareil)

@@ -466,6 +466,21 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
     );
   }
 
+  function cutDraftInto(cuts: number[]) {
+    if (!draft) return;
+    setDraft(
+      applySplit({
+        ...draft,
+        cutLines: cuts,
+        cutsCustomized: true,
+        treatAsSingle: false,
+        savedParts: undefined,
+        reportMd: undefined,
+        selectedPart: 0,
+      }),
+    );
+  }
+
   /** Step 1 → 2 : text diarization ready → plan choice. */
   async function handleTextImport(ingested: IngestedText) {
     const gen = ++importGenRef.current;
@@ -1021,6 +1036,8 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                     onRemoveCut={dropCut}
                     onRestoreAuto={restoreAutoCuts}
                     onAutoCut={restoreAutoCuts}
+                    onCutInto={cutDraftInto}
+                    onRedoDetect={restoreAutoCuts}
                   />
                   {partsNow ? (
                     <>

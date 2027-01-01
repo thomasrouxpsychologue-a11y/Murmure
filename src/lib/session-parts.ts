@@ -578,6 +578,59 @@ export function partsFromCutLines(src: string, cutLines: number[]): SessionPart[
   return parts.length ? parts.map((p, i) => ({ ...p, index: i })) : [partOf(text, 0)];
 }
 
+export type PartCountLookup =
+  | { ok: true; cuts: number[]; partCount: number }
+  | { ok: false; error: string };
+
+function wordsBetween(lines: string[], from: number, to: number): number {
+  return countWords(lines.slice(from, to).join("\n"));
+}
+
+/** Place cuts so the diarization splits into the number of parts the user typed. */
+export function cutsForPartCount(src: string, rawCount: string | number): PartCountLookup {
+  const partCount = typeof rawCount === "number" ? rawCount : Number(String(rawCount).trim().replace(",", "."));
+  if (!Number.isInteger(partCount) || partCount < 2) {
+    return { ok: false, error: "Indiquez au moins 2 parties." };
+  }
+  if (partCount > 40) {
+    return { ok: false, error: "Indiquez au plus 40 parties." };
+  }
+  const text = normalizeSessionSource(src);
+  if (!text) return { ok: false, error: "Aucun texte à découper." };
+  const lines = text.split("\n");
+  const points = listNarrationPoints(text).filter((p) => p.line > 0 && p.line < lines.length);
+  if (points.length < partCount - 1) {
+    return {
+      ok: false,
+      error: `Pas assez de tours pour ${partCount} parties. Coupez à un passage, ou indiquez moins de parties.`,
+    };
+  }
+  const weights = points.map((point, i) => {
+    const end = points[i + 1]?.line ?? lines.length;
+    return Math.max(1, wordsBetween(lines, point.line, end));
+  });
+  const total = weights.reduce((sum, n) => sum + n, 0);
+  const cuts: number[] = [];
+  for (let part = 1; part < partCount; part++) {
+    const target = (total * part) / partCount;
+    let acc = 0;
+    let chosen = points[Math.min(points.length - 1, part)]!;
+    for (let i = 0; i < points.length; i++) {
+      acc += weights[i]!;
+      if (acc >= target) {
+        chosen = points[Math.min(points.length - 1, i + 1)] ?? points[i]!;
+        break;
+      }
+    }
+    if (chosen.line > 0 && !cuts.includes(chosen.line)) cuts.push(chosen.line);
+  }
+  const unique = uniqueCuts(cuts, lines.length);
+  if (unique.length !== partCount - 1) {
+    return { ok: false, error: `Impossible de placer ${partCount} parties distinctes dans ce texte.` };
+  }
+  return { ok: true, cuts: unique, partCount };
+}
+
 export function insertCutLine(cuts: number[], line: number, lineCount: number): number[] | null {
   if (!Number.isInteger(line) || line <= 0 || line >= lineCount) return null;
   if (cuts.includes(line)) return null;
