@@ -877,6 +877,49 @@ function nextTurnAfter(src: string, endLine: number, lineCount: number): number 
   return null;
 }
 
+/**
+ * An end marker alone ends the current part. The following turn starts the next part.
+ * Existing cuts after that point stay; cuts inside the ended part stay too, except the new cut.
+ */
+export function cutsFromEndMarker(
+  src: string,
+  endLine: number,
+  existing: number[] = [],
+): MarkerLookup {
+  const text = sessionSplitSource(src);
+  if (!text) return { ok: false, error: "Aucun texte à découper." };
+  const lines = text.split("\n");
+  if (!Number.isInteger(endLine)) {
+    return { ok: false, error: "Posez un marqueur de fin dans le texte." };
+  }
+  if (endLine < 0 || endLine >= lines.length) {
+    return { ok: false, error: "Ce marqueur sort du texte." };
+  }
+  const endTurn = endLine > 0 ? turnStartAt(lines, endLine) : 0;
+  const endCut = nextTurnAfter(text, endTurn, lines.length);
+  if (endCut == null) {
+    return {
+      ok: false,
+      error: "Ce marqueur de fin est déjà à la fin du texte. Choisissez un passage plus haut.",
+    };
+  }
+  const added = uniqueCuts([...existing, endCut], lines.length);
+  const parts = partsFromCutLines(text, added);
+  if (parts.length < 2) {
+    return { ok: false, error: "Ce marqueur de fin ne délimite pas une partie distincte." };
+  }
+  const currentStart = [...added.filter((n) => n <= endTurn)].pop() ?? 0;
+  const marked = parts.find((_, index) => {
+    const from = index === 0 ? 0 : added[index - 1]!;
+    const to = added[index] ?? lines.length;
+    return from === currentStart && to === endCut;
+  });
+  if (!marked) {
+    return { ok: false, error: "Ce marqueur de fin ne délimite pas une partie distincte." };
+  }
+  return { ok: true, cuts: added, startLine: currentStart, endLine: endTurn, endCut };
+}
+
 /** Cuts that keep only the span between a start marker and an end marker as one part. */
 export function cutsFromMarkers(
   src: string,

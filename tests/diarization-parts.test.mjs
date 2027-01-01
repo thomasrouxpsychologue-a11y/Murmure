@@ -5,6 +5,7 @@ import {
   expandKeywordSegments,
   resultForParts,
   splitDiarization,
+  startsFromEndMarker,
   startsFromMarkers,
 } from "../apps/interlocuteurs/src/lib/diarization-parts.ts";
 
@@ -81,6 +82,15 @@ test("un changement de noms ou de prénoms sépare deux parties", () => {
   assert.match(parts[1].preview, /budget/);
   assert.deepEqual(parts[0].speakerLabels, ["Camille", "Léa"]);
   assert.deepEqual(parts[1].speakerLabels, ["Nora", "Marc"]);
+});
+
+test("un marqueur de fin seul fait commencer la partie suivante au tour d’après", () => {
+  const found = startsFromEndMarker(twoSessions, 1, []);
+  assert.equal(found.ok, true);
+  if (!found.ok) return;
+  assert.deepEqual(found.starts, [2]);
+  const last = startsFromEndMarker(twoSessions, 3, []);
+  assert.equal(last.ok, false);
 });
 
 test("un marqueur de début et un marqueur de fin délimitent une partie", () => {
