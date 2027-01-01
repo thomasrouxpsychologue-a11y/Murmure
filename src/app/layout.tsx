@@ -36,7 +36,6 @@ export const metadata: Metadata = {
     ],
     apple: [{ url: "/apple-icon.png", sizes: "180x180", type: "image/png" }],
   },
-  manifest: "/manifest.webmanifest",
 };
 
 export const viewport: Viewport = {
@@ -53,6 +52,10 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="fr">
+      <head>
+        {/* Cookies envoyés : l’app privée est derrière la connexion Grok Build. */}
+        <link rel="manifest" href="/manifest.webmanifest" crossOrigin="use-credentials" />
+      </head>
       <body className={`${display.variable} ${sans.variable} antialiased`}>
         {children}
       </body>
