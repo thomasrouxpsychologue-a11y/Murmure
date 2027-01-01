@@ -107,7 +107,7 @@ Sur `/mobile`, `/ipad` et `/desktop`, **Connecter Plaud** ouvre la connexion off
 
 ## Live
 
-**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2026-12-31f`).
+**https://interlocuteurs.apps.grok.bot** — app privée Cursor (chip `…2027-01-01a`).
 
 | Secret | Rôle |
 |--------|------|
