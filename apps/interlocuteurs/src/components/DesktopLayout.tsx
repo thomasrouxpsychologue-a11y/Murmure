@@ -311,6 +311,9 @@ export function DesktopLayout({ d, canImport, step, ipad = false }: Props) {
               onToggleMd={() => d.setShowMd((v) => !v)}
               onMarkdownChange={d.setMarkdown}
               onNewAudio={() => inputRef.current?.click()}
+              onRedoAnalysis={() => void d.redoAnalysis()}
+              redoNeedsFile={d.redoNeedsFile}
+              onRedoFile={(file) => void d.redoWithFile(file)}
               compact={false}
               transcriptFirst={ipad}
               // iPad hands off to Murmure the Safari-safe way, like the phone.

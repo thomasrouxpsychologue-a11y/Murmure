@@ -16,6 +16,7 @@ import {
   sendToMurmureJournal,
 } from "../lib/murmure-link";
 import type { SaveState } from "../lib/use-history";
+import { PLAUD_FILE_ACCEPT } from "../lib/plaud-audio";
 import { DiarizationTimeline } from "./DiarizationTimeline";
 import { SessionAudioParts, type PartResume } from "./SessionAudioParts";
 import { SpeakerEditor, speakerColor } from "./SpeakerEditor";
@@ -31,6 +32,9 @@ type Props = {
   onToggleMd: () => void;
   onMarkdownChange: (value: string) => void;
   onNewAudio: () => void;
+  onRedoAnalysis?: () => void;
+  redoNeedsFile?: boolean;
+  onRedoFile?: (file: File) => void;
   /** Compact export row for narrow screens. */
   compact?: boolean;
   /** Put the transcript above the speaker names. */
@@ -57,6 +61,9 @@ export function DiarizeResultPanel({
   onToggleMd,
   onMarkdownChange,
   onNewAudio,
+  onRedoAnalysis,
+  redoNeedsFile,
+  onRedoFile,
   compact,
   transcriptFirst,
   surface,
@@ -76,7 +83,9 @@ export function DiarizeResultPanel({
   const turns = useMemo(() => resultToTurns(result), [result]);
   const paged = result.durationSec > SESSION_AUDIO_SECONDS;
   const count = !paged ? turns.length : shown.of === result.createdAt ? shown.count : TURNS_PAGE;
-  const indexOf = new Map(result.speakers.map((s, i) => [s.id, i]));
+  const spokenIds = new Set(result.segments.filter((seg) => seg.text.trim()).map((seg) => seg.speakerId));
+  const speakers = result.speakers.filter((speaker) => spokenIds.has(speaker.id));
+  const indexOf = new Map(speakers.map((s, i) => [s.id, i]));
 
   async function onCopyNarration() {
     setCopyBusy(true);
@@ -150,6 +159,17 @@ export function DiarizeResultPanel({
           >
             {copyBusy ? "Copie…" : "Copier le texte"}
           </button>
+          {onRedoAnalysis ? (
+            <button
+              type="button"
+              className="solid-btn"
+              data-testid="redo-analysis"
+              disabled={busy}
+              onClick={onRedoAnalysis}
+            >
+              Refaire la diarisation
+            </button>
+          ) : null}
           <button
             type="button"
             className="ghost-btn"
@@ -178,12 +198,28 @@ export function DiarizeResultPanel({
           {handoffMsg}
         </p>
       ) : null}
+      {redoNeedsFile && onRedoFile ? (
+        <label className="ghost-btn session-file">
+          Choisir l’enregistrement pour refaire la diarisation
+          <input
+            type="file"
+            accept={PLAUD_FILE_ACCEPT}
+            disabled={busy}
+            data-testid="redo-analysis-file"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) onRedoFile(file);
+              e.target.value = "";
+            }}
+          />
+        </label>
+      ) : null}
 
       {onResumePart ? (
         <SessionAudioParts historyId={historyId} result={result} busy={busy} onResume={onResumePart} />
       ) : null}
 
-      {transcriptFirst ? null : <SpeakerEditor speakers={result.speakers} people={result.people} onRename={onRename} />}
+      {transcriptFirst ? null : <SpeakerEditor speakers={speakers} people={result.people} onRename={onRename} />}
 
       <div className="narration" aria-label="Texte diarisé">
         {turns.length === 0 ? (
@@ -216,7 +252,7 @@ export function DiarizeResultPanel({
         ) : null}
       </div>
 
-      {transcriptFirst ? <SpeakerEditor speakers={result.speakers} people={result.people} onRename={onRename} /> : null}
+      {transcriptFirst ? <SpeakerEditor speakers={speakers} people={result.people} onRename={onRename} /> : null}
 
       <div className="md-toggle-row result-secondary">
         <button

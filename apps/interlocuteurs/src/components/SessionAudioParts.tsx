@@ -9,6 +9,7 @@ import {
   interlocuteurWord,
   partCutRefusal,
   partsFromStarts,
+  startsForPartCount,
   type DiarizationPart,
 } from "../lib/diarization-parts";
 import type { DiarizationResult } from "../lib/diarization-types";
@@ -47,6 +48,7 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
   const [working, setWorking] = useState(false);
   const [ready, setReady] = useState<Ready[]>([]);
   const [cutAt, setCutAt] = useState("");
+  const [partCount, setPartCount] = useState("2");
 
   useEffect(() => {
     setStarts(auto);
@@ -155,6 +157,37 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
           {parts[0] ? `${parts[0].speakerCount} ${interlocuteurWord(parts[0].speakerCount)} dans cette diarisation.` : "Aucun tour à découper."}
         </p>
       )}
+
+      <div className="session-cut-row">
+        <label htmlFor="session-part-count">Nombre de parties</label>
+        <input
+          id="session-part-count"
+          className="session-cut-select"
+          data-testid="session-part-count"
+          inputMode="numeric"
+          autoComplete="off"
+          value={partCount}
+          disabled={locked}
+          onChange={(e) => setPartCount(e.target.value)}
+        />
+        <button
+          type="button"
+          className="solid-btn"
+          data-testid="session-part-count-go"
+          disabled={locked || result.segments.length < 2}
+          onClick={() => {
+            const found = startsForPartCount(result, partCount);
+            if (!found.ok) {
+              setError(found.error);
+              return;
+            }
+            setError(null);
+            applyStarts(found.starts);
+          }}
+        >
+          Découper en ce nombre de parties
+        </button>
+      </div>
 
       <div className="session-cut-row">
         <label htmlFor="session-cut-at">Couper avant le tour</label>

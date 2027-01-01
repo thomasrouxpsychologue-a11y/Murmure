@@ -743,8 +743,52 @@ class Builder {
         s.words += w;
       }
     }
+    dropSilentSpeakers(n);
     return n;
   }
+}
+
+/** Drop speakers who never spoke, and the empty turns that listed them. */
+function dropSilentSpeakers(n: FormattedNotes) {
+  if (!n.speakers.some((s) => s.words <= 0)) return;
+  const remap = new Map<number, number>();
+  const kept: NotesSpeaker[] = [];
+  n.speakers.forEach((speaker, i) => {
+    if (speaker.words <= 0) return;
+    remap.set(i, kept.length);
+    kept.push(speaker);
+  });
+  n.speakers = kept;
+  n.blocks = n.blocks.filter((block) => {
+    if (block.kind !== "turn") return true;
+    const next = remap.get(block.speaker);
+    if (next === undefined) {
+      n.turns = Math.max(0, n.turns - 1);
+      return false;
+    }
+    block.speaker = next;
+    return true;
+  });
+}
+
+/** Displayed share of spoken words, rounded like the notes chips. */
+export function speakerSharePercent(words: number, spoken: number): number {
+  if (!(spoken > 0) || !(words > 0)) return 0;
+  return Math.round((words / spoken) * 100);
+}
+
+/**
+ * Speakers shown in the list, the percentages and the interlocutor count.
+ * A speaker whose share rounds to 0 % is left out; remaining shares use
+ * the words of the speakers that stay.
+ */
+export function shownSpeakers(notes: FormattedNotes): NotesSpeaker[] {
+  const spoken = notes.speakers.reduce((sum, speaker) => sum + speaker.words, 0);
+  if (spoken <= 0) return [];
+  const shown = notes.speakers.filter(
+    (speaker) => speaker.words > 0 && speakerSharePercent(speaker.words, spoken) > 0,
+  );
+  return shown.length ? shown : notes.speakers.filter((speaker) => speaker.words > 0);
 }
 
 const LEADING_BRACKET_TIME = new RegExp(String.raw`^[[(]\s*${RANGE}\s*[)\]]`);

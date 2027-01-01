@@ -122,6 +122,54 @@ export function splitDiarization(result: DiarizationResult, manualStarts?: numbe
   return partsFromStarts(result, starts);
 }
 
+export type PartCountSplit =
+  | { ok: true; starts: number[]; partCount: number }
+  | { ok: false; error: string };
+
+/** Cut the diarization into the number of parts the user typed, on turn boundaries. */
+export function startsForPartCount(result: DiarizationResult, rawCount: string | number): PartCountSplit {
+  const partCount = typeof rawCount === "number" ? rawCount : Number(String(rawCount).trim().replace(",", "."));
+  if (!Number.isInteger(partCount) || partCount < 2) {
+    return { ok: false, error: "Indiquez au moins 2 parties." };
+  }
+  const segments = result.segments;
+  if (segments.length < partCount) {
+    return { ok: false, error: `Pas assez de tours pour ${partCount} parties.` };
+  }
+  const durationMs = durationMsOf(result);
+  if (durationMs / partCount < MIN_PIECE_MS) {
+    return { ok: false, error: "Trop de parties : chaque morceau doit durer au moins 0,5 s." };
+  }
+  const starts: number[] = [];
+  for (let part = 1; part < partCount; part++) {
+    const target = (durationMs * part) / partCount;
+    let best = -1;
+    let bestDist = Infinity;
+    for (let i = 1; i < segments.length; i++) {
+      if (starts.includes(i)) continue;
+      const at = Math.round(segments[i]!.start * 1000);
+      const prevAt = starts.length ? Math.round(segments[starts[starts.length - 1]!]!.start * 1000) : 0;
+      if (at - prevAt < MIN_PIECE_MS) continue;
+      if (durationMs - at < MIN_PIECE_MS) continue;
+      const dist = Math.abs(at - target);
+      if (dist < bestDist) {
+        best = i;
+        bestDist = dist;
+      }
+    }
+    if (best < 0) {
+      return { ok: false, error: `Impossible de placer ${partCount} parties dans cet enregistrement.` };
+    }
+    starts.push(best);
+    starts.sort((a, b) => a - b);
+  }
+  const parts = partsFromStarts(result, starts);
+  if (parts.length !== partCount) {
+    return { ok: false, error: `Impossible de placer ${partCount} parties distinctes.` };
+  }
+  return { ok: true, starts, partCount };
+}
+
 /** Why a cut cannot start a new part at this segment. */
 export function partCutRefusal(result: DiarizationResult, starts: number[], segmentIndex: number): string | null {
   if (segmentIndex <= 0 || segmentIndex >= result.segments.length) return "Choisissez un tour après le début.";
