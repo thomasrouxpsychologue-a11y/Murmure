@@ -895,6 +895,17 @@ ol.doc-preview-ul {
   color: var(--sand-bright);
 }
 
+.session-cut-auto {
+  display: grid;
+  gap: 0.45rem;
+}
+
+.session-cut-auto .solid-btn {
+  justify-self: start;
+  min-height: 48px;
+  width: min(100%, 28rem);
+}
+
 .session-cut-fields {
   display: grid;
   gap: 0.55rem;

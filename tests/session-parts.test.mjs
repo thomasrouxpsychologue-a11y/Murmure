@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { splitSessions } from "../src/lib/session-parts.ts";
+import { autoCutProposal, splitSessions } from "../src/lib/session-parts.ts";
 import { parseNotes } from "../src/lib/notes-format.ts";
 
 const meeting = (title, date, speakers) => `# ${title}
@@ -131,6 +131,72 @@ Nora : Décision : formation oui, mobilier plus tard.
   assert.match(r.parts[0].title, /Réunion équipe/);
   assert.match(r.parts[1].title, /Réunion budget/);
   assert.doesNotMatch(r.parts[0].transcript, /douze mille/);
+});
+
+test("deux séances sans titre se séparent d’après le contenu", () => {
+  const text = `### Camille
+
+Bonjour, comment s’est passée la semaine ? J’aimerais reprendre le travail et la dispute de mardi, avec ce qui s’est passé ensuite à la maison.
+
+### Patient
+
+J’ai beaucoup pensé au travail, et à la dispute de mardi. Le soir j’étais plus calme, le sommeil a été un peu meilleur.
+
+### Camille
+
+On s’arrête là pour aujourd’hui. À la semaine prochaine.
+
+### Patient
+
+Au revoir, merci.
+
+### Camille
+
+Bonjour, on reprend aujourd’hui sur le sommeil. Les nuits ont-elles été plus calmes depuis jeudi, et qu’est-ce qui a aidé ?
+
+### Patient
+
+Les nuits sont plus calmes depuis jeudi. J’ai gardé le même horaire, et la dispute n’est plus revenue.
+
+### Camille
+
+Qu’est-ce qui a aidé, concrètement, dans ces soirs plus calmes ?
+`;
+  const r = splitSessions(text);
+  assert.equal(r.multiple, true);
+  assert.equal(r.parts.length, 2);
+  assert.match(r.parts[0].transcript, /dispute de mardi/);
+  assert.doesNotMatch(r.parts[0].transcript, /on reprend aujourd’hui sur le sommeil/);
+  assert.match(r.parts[1].transcript, /sommeil/);
+  const proposal = autoCutProposal(text);
+  assert.equal(proposal.multiple, true);
+  assert.equal(proposal.partCount, 2);
+  assert.match(proposal.message, /2 parties trouvées/);
+});
+
+test("une seule séance qui se termine par un au revoir reste une partie", () => {
+  const text = `### Camille
+
+Bonjour, comment s’est passée la semaine ? On reprend le travail et la dispute de mardi.
+
+### Patient
+
+J’ai beaucoup pensé au travail, et à la dispute de mardi. Le soir j’étais plus calme.
+
+### Camille
+
+On s’arrête là pour aujourd’hui. À la semaine prochaine.
+
+### Patient
+
+Au revoir, merci.
+`;
+  const r = splitSessions(text);
+  assert.equal(r.multiple, false);
+  assert.equal(r.parts.length, 1);
+  const proposal = autoCutProposal(text);
+  assert.equal(proposal.multiple, false);
+  assert.match(proposal.message, /une seule partie/);
 });
 
 test("un changement de locuteurs seul dans le même fil ne suffit pas sans rupture", () => {
