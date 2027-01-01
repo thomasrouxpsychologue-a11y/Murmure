@@ -102,15 +102,85 @@ function durationMsOf(result: DiarizationResult): number {
   return Math.max(0, Math.round(Math.max(result.durationSec || 0, last) * 1000));
 }
 
+function isGenericSpeaker(label: string): boolean {
+  const k = fold(label).trim();
+  return /^(?:locuteur|speaker|intervenant|voix)\s*\d+$/.test(k) || k === "inconnu" || k === "unknown";
+}
+
+function nameTokens(label: string): string[] {
+  return fold(label)
+    .split(/[\s'-]+/)
+    .filter((t) => t.length >= 2 && !/^(?:dr|pr|m|mme|mlle|me|monsieur|madame)$/.test(t));
+}
+
+function samePerson(a: string, b: string): boolean {
+  const left = fold(a).trim();
+  const right = fold(b).trim();
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const set = new Set(nameTokens(a));
+  return nameTokens(b).some((t) => set.has(t));
+}
+
+function namedIds(
+  segments: DiarizationSegment[],
+  speakers: { id: string; label: string }[] | undefined,
+  from: number,
+  to: number,
+): string[] {
+  const labels = new Map((speakers ?? []).map((s) => [s.id, s.label]));
+  const out: string[] = [];
+  for (let i = from; i < to; i++) {
+    const id = segments[i]!.speakerId;
+    const label = labels.get(id) || id;
+    if (isGenericSpeaker(label)) continue;
+    if (out.some((seen) => samePerson(seen, label))) continue;
+    out.push(label);
+  }
+  return out;
+}
+
+function namesOverlap(a: string[], b: string[]): boolean {
+  return a.some((x) => b.some((y) => samePerson(x, y)));
+}
+
+function wordCount(text: string): number {
+  return (text.match(/[\p{L}\p{N}]+/gu) ?? []).length;
+}
+
+/** A later stretch whose named people share no name or first name with the previous stretch. */
+export function detectNameStarts(
+  segments: DiarizationSegment[],
+  speakers?: { id: string; label: string }[],
+): number[] {
+  if (segments.length < 4) return [];
+  const starts: number[] = [];
+  let from = 0;
+  for (let k = 2; k <= segments.length - 2; k++) {
+    const left = namedIds(segments, speakers, from, k);
+    const right = namedIds(segments, speakers, k, segments.length);
+    if (!left.length || !right.length || namesOverlap(left, right)) continue;
+    const leftWords = segments.slice(from, k).reduce((n, s) => n + wordCount(s.text), 0);
+    const rightWords = segments.slice(k).reduce((n, s) => n + wordCount(s.text), 0);
+    if (leftWords < 8 || rightWords < 8) continue;
+    starts.push(k);
+    from = k;
+  }
+  return starts;
+}
+
 /** Segment indexes where a new part begins, never 0. */
-export function detectPartStarts(segments: DiarizationSegment[]): number[] {
+export function detectPartStarts(
+  segments: DiarizationSegment[],
+  speakers?: { id: string; label: string }[],
+): number[] {
   const starts: number[] = [];
   let closed = false;
   let words = 0;
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!;
     const text = seg.text.trim();
-    words += (text.match(/[\p{L}\p{N}]+/gu) ?? []).length;
+    words += wordCount(text);
     if (i === 0) {
       if (CLOSE.test(text)) closed = true;
       continue;
@@ -118,7 +188,7 @@ export function detectPartStarts(segments: DiarizationSegment[]): number[] {
     const prev = segments[i - 1]!;
     const gap = seg.start - prev.end;
     const opens = OPEN.test(text) || TITLE.test(text);
-    const spoken = (text.match(/[\p{L}\p{N}]+/gu) ?? []).length;
+    const spoken = wordCount(text);
     const shortTail = spoken <= 6 && !opens;
     const afterClose = closed && !shortTail && (opens || gap >= CLOSE_GAP_SEC || spoken >= 4);
     const longGap = gap >= LONG_GAP_SEC && words >= 8;
@@ -127,7 +197,7 @@ export function detectPartStarts(segments: DiarizationSegment[]): number[] {
       const prevAt = starts.length ? Math.round(segments[starts[starts.length - 1]!]!.start * 1000) : 0;
       if (at - prevAt >= MIN_PIECE_MS) {
         starts.push(i);
-        words = (text.match(/[\p{L}\p{N}]+/gu) ?? []).length;
+        words = wordCount(text);
         closed = !opens && CLOSE.test(text);
         continue;
       }
@@ -135,7 +205,13 @@ export function detectPartStarts(segments: DiarizationSegment[]): number[] {
     if (opens) closed = false;
     else if (CLOSE.test(text)) closed = true;
   }
-  return starts;
+  for (const cut of detectNameStarts(segments, speakers)) {
+    if (starts.some((n) => Math.abs(n - cut) <= 1)) continue;
+    const at = Math.round(segments[cut]!.start * 1000);
+    const prevAt = starts.length ? Math.round(segments[starts[starts.length - 1]!]!.start * 1000) : 0;
+    if (cut > 0 && at - prevAt >= MIN_PIECE_MS) starts.push(cut);
+  }
+  return [...new Set(starts)].sort((a, b) => a - b);
 }
 
 function labelsOf(result: DiarizationResult, ids: string[]): string[] {
@@ -186,7 +262,7 @@ export function partsFromStarts(result: DiarizationResult, starts: number[]): Di
 
 export function splitDiarization(result: DiarizationResult, manualStarts?: number[] | null): DiarizationPart[] {
   const prepared = resultForParts(result);
-  const starts = manualStarts ?? detectPartStarts(prepared.segments);
+  const starts = manualStarts ?? detectPartStarts(prepared.segments, prepared.speakers);
   return partsFromStarts(prepared, starts);
 }
 
@@ -236,6 +312,40 @@ export function startsForPartCount(result: DiarizationResult, rawCount: string |
     return { ok: false, error: `Impossible de placer ${partCount} parties distinctes.` };
   }
   return { ok: true, starts, partCount };
+}
+
+export type MarkerStarts =
+  | { ok: true; starts: number[] }
+  | { ok: false; error: string };
+
+/** Cuts that keep the span between a start marker and an end marker as one part. */
+export function startsFromMarkers(
+  result: DiarizationResult,
+  startIndex: number,
+  endIndex: number,
+  existing: number[] = [],
+): MarkerStarts {
+  const segments = result.segments;
+  if (!Number.isInteger(startIndex) || !Number.isInteger(endIndex)) {
+    return { ok: false, error: "Posez un marqueur de début et un marqueur de fin dans le texte." };
+  }
+  if (startIndex < 0 || endIndex < 0 || startIndex >= segments.length || endIndex >= segments.length) {
+    return { ok: false, error: "Ces marqueurs sortent du texte." };
+  }
+  if (endIndex < startIndex) {
+    return { ok: false, error: "Le marqueur de fin doit venir après le marqueur de début." };
+  }
+  const after = endIndex + 1 < segments.length ? endIndex + 1 : null;
+  if (startIndex <= 0 && after == null) {
+    return { ok: false, error: "Ces marqueurs couvrent tout le texte. Choisissez un début ou une fin plus serrés." };
+  }
+  const starts = [...new Set([...existing, ...(startIndex > 0 ? [startIndex] : []), ...(after != null ? [after] : [])])]
+    .filter((n) => n > 0 && n < segments.length)
+    .sort((a, b) => a - b);
+  if (!starts.length) {
+    return { ok: false, error: "Ces marqueurs ne délimitent pas une partie distincte." };
+  }
+  return { ok: true, starts };
 }
 
 /** Why a cut cannot start a new part at this segment. */

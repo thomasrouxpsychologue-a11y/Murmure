@@ -10,7 +10,7 @@ import { EntryDetail } from "./EntryDetail";
 import { DocPreview } from "./DocPreview";
 import { EditableNotes, NotesView } from "./NotesView";
 import { SessionCutBar } from "./SessionCutBar";
-import { SessionPartsPanel } from "./SessionPartsPanel";
+import { SessionPartTabs, SessionPartsPanel } from "./SessionPartsPanel";
 import { resolveNotes } from "../lib/notes-format";
 import {
   autoCutLines,
@@ -1042,6 +1042,18 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                 aria-label="3. Choix du plan"
               >
                 <div className="pipeline-main">
+                  {partsNow ? (
+                    <SessionPartTabs
+                      parts={partsNow}
+                      selected={draft.selectedPart ?? 0}
+                      saved={draft.savedParts}
+                      onSelect={(index) => {
+                        const hint = partsNow[index]?.kindHint;
+                        setDraft({ ...draft, selectedPart: index, reportMd: undefined });
+                        if (hint) setReportKind(hint);
+                      }}
+                    />
+                  ) : null}
                   <p className="pipeline-step-label">2 — Texte (intégral)</p>
                   <SessionCutBar
                     source={draftSource(draft)}
@@ -1065,11 +1077,6 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                         saved={draft.savedParts}
                         autoDetected={!draft.cutsCustomized}
                         summarizeBusy={writeBusy}
-                        onSelect={(index) => {
-                          const hint = partsNow[index]?.kindHint;
-                          setDraft({ ...draft, selectedPart: index, reportMd: undefined });
-                          if (hint) setReportKind(hint);
-                        }}
                         onTreatAsSingle={() =>
                           setDraft(
                             applySplit({

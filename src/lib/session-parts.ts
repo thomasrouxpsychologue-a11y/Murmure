@@ -328,6 +328,116 @@ function speakerLabels(text: string): string[] {
   return collectSpeakers(text).labels;
 }
 
+function isGenericSpeaker(label: string): boolean {
+  const k = fold(label);
+  return /^(?:locuteur|speaker|intervenant|voix)\s*\d+$/.test(k) || k === "inconnu" || k === "unknown";
+}
+
+function nameTokens(label: string): string[] {
+  return fold(label)
+    .split(/[\s'-]+/)
+    .filter((t) => t.length >= 2 && !/^(?:dr|pr|m|mme|mlle|me|monsieur|madame)$/.test(t));
+}
+
+/** Same person when the full name matches, or when a first name is shared. */
+function samePerson(a: string, b: string): boolean {
+  const left = fold(a);
+  const right = fold(b);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const A = new Set(nameTokens(a));
+  return nameTokens(b).some((t) => A.has(t));
+}
+
+function namedSpeakers(labels: string[]): string[] {
+  const out: string[] = [];
+  for (const label of labels) {
+    if (!label || isGenericSpeaker(label)) continue;
+    if (out.some((seen) => samePerson(seen, label))) continue;
+    out.push(label);
+  }
+  return out;
+}
+
+function namesOverlap(a: string[], b: string[]): boolean {
+  return a.some((x) => b.some((y) => samePerson(x, y)));
+}
+
+type SpeakerTurn = { line: number; speaker: string };
+
+/** Speaker of a turn. Section titles such as « ## Budget » are not people. */
+function turnSpeaker(line: string): string | null {
+  const t = line.trim();
+  if (/^##\s+/.test(t) && !/^###\s+/.test(t)) return null;
+  if (FILE_DATE.test(t) || FILE_DURATION.test(t) || FILE_SPEAKERS.test(t) || DIARIZATION_H2.test(t)) return null;
+  return speakerOnLine(line);
+}
+
+function speakerTurns(lines: string[]): SpeakerTurn[] {
+  const turns: SpeakerTurn[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const speaker = turnSpeaker(lines[i]!);
+    if (!speaker) continue;
+    turns.push({ line: turnStartAt(lines, i), speaker });
+  }
+  return turns;
+}
+
+/** Move a name cut back over the title, date and header of the next session. */
+function snapNameCut(lines: string[], cut: number): number {
+  let start = cut;
+  for (let j = cut - 1; j >= 0 && cut - j <= 12; j--) {
+    const raw = lines[j]!.trim();
+    if (!raw) continue;
+    const plain = stripMd(raw);
+    if (
+      H1.test(raw) ||
+      isSessionTitleLine(raw) ||
+      isDateMarker(raw) ||
+      FILE_DATE.test(raw) ||
+      FILE_DATE.test(plain) ||
+      FILE_DURATION.test(raw) ||
+      FILE_DURATION.test(plain) ||
+      FILE_SPEAKERS.test(raw) ||
+      FILE_SPEAKERS.test(plain) ||
+      DIARIZATION_H2.test(raw) ||
+      HR.test(raw) ||
+      /^diarisation\b/i.test(plain)
+    ) {
+      start = j;
+      continue;
+    }
+    break;
+  }
+  return start;
+}
+
+/**
+ * A later stretch whose named people share no name or first name with the
+ * stretch before it starts another session.
+ */
+function findNameCuts(lines: string[]): number[] {
+  const turns = speakerTurns(lines);
+  if (turns.length < 4) return [];
+  const cuts: number[] = [];
+  let from = 0;
+  for (let k = 2; k <= turns.length - 2; k++) {
+    const leftTurns = turns.slice(from, k);
+    const rightTurns = turns.slice(k);
+    const leftNames = namedSpeakers(leftTurns.map((t) => t.speaker));
+    const rightNames = namedSpeakers(rightTurns.map((t) => t.speaker));
+    if (!leftNames.length || !rightNames.length) continue;
+    if (namesOverlap(leftNames, rightNames)) continue;
+    const at = snapNameCut(lines, turns[k]!.line);
+    const left = lines.slice(from === 0 ? 0 : turns[from]!.line, at).join("\n");
+    const right = lines.slice(at).join("\n");
+    if (!substantial(left) || !substantial(right)) continue;
+    cuts.push(at);
+    from = k;
+  }
+  return cuts;
+}
+
 function substantial(text: string): boolean {
   const { turns } = collectSpeakers(text);
   return countWords(markdownToPlainTranscript(text)) >= MIN_WORDS || turns >= MIN_TURNS;
@@ -591,6 +701,15 @@ function findCuts(src: string): number[] {
   }
   kept.sort((a, b) => a - b);
 
+  // Named people: a change of names or first names can separate two sessions.
+  for (const cut of keepSubstantialCuts(lines, findNameCuts(lines), 2)) {
+    if (kept.some((n) => Math.abs(n - cut) <= 2)) continue;
+    const prevTurn = [...speakerTurns(lines)].reverse().find((t) => t.line < cut);
+    if (prevTurn && kept.some((n) => n > prevTurn.line && n <= cut)) continue;
+    kept.push(cut);
+  }
+  kept.sort((a, b) => a - b);
+
   // Speaker turnover fallback when no strong cut was kept.
   if (!kept.length) {
     const labels = speakerLabels(src);
@@ -748,6 +867,54 @@ export function cutsForPartCount(src: string, rawCount: string | number): PartCo
   return { ok: true, cuts: unique, partCount };
 }
 
+export type MarkerLookup =
+  | { ok: true; cuts: number[]; startLine: number; endLine: number; endCut: number | null }
+  | { ok: false; error: string };
+
+function nextTurnAfter(src: string, endLine: number, lineCount: number): number | null {
+  const later = listNarrationPoints(src).find((p) => p.line > endLine);
+  if (later && later.line < lineCount) return later.line;
+  const lines = sessionSplitSource(src).split("\n");
+  for (let i = endLine + 1; i < lines.length; i++) {
+    if (lines[i]!.trim()) return i < lineCount ? i : null;
+  }
+  return null;
+}
+
+/** Cuts that keep only the span between a start marker and an end marker as one part. */
+export function cutsFromMarkers(
+  src: string,
+  startLine: number,
+  endLine: number,
+  existing: number[] = [],
+): MarkerLookup {
+  const text = sessionSplitSource(src);
+  if (!text) return { ok: false, error: "Aucun texte à découper." };
+  const lines = text.split("\n");
+  if (!Number.isInteger(startLine) || !Number.isInteger(endLine)) {
+    return { ok: false, error: "Posez un marqueur de début et un marqueur de fin dans le texte." };
+  }
+  if (startLine < 0 || endLine < 0 || startLine >= lines.length || endLine >= lines.length) {
+    return { ok: false, error: "Ces marqueurs sortent du texte." };
+  }
+  if (endLine < startLine) {
+    return { ok: false, error: "Le marqueur de fin doit venir après le marqueur de début." };
+  }
+  const startCut = startLine > 0 ? turnStartAt(lines, startLine) : 0;
+  const endCut = nextTurnAfter(text, endLine, lines.length);
+  if (startCut <= 0 && endCut == null) {
+    return { ok: false, error: "Ces marqueurs couvrent tout le texte. Choisissez un début ou une fin plus serrés." };
+  }
+  const added = uniqueCuts(
+    [...existing, ...(startCut > 0 ? [startCut] : []), ...(endCut != null ? [endCut] : [])],
+    lines.length,
+  );
+  if (added.length < 1) {
+    return { ok: false, error: "Ces marqueurs ne délimitent pas une partie distincte." };
+  }
+  return { ok: true, cuts: added, startLine: startCut, endLine, endCut };
+}
+
 export function insertCutLine(cuts: number[], line: number, lineCount: number): number[] | null {
   if (!Number.isInteger(line) || line <= 0 || line >= lineCount) return null;
   if (cuts.includes(line)) return null;
@@ -834,10 +1001,7 @@ function previewOf(lines: string[], from: number): string {
   const bits: string[] = [];
   for (let i = from; i < lines.length && bits.join(" ").length < 90; i++) {
     const t = stripMd(lines[i]!.trim());
-    if (!t) {
-      if (bits.length) break;
-      continue;
-    }
+    if (!t) continue;
     if (speakerOnLine(lines[i]!) && bits.length) break;
     bits.push(t);
   }

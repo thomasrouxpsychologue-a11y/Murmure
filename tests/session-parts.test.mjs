@@ -218,6 +218,68 @@ Au revoir, merci.
   assert.match(proposal.message, /une seule partie/);
 });
 
+test("un changement de noms ou de prénoms sépare deux séances", () => {
+  const text = `### Camille
+
+On reprend le travail de la semaine et la dispute de mardi soir à la maison, avec ce qui s’est passé ensuite.
+
+### Léa
+
+J’ai beaucoup pensé au travail, et à la dispute de mardi. Le soir j’étais plus calme, le sommeil a été un peu meilleur.
+
+### Camille
+
+On peut revenir sur ce qui s’est passé ensuite, concrètement, dans ces soirs plus calmes.
+
+### Nora
+
+Passons au budget de l’équipe. Il reste douze mille euros pour l’année, et le planning est déjà serré.
+
+### Marc
+
+On peut financer la formation, pas le mobilier du bureau. Il faudra le reporter au trimestre suivant.
+
+### Nora
+
+Décision : formation oui, mobilier plus tard cette année, et on garde le calendrier actuel.
+`;
+  const r = splitSessions(text);
+  assert.equal(r.multiple, true);
+  assert.equal(r.parts.length, 2);
+  assert.match(r.parts[0].transcript, /Camille/);
+  assert.match(r.parts[0].transcript, /Léa/);
+  assert.doesNotMatch(r.parts[0].transcript, /Nora/);
+  assert.doesNotMatch(r.parts[0].transcript, /Marc/);
+  assert.match(r.parts[1].transcript, /Nora/);
+  assert.match(r.parts[1].transcript, /Marc/);
+  assert.doesNotMatch(r.parts[1].transcript, /dispute de mardi/);
+  const proposal = autoCutProposal(text);
+  assert.equal(proposal.multiple, true);
+  assert.equal(proposal.partCount, 2);
+});
+
+test("un prénom partagé ne sépare pas deux séances à lui seul", () => {
+  const text = `### Camille Roux
+
+On reprend le travail de la semaine et la dispute de mardi soir à la maison.
+
+### Léa
+
+J’ai beaucoup pensé au travail, et à la dispute de mardi. Le soir j’étais plus calme.
+
+### Camille
+
+On peut revenir sur ce qui s’est passé ensuite dans ces soirs plus calmes.
+
+### Léa Martin
+
+Les nuits sont plus calmes depuis jeudi. J’ai gardé le même horaire.
+`;
+  const r = splitSessions(text);
+  assert.equal(r.multiple, false);
+  assert.equal(r.parts.length, 1);
+});
+
 test("un changement de locuteurs seul dans le même fil ne suffit pas sans rupture", () => {
   const text = `### Alice
 
