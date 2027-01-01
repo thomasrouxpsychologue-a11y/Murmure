@@ -30,7 +30,7 @@ import { DiarizationTimeline } from "./DiarizationTimeline";
 import { DocPreview } from "./DocPreview";
 import { EditableNotes } from "./NotesView";
 import { SessionCutBar } from "./SessionCutBar";
-import { SessionPartsPanel } from "./SessionPartsPanel";
+import { SessionPartTabs, SessionPartsPanel } from "./SessionPartsPanel";
 import { ReportKindPicker } from "./ReportKindPicker";
 import { ReportProgress } from "./ReportProgress";
 import { SpeakerEditor } from "./SpeakerEditor";
@@ -544,6 +544,16 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
 
   const notesSection = (
     <div className="detail-notes">
+      {showNotes && parts ? (
+        <SessionPartTabs
+          parts={parts}
+          selected={Math.min(selectedPart, parts.length - 1)}
+          onSelect={(index) => {
+            setSelectedPart(index);
+            setReportMd("");
+          }}
+        />
+      ) : null}
       {showNotes ? (
         <SessionCutBar
           source={splitSource}
@@ -567,10 +577,6 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
             selected={Math.min(selectedPart, parts.length - 1)}
             autoDetected={!cutsCustomized}
             summarizeBusy={exportBusy}
-            onSelect={(index) => {
-              setSelectedPart(index);
-              setReportMd("");
-            }}
             onTreatAsSingle={() => {
               setCutLines([]);
               setCutsCustomized(true);

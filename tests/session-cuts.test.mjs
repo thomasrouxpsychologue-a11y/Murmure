@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   cutsForPartCount,
+  cutsFromMarkers,
   findCutByClock,
   findCutByPassage,
   insertCutLine,
@@ -125,6 +126,24 @@ Les nuits sont plus calmes depuis jeudi. J’ai gardé le même horaire, et la d
   assert.match(parts[0].transcript, /on reprend aujourd’hui sur le sommeil/);
   assert.doesNotMatch(parts[1].transcript, /sommeil/);
   assert.match(parts[1].transcript, /Les nuits sont plus calmes/);
+});
+
+test("un marqueur de début et un marqueur de fin délimitent une partie", () => {
+  const points = listNarrationPoints(ONE);
+  assert.ok(points.length >= 4);
+  const start = points[1];
+  const end = points[2];
+  const found = cutsFromMarkers(ONE, start.line, end.line, []);
+  assert.equal(found.ok, true);
+  if (!found.ok) return;
+  const parts = partsFromCutLines(ONE, found.cuts);
+  assert.equal(parts.length, 3);
+  assert.match(parts[0].transcript, /comment s’est passée/);
+  assert.doesNotMatch(parts[1].transcript, /comment s’est passée/);
+  assert.match(parts[1].transcript, /dispute de mardi/);
+  assert.match(parts[1].transcript, /On peut reprendre/);
+  assert.doesNotMatch(parts[1].transcript, /sommeil/);
+  assert.match(parts[2].text, /sommeil/);
 });
 
 test("sans horodatage, la coupe au temps l’explique", () => {

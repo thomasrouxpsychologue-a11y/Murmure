@@ -11,6 +11,7 @@ import {
   partsFromStarts,
   resultForParts,
   startsForPartCount,
+  startsFromMarkers,
   type DiarizationPart,
 } from "../lib/diarization-parts";
 import type { DiarizationResult } from "../lib/diarization-types";
@@ -40,9 +41,15 @@ function clock(ms: number): string {
 /** Cut the recording on the diarization parts, then resume each piece with its exact speaker count. */
 export function SessionAudioParts({ historyId, result, busy, onResume }: Props) {
   const partResult = useMemo(() => resultForParts(result), [result]);
-  const auto = useMemo(() => detectPartStarts(partResult.segments), [partResult]);
+  const auto = useMemo(
+    () => detectPartStarts(partResult.segments, partResult.speakers),
+    [partResult],
+  );
   const [starts, setStarts] = useState<number[]>(auto);
   const [manual, setManual] = useState(false);
+  const [selected, setSelected] = useState(0);
+  const [markerStart, setMarkerStart] = useState<number | null>(null);
+  const [markerEnd, setMarkerEnd] = useState<number | null>(null);
   const [source, setSource] = useState<File | null>(null);
   const [needFile, setNeedFile] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
@@ -57,6 +64,9 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
   useEffect(() => {
     setStarts(auto);
     setManual(false);
+    setSelected(0);
+    setMarkerStart(null);
+    setMarkerEnd(null);
     setMovingFrom(null);
     setMoveTo("");
     setReady((prev) => {
@@ -141,37 +151,145 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
       <h3>Reprendre les parties</h3>
       <p className="session-parts-lede">
         {parts.length > 1
-          ? `${parts.length} parties. Les coupes suivent les mots de début comme bonjour, et les mots de fin comme au revoir ou à bientôt, y compris au milieu d’un tour. Redécoupez l’audio selon ces coupes, puis reprenez chaque fichier avec le nombre exact d’interlocuteurs de cette partie.`
-          : "Une seule partie. Les mots de début et de fin n’ont pas séparé plusieurs séances. Coupez avant un tour si besoin, puis redécoupez l’audio."}
+          ? `${parts.length} parties. Les coupes suivent les mots de début comme bonjour, les mots de fin comme au revoir ou à bientôt, et un changement de noms ou de prénoms. Les onglets en haut ouvrent chaque partie. Redécoupez l’audio selon ces coupes, puis reprenez chaque fichier avec le nombre exact d’interlocuteurs de cette partie.`
+          : "Une seule partie. Les mots de début et de fin, et les noms, n’ont pas séparé plusieurs séances. Posez un marqueur de début et un marqueur de fin, ou coupez avant un tour, puis redécoupez l’audio."}
       </p>
 
       {parts.length > 1 || manual ? (
-        <ol className="session-part-list">
-          {parts.map((part) => (
-            <PartCard
-              key={`${part.startMs}-${part.endMs}`}
-              part={part}
-              ready={ready[part.index] ?? null}
-              locked={locked}
-              onResume={onResume}
-              onDrop={part.index === 0 ? undefined : () => applyStarts(starts.filter((s) => s !== part.fromSegment))}
-              onMove={
-                part.index === 0
-                  ? undefined
-                  : () => {
-                      setMovingFrom(part.fromSegment);
-                      setMoveTo("");
-                      setError(null);
-                    }
-              }
-            />
-          ))}
-        </ol>
+        <>
+          <div
+            className="session-part-tabs"
+            role="tablist"
+            aria-label="Parties de la diarisation"
+            data-testid="session-part-tabs"
+          >
+            {parts.map((part) => {
+              const names = humanSpeakerNames(part.speakerLabels);
+              const active = part.index === Math.min(selected, parts.length - 1);
+              return (
+                <button
+                  key={`tab-${part.startMs}-${part.endMs}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  className={active ? "session-part-tab is-active" : "session-part-tab"}
+                  data-testid={`session-part-tab-${part.index}`}
+                  disabled={locked}
+                  onClick={() => setSelected(part.index)}
+                >
+                  <strong>Partie {part.index + 1}</strong>
+                  <span>
+                    {names.length ? names.join(", ") : part.speakerLabels.join(", ")}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <ol className="session-part-list">
+            {parts
+              .filter((part) => part.index === Math.min(selected, parts.length - 1))
+              .map((part) => (
+                <PartCard
+                  key={`${part.startMs}-${part.endMs}`}
+                  part={part}
+                  ready={ready[part.index] ?? null}
+                  locked={locked}
+                  onResume={onResume}
+                  onDrop={part.index === 0 ? undefined : () => applyStarts(starts.filter((s) => s !== part.fromSegment))}
+                  onMove={
+                    part.index === 0
+                      ? undefined
+                      : () => {
+                          setMovingFrom(part.fromSegment);
+                          setMoveTo("");
+                          setError(null);
+                        }
+                  }
+                />
+              ))}
+          </ol>
+        </>
       ) : (
         <p className="session-parts-one" data-testid="session-one-part">
           {parts[0] ? `${parts[0].speakerCount} ${interlocuteurWord(parts[0].speakerCount)} dans cette diarisation.` : "Aucun tour à découper."}
         </p>
       )}
+
+      <div className="session-cut-markers" data-testid="session-cut-markers">
+        <p className="session-parts-lede">
+          Posez un marqueur de début et un marqueur de fin dans le texte. Le passage entre les deux devient une partie.
+        </p>
+        <p className="status-line" role="status" data-testid="session-marker-status">
+          {markerStart == null && markerEnd == null
+            ? "Aucun marqueur posé."
+            : `Début : ${markerStart == null ? "pas encore" : "posé"} · Fin : ${markerEnd == null ? "pas encore" : "posée"}`}
+        </p>
+        <ol className="session-marker-text" data-testid="session-marker-text">
+          {partResult.segments.map((seg, index) => {
+            const speaker = partResult.speakers.find((s) => s.id === seg.speakerId)?.label ?? "Locuteur";
+            const isStart = markerStart === index;
+            const isEnd = markerEnd === index;
+            const inside =
+              markerStart != null && markerEnd != null && index >= markerStart && index <= markerEnd;
+            return (
+              <li
+                key={`marker-${seg.id}-${index}`}
+                className={isStart || isEnd ? "is-marker" : inside ? "is-inside" : undefined}
+              >
+                <p>
+                  {isStart ? <span className="session-marker-flag">Début · </span> : null}
+                  {isEnd ? <span className="session-marker-flag">Fin · </span> : null}
+                  {clock(Math.round(seg.start * 1000))} · {speaker} — {seg.text}
+                </p>
+                <span className="session-part-actions">
+                  <button
+                    type="button"
+                    className={isStart ? "solid-btn" : "ghost-btn"}
+                    data-testid={`session-marker-start-${index}`}
+                    disabled={locked}
+                    onClick={() => {
+                      setMarkerStart(index);
+                      setError(null);
+                    }}
+                  >
+                    {isStart ? "Début posé" : "Marqueur de début"}
+                  </button>
+                  <button
+                    type="button"
+                    className={isEnd ? "solid-btn" : "ghost-btn"}
+                    data-testid={`session-marker-end-${index}`}
+                    disabled={locked}
+                    onClick={() => {
+                      setMarkerEnd(index);
+                      setError(null);
+                    }}
+                  >
+                    {isEnd ? "Fin posée" : "Marqueur de fin"}
+                  </button>
+                </span>
+              </li>
+            );
+          })}
+        </ol>
+        <button
+          type="button"
+          className="solid-btn"
+          data-testid="session-marker-apply"
+          disabled={locked || markerStart == null || markerEnd == null}
+          onClick={() => {
+            if (markerStart == null || markerEnd == null) return;
+            const found = startsFromMarkers(partResult, markerStart, markerEnd, starts);
+            if (!found.ok) {
+              setError(found.error);
+              return;
+            }
+            setError(null);
+            applyStarts(found.starts);
+          }}
+        >
+          Délimiter cette partie
+        </button>
+      </div>
 
       <div className="session-cut-row">
         <label htmlFor="session-part-count">Nombre de parties</label>

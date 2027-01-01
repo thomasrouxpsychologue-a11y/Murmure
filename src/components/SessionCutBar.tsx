@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import {
   autoCutProposal,
   cutsForPartCount,
+  cutsFromMarkers,
   findCutByClock,
   findCutByPassage,
   listNarrationPoints,
@@ -56,6 +57,9 @@ export function SessionCutBar({
   const [showPoints, setShowPoints] = useState(false);
   const [shown, setShown] = useState(PAGE);
   const [movingFrom, setMovingFrom] = useState<number | null>(null);
+  const [markerStart, setMarkerStart] = useState<number | null>(null);
+  const [markerEnd, setMarkerEnd] = useState<number | null>(null);
+  const [markerShown, setMarkerShown] = useState(PAGE);
   const points = useMemo(() => listNarrationPoints(source), [source]);
   const lineCount = source.replace(/\r\n?/g, "\n").split("\n").length;
 
@@ -107,10 +111,11 @@ export function SessionCutBar({
       <h2 className="session-cut-title">Autant de parties et de résumés que vous voulez</h2>
       <p className="pipeline-note">
         Découpez automatiquement d’après le texte, y compris les mots de début
-        comme bonjour ou bonsoir, et les mots de fin comme au revoir, à bientôt
-        ou bonne journée. Vous pouvez aussi indiquer le nombre de parties, ou
-        couper à un horodatage, à un passage, ou à un point du texte. Ensuite,
-        déplacez, ajoutez ou retirez une coupe.
+        comme bonjour ou bonsoir, les mots de fin comme au revoir, à bientôt
+        ou bonne journée, et un changement de noms ou de prénoms. Vous pouvez
+        aussi indiquer le nombre de parties, poser un marqueur de début et un
+        marqueur de fin dans le texte, ou couper à un horodatage, à un passage,
+        ou à un point du texte. Ensuite, déplacez, ajoutez ou retirez une coupe.
       </p>
 
       <div className="session-cut-auto">
@@ -129,8 +134,9 @@ export function SessionCutBar({
         </button>
         <p className="pipeline-note">
           Murmure lit les titres, les dates, les séparateurs, les mots de début
-          et de fin, et le contenu de la narration. Une formule au milieu d’un
-          tour peut aussi séparer deux séances.
+          et de fin, les noms et prénoms des interlocuteurs, et le contenu de
+          la narration. Une formule au milieu d’un tour, ou un changement de
+          personnes, peut aussi séparer deux séances.
         </p>
         {onRedoDetect ? (
           <button
@@ -227,6 +233,108 @@ export function SessionCutBar({
           onClick={() => applyLookup(findCutByPassage(source, passage))}
         >
           Couper à ce passage
+        </button>
+      </div>
+
+      <div className="session-cut-markers" data-testid="session-cut-markers">
+        <p className="session-cut-kicker">Marqueurs dans le texte</p>
+        <p className="pipeline-note">
+          Posez un marqueur de début et un marqueur de fin sur deux passages.
+          Le texte entre les deux devient une partie.
+        </p>
+        <p className="status-line" role="status" data-testid="session-marker-status">
+          {markerStart == null && markerEnd == null
+            ? "Aucun marqueur posé."
+            : `Début : ${markerStart == null ? "pas encore" : "posé"} · Fin : ${
+                markerEnd == null ? "pas encore" : "posée"
+              }`}
+        </p>
+        <ol className="session-marker-text" data-testid="session-marker-text">
+          {points.slice(0, markerShown).map((point) => {
+            const isStart = markerStart === point.line;
+            const isEnd = markerEnd === point.line;
+            const inside =
+              markerStart != null &&
+              markerEnd != null &&
+              point.line >= markerStart &&
+              point.line <= markerEnd;
+            return (
+              <li
+                key={`marker-${point.line}`}
+                className={
+                  isStart || isEnd ? "is-marker" : inside ? "is-inside" : undefined
+                }
+              >
+                <p>
+                  {isStart ? <span className="session-marker-flag">Début · </span> : null}
+                  {isEnd ? <span className="session-marker-flag">Fin · </span> : null}
+                  {pointLabel(point)}
+                </p>
+                <span className="session-cut-mark-actions">
+                  <button
+                    type="button"
+                    className={isStart ? "solid-btn" : "ghost-btn"}
+                    data-testid={`session-marker-start-${point.line}`}
+                    onClick={() => {
+                      setMarkerStart(point.line);
+                      setError(null);
+                      setNotice("Marqueur de début posé dans le texte.");
+                    }}
+                  >
+                    {isStart ? "Début posé" : "Marqueur de début"}
+                  </button>
+                  <button
+                    type="button"
+                    className={isEnd ? "solid-btn" : "ghost-btn"}
+                    data-testid={`session-marker-end-${point.line}`}
+                    onClick={() => {
+                      setMarkerEnd(point.line);
+                      setError(null);
+                      setNotice("Marqueur de fin posé dans le texte.");
+                    }}
+                  >
+                    {isEnd ? "Fin posée" : "Marqueur de fin"}
+                  </button>
+                </span>
+              </li>
+            );
+          })}
+          {points.length > markerShown ? (
+            <li>
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={() => setMarkerShown((n) => n + PAGE)}
+              >
+                Afficher d’autres passages
+              </button>
+            </li>
+          ) : null}
+          {!points.length ? (
+            <li>
+              <p className="pipeline-note">Aucun tour de parole distinct. Coupez à un passage.</p>
+            </li>
+          ) : null}
+        </ol>
+        <button
+          type="button"
+          className="solid-btn"
+          data-testid="session-marker-apply"
+          disabled={markerStart == null || markerEnd == null}
+          onClick={() => {
+            if (markerStart == null || markerEnd == null) return;
+            const found = cutsFromMarkers(source, markerStart, markerEnd, cutLines);
+            if (!found.ok) {
+              setNotice(null);
+              setError(found.error);
+              return;
+            }
+            setError(null);
+            setNotice("Partie délimitée par le marqueur de début et le marqueur de fin.");
+            onCutInto?.(found.cuts, found.cuts.length + 1);
+          }}
+        >
+          Délimiter cette partie
         </button>
       </div>
 
