@@ -950,6 +950,13 @@ ol.doc-preview-ul {
   overflow-wrap: anywhere;
 }
 
+.session-cut-mark-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  flex: 0 1 auto;
+}
+
 @media (min-width: 640px) {
   .session-cut-fields {
     grid-template-columns: minmax(0, 1fr) auto;

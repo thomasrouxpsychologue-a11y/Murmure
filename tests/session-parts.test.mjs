@@ -174,6 +174,25 @@ Qu’est-ce qui a aidé, concrètement, dans ces soirs plus calmes ?
   assert.match(proposal.message, /2 parties trouvées/);
 });
 
+test("un au revoir puis un bonjour au milieu d’un tour séparent deux séances", () => {
+  const text = `### Camille
+
+Bonjour, comment s’est passée la semaine ? On reprend le travail et la dispute de mardi, avec ce qui s’est passé ensuite à la maison. Au revoir, à bientôt. Bonjour, on reprend aujourd’hui sur le sommeil. Les nuits ont-elles été plus calmes depuis jeudi, et qu’est-ce qui a aidé ?
+
+### Patient
+
+Les nuits sont plus calmes depuis jeudi. J’ai gardé le même horaire, et la dispute n’est plus revenue. Qu’est-ce qui a aidé, concrètement, dans ces soirs plus calmes ?
+`;
+  const r = splitSessions(text);
+  assert.equal(r.multiple, true);
+  assert.equal(r.parts.length, 2);
+  assert.match(r.parts[0].transcript, /dispute de mardi/);
+  assert.match(r.parts[0].transcript, /Au revoir/);
+  assert.doesNotMatch(r.parts[0].transcript, /on reprend aujourd’hui sur le sommeil/);
+  assert.match(r.parts[1].transcript, /Bonjour, on reprend aujourd’hui sur le sommeil/);
+  assert.doesNotMatch(r.parts[1].transcript, /dispute de mardi/);
+});
+
 test("une seule séance qui se termine par un au revoir reste une partie", () => {
   const text = `### Camille
 

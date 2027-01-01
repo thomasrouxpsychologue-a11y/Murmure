@@ -9,6 +9,7 @@ import {
   interlocuteurWord,
   partCutRefusal,
   partsFromStarts,
+  resultForParts,
   startsForPartCount,
   type DiarizationPart,
 } from "../lib/diarization-parts";
@@ -38,7 +39,8 @@ function clock(ms: number): string {
 
 /** Cut the recording on the diarization parts, then resume each piece with its exact speaker count. */
 export function SessionAudioParts({ historyId, result, busy, onResume }: Props) {
-  const auto = useMemo(() => detectPartStarts(result.segments), [result]);
+  const partResult = useMemo(() => resultForParts(result), [result]);
+  const auto = useMemo(() => detectPartStarts(partResult.segments), [partResult]);
   const [starts, setStarts] = useState<number[]>(auto);
   const [manual, setManual] = useState(false);
   const [source, setSource] = useState<File | null>(null);
@@ -49,10 +51,14 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
   const [ready, setReady] = useState<Ready[]>([]);
   const [cutAt, setCutAt] = useState("");
   const [partCount, setPartCount] = useState("2");
+  const [movingFrom, setMovingFrom] = useState<number | null>(null);
+  const [moveTo, setMoveTo] = useState("");
 
   useEffect(() => {
     setStarts(auto);
     setManual(false);
+    setMovingFrom(null);
+    setMoveTo("");
     setReady((prev) => {
       for (const item of prev) URL.revokeObjectURL(item.url);
       return [];
@@ -76,8 +82,8 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
     };
   }, [historyId]);
 
-  const parts = partsFromStarts(result, starts);
-  const turns = resultToTurns(result);
+  const parts = partsFromStarts(partResult, starts);
+  const turns = resultToTurns(partResult);
 
   function applyStarts(next: number[]) {
     setStarts([...new Set(next)].sort((a, b) => a - b));
@@ -135,8 +141,8 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
       <h3>Reprendre les parties</h3>
       <p className="session-parts-lede">
         {parts.length > 1
-          ? `${parts.length} parties. Redécoupez l’audio selon ces coupes, puis reprenez chaque fichier avec le nombre exact d’interlocuteurs de cette partie.`
-          : "Une seule partie. Coupez avant un tour si l’enregistrement contient plusieurs séances, puis redécoupez l’audio."}
+          ? `${parts.length} parties. Les coupes suivent les mots de début comme bonjour, et les mots de fin comme au revoir ou à bientôt, y compris au milieu d’un tour. Redécoupez l’audio selon ces coupes, puis reprenez chaque fichier avec le nombre exact d’interlocuteurs de cette partie.`
+          : "Une seule partie. Les mots de début et de fin n’ont pas séparé plusieurs séances. Coupez avant un tour si besoin, puis redécoupez l’audio."}
       </p>
 
       {parts.length > 1 || manual ? (
@@ -149,6 +155,15 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
               locked={locked}
               onResume={onResume}
               onDrop={part.index === 0 ? undefined : () => applyStarts(starts.filter((s) => s !== part.fromSegment))}
+              onMove={
+                part.index === 0
+                  ? undefined
+                  : () => {
+                      setMovingFrom(part.fromSegment);
+                      setMoveTo("");
+                      setError(null);
+                    }
+              }
             />
           ))}
         </ol>
@@ -174,9 +189,9 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
           type="button"
           className="solid-btn"
           data-testid="session-part-count-go"
-          disabled={locked || result.segments.length < 2}
+          disabled={locked || partResult.segments.length < 2}
           onClick={() => {
-            const found = startsForPartCount(result, partCount);
+            const found = startsForPartCount(partResult, partCount);
             if (!found.ok) {
               setError(found.error);
               return;
@@ -199,12 +214,12 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
           onChange={(e) => setCutAt(e.target.value)}
         >
           <option value="">Choisir un tour</option>
-          {turns.slice(1).map((turn, i) => {
-            const index = result.segments.findIndex((s) => Math.abs(s.start - turn.start) < 0.05 && s.speakerId === turn.speakerId);
-            if (index <= 0) return null;
+          {partResult.segments.slice(1).map((seg, i) => {
+            const turn = turns.find((t) => Math.abs(t.start - seg.start) < 0.05 && t.speakerId === seg.speakerId);
+            const speaker = turn?.speaker ?? partResult.speakers.find((s) => s.id === seg.speakerId)?.label ?? "Locuteur";
             return (
-              <option key={`${turn.start}-${i}`} value={String(index)}>
-                {clock(Math.round(turn.start * 1000))} · {turn.speaker} · {turn.text.slice(0, 42)}
+              <option key={`${seg.id}-${i}`} value={String(i + 1)}>
+                {clock(Math.round(seg.start * 1000))} · {speaker} · {seg.text.slice(0, 42)}
               </option>
             );
           })}
@@ -215,7 +230,7 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
           disabled={locked || !cutAt}
           onClick={() => {
             const index = Number(cutAt);
-            const why = partCutRefusal(result, starts, index);
+            const why = partCutRefusal(partResult, starts, index);
             if (why) {
               setError(why);
               return;
@@ -228,11 +243,61 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
           Ajouter la coupe
         </button>
         {manual ? (
-          <button type="button" className="ghost-btn" disabled={locked} onClick={() => { setStarts(auto); setManual(false); setReady([]); }}>
+          <button type="button" className="ghost-btn" disabled={locked} onClick={() => { setStarts(auto); setManual(false); setReady([]); setMovingFrom(null); }}>
             Rétablir les coupes de la diarisation
           </button>
         ) : null}
       </div>
+
+      {movingFrom != null ? (
+        <div className="session-cut-row">
+          <label htmlFor="session-move-cut">Déplacer la coupe</label>
+          <select
+            id="session-move-cut"
+            className="session-cut-select"
+            data-testid="session-move-cut"
+            value={moveTo}
+            disabled={locked}
+            onChange={(e) => setMoveTo(e.target.value)}
+          >
+            <option value="">Choisir le nouvel endroit</option>
+            {partResult.segments.slice(1).map((seg, i) => {
+              const index = i + 1;
+              if (index === movingFrom) return null;
+              const speaker = partResult.speakers.find((s) => s.id === seg.speakerId)?.label ?? "Locuteur";
+              return (
+                <option key={`move-${seg.id}`} value={String(index)}>
+                  {clock(Math.round(seg.start * 1000))} · {speaker} · {seg.text.slice(0, 42)}
+                </option>
+              );
+            })}
+          </select>
+          <button
+            type="button"
+            className="solid-btn"
+            data-testid="session-move-cut-go"
+            disabled={locked || !moveTo}
+            onClick={() => {
+              const index = Number(moveTo);
+              const without = starts.filter((s) => s !== movingFrom);
+              const why = partCutRefusal(partResult, without, index);
+              if (why) {
+                setError(why);
+                return;
+              }
+              setError(null);
+              applyStarts([...without, index]);
+              setMovingFrom(null);
+              setMoveTo("");
+            }}
+          >
+            Déplacer ici
+          </button>
+          <button type="button" className="ghost-btn" disabled={locked} onClick={() => { setMovingFrom(null); setMoveTo(""); }}>
+            Annuler
+          </button>
+        </div>
+      ) : null}
 
       {needFile ? (
         <label className="ghost-btn session-file">
@@ -269,12 +334,14 @@ function PartCard({
   locked,
   onResume,
   onDrop,
+  onMove,
 }: {
   part: DiarizationPart;
   ready: Ready | null;
   locked: boolean;
   onResume: (resume: PartResume) => void;
   onDrop?: () => void;
+  onMove?: () => void;
 }) {
   const names = humanSpeakerNames(part.speakerLabels);
   const count = part.speakerCount;
@@ -304,6 +371,11 @@ function PartCard({
         >
           Reprendre avec {count} {interlocuteurWord(count)}
         </button>
+        {onMove ? (
+          <button type="button" className="ghost-btn" data-testid="move-part-cut" disabled={locked} onClick={onMove}>
+            Déplacer la coupe
+          </button>
+        ) : null}
         {onDrop ? (
           <button type="button" className="ghost-btn" disabled={locked} onClick={onDrop}>
             Retirer la coupe

@@ -19,9 +19,12 @@ export type DiarizationPart = {
 };
 
 const CLOSE =
-  /(?:fin\s+(?:de\s+la\s+|de\s+l['’]|du\s+)?(?:séance|seance|réunion|reunion|dip[oô]le|enregistrement)|(?:séance|réunion|dip[oô]le)\s+suivante|nouvelle\s+(?:séance|réunion)|à\s+la\s+semaine\s+prochaine|à\s+bientôt|au\s+revoir|on\s+s['’]arr[eê]te|c['’]est\s+tout\s+pour\s+aujourd|s[ée]ance\s+termin|r[ée]union\s+est\s+termin)/i;
+  /(?:fin\s+(?:de\s+la\s+|de\s+l['’]|du\s+)?(?:séance|seance|réunion|reunion|dip[oô]le|enregistrement)|(?:séance|réunion|dip[oô]le)\s+suivante|nouvelle\s+(?:séance|réunion)|à\s+la\s+semaine\s+prochaine|à\s+bientôt|au\s+revoir|bonne\s+(?:journée|journee|soirée|soiree)|on\s+s['’]arr[eê]te|c['’]est\s+tout\s+pour\s+aujourd|s[ée]ance\s+termin|r[ée]union\s+est\s+termin)/i;
 const OPEN =
-  /(?:^|[^\p{L}])(?:bonjour|bonsoir|on\s+ouvre|on\s+reprend\s+aujourd|début\s+de\s+la\s+(?:séance|réunion)|séance\s+suivante|nouvelle\s+(?:séance|réunion))/iu;
+  /(?:^|[^\p{L}])(?:bonjour|bonsoir|rebonjour|on\s+ouvre|on\s+reprend\s+aujourd|début\s+de\s+la\s+(?:séance|réunion)|séance\s+suivante|nouvelle\s+(?:séance|réunion))/iu;
+const END_KEYWORD =
+  /(?:au\s+revoir|à\s+bientôt|a\s+bientot|bonne\s+(?:journée|journee|soirée|soiree))/i;
+const START_AT = /(?:bonjour|bonsoir|rebonjour)\b/iu;
 const TITLE = /^(?:séance|seance|réunion|reunion|dip[oô]le)\b/i;
 /** A pause long enough, after a closing, to start the next encounter. */
 const CLOSE_GAP_SEC = 2.5;
@@ -30,6 +33,68 @@ const LONG_GAP_SEC = 12;
 
 function fold(text: string): string {
   return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+}
+
+function keywordBreakAt(text: string): number {
+  const raw = text.trim();
+  const endMatch = raw.match(END_KEYWORD);
+  if (!endMatch || endMatch.index == null) return -1;
+  const afterEnd = raw.slice(endMatch.index + endMatch[0].length);
+  const startMatch = afterEnd.match(START_AT);
+  if (startMatch?.index != null) {
+    const at = endMatch.index + endMatch[0].length + startMatch.index;
+    if (at > 0 && raw.slice(0, at).trim() && raw.slice(at).trim()) return at;
+  }
+  const sentence = afterEnd.match(/[.!?…]["»”’)\]]*\s+(?=\S)/);
+  if (sentence?.index != null) {
+    const at = endMatch.index + endMatch[0].length + sentence.index + sentence[0].length;
+    if (at > 0 && raw.slice(at).trim()) return at;
+  }
+  return -1;
+}
+
+/** Split a turn when an ending and a new beginning sit in the same speech. */
+export function expandKeywordSegments(segments: DiarizationSegment[]): DiarizationSegment[] {
+  const out: DiarizationSegment[] = [];
+  for (const seg of segments) {
+    let rest = seg;
+    let guard = 0;
+    while (guard++ < 8) {
+      const at = keywordBreakAt(rest.text);
+      if (at <= 0) {
+        out.push(rest);
+        break;
+      }
+      const left = rest.text.slice(0, at).trim();
+      const right = rest.text.slice(at).trim();
+      if (!left || !right) {
+        out.push(rest);
+        break;
+      }
+      const span = Math.max(0.05, rest.end - rest.start);
+      const ratio = Math.min(0.95, Math.max(0.05, at / Math.max(1, rest.text.length)));
+      const mid = rest.start + span * ratio;
+      out.push({
+        ...rest,
+        id: `${rest.id}-k${guard}a`,
+        end: mid,
+        text: left,
+      });
+      rest = {
+        ...rest,
+        id: `${rest.id}-k${guard}b`,
+        start: mid,
+        text: right,
+      };
+    }
+  }
+  return out;
+}
+
+export function resultForParts(result: DiarizationResult): DiarizationResult {
+  const segments = expandKeywordSegments(result.segments);
+  if (segments.length === result.segments.length) return result;
+  return { ...result, segments };
 }
 
 function durationMsOf(result: DiarizationResult): number {
@@ -53,9 +118,11 @@ export function detectPartStarts(segments: DiarizationSegment[]): number[] {
     const prev = segments[i - 1]!;
     const gap = seg.start - prev.end;
     const opens = OPEN.test(text) || TITLE.test(text);
-    const afterClose = closed && (opens || gap >= CLOSE_GAP_SEC);
+    const spoken = (text.match(/[\p{L}\p{N}]+/gu) ?? []).length;
+    const shortTail = spoken <= 6 && !opens;
+    const afterClose = closed && !shortTail && (opens || gap >= CLOSE_GAP_SEC || spoken >= 4);
     const longGap = gap >= LONG_GAP_SEC && words >= 8;
-    if ((afterClose || opens && closed || longGap) && words >= 8) {
+    if ((afterClose || (opens && closed) || longGap) && words >= 8) {
       const at = Math.round(seg.start * 1000);
       const prevAt = starts.length ? Math.round(segments[starts[starts.length - 1]!]!.start * 1000) : 0;
       if (at - prevAt >= MIN_PIECE_MS) {
@@ -118,8 +185,9 @@ export function partsFromStarts(result: DiarizationResult, starts: number[]): Di
 }
 
 export function splitDiarization(result: DiarizationResult, manualStarts?: number[] | null): DiarizationPart[] {
-  const starts = manualStarts ?? detectPartStarts(result.segments);
-  return partsFromStarts(result, starts);
+  const prepared = resultForParts(result);
+  const starts = manualStarts ?? detectPartStarts(prepared.segments);
+  return partsFromStarts(prepared, starts);
 }
 
 export type PartCountSplit =
