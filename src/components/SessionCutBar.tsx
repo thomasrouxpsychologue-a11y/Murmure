@@ -32,7 +32,10 @@ const PAGE = 24;
 function pointLabel(point: NarrationPoint, full?: string): string {
   const who = point.speaker ? point.speaker : "Passage";
   const time = point.time ? `${point.time} · ` : "";
-  const body = (full ?? point.preview).replace(/\s+/g, " ").trim();
+  const body = (full ?? point.preview)
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
   return `${time}${who} — ${body}`;
 }
 
