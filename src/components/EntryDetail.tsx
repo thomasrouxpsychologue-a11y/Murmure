@@ -538,6 +538,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
           onCutAt={placeCut}
           onRemoveCut={dropCut}
           onRestoreAuto={restoreAutoCuts}
+          onAutoCut={restoreAutoCuts}
         />
       ) : null}
       {showNotes && parts ? (

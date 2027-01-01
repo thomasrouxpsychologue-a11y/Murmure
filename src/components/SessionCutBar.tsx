@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import {
+  autoCutProposal,
   findCutByClock,
   findCutByPassage,
   listNarrationPoints,
@@ -17,6 +18,7 @@ type Props = {
   onCutAt: (line: number) => void;
   onRemoveCut: (line: number) => void;
   onRestoreAuto?: () => void;
+  onAutoCut?: () => void;
 };
 
 const PAGE = 24;
@@ -37,6 +39,7 @@ export function SessionCutBar({
   onCutAt,
   onRemoveCut,
   onRestoreAuto,
+  onAutoCut,
 }: Props) {
   const [clock, setClock] = useState("");
   const [passage, setPassage] = useState("");
@@ -72,9 +75,30 @@ export function SessionCutBar({
       <p className="session-cut-kicker">Couper la diarisation</p>
       <h2 className="session-cut-title">Autant de parties et de résumés que vous voulez</h2>
       <p className="pipeline-note">
-        Coupez à un horodatage, à un passage de la narration, ou à un point du texte.
-        Les coupes automatiques restent modifiables.
+        Découpez automatiquement d’après le texte, ou coupez à un horodatage,
+        à un passage de la narration, ou à un point du texte.
+        Les coupes restent modifiables.
       </p>
+
+      <div className="session-cut-auto">
+        <button
+          type="button"
+          className="solid-btn"
+          data-testid="session-cut-auto"
+          onClick={() => {
+            const proposal = autoCutProposal(source);
+            setError(null);
+            setNotice(proposal.message);
+            if (proposal.multiple) onAutoCut?.();
+          }}
+        >
+          Découper automatiquement d’après le texte
+        </button>
+        <p className="pipeline-note">
+          Murmure lit les titres, les dates, les séparateurs, les fins de séance
+          et le contenu de la narration.
+        </p>
+      </div>
 
       <div className="session-cut-fields">
         <label className="field">

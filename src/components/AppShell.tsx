@@ -1020,6 +1020,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                     onCutAt={placeCut}
                     onRemoveCut={dropCut}
                     onRestoreAuto={restoreAutoCuts}
+                    onAutoCut={restoreAutoCuts}
                   />
                   {partsNow ? (
                     <>

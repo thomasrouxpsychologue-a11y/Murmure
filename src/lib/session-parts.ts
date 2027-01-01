@@ -67,6 +67,14 @@ const SESSION_HEADING =
   /^(?:#{1,3}\s+)?(?:séance|seance|réunion|reunion|dip[oô]le)\b/i;
 const END_MARK =
   /^(?:[-–—*]\s*)?(?:fin\s+(?:de\s+la\s+|de\s+l['’]|du\s+)?(?:séance|seance|réunion|reunion|dip[oô]le|enregistrement)|(?:séance|réunion|dip[oô]le)\s+suivante|nouvelle\s+(?:séance|réunion|dip[oô]le)|début\s+(?:de\s+la\s+)?(?:séance|réunion)\s+(?:suivante|\d))/i;
+/** Closing of a séance, réunion or dipôle, read from the spoken text. */
+const CLOSE_PHRASE =
+  /(?:à\s+la\s+semaine\s+prochaine|à\s+la\s+prochaine(?:\s+(?:séance|réunion|fois))?|à\s+bientôt|au\s+revoir|bonne\s+(?:soirée|journée|continuation)|on\s+s['’]arr[eê]te\s+l[àa]|c['’]est\s+tout\s+pour\s+aujourd['’]hui|merci\s+(?:d['’][eê]tre\s+venu(?:e)?s?|à\s+tous)|on\s+se\s+revoit|s[ée]ance\s+termin[ée]e|fin\s+pour\s+aujourd['’]hui|(?:la\s+)?r[ée]union\s+est\s+termin[ée]e)/i;
+/** Opening of the next encounter, after a close or a previous start. */
+const OPEN_PHRASE =
+  /(?:^|[^\p{L}])(?:bonjour|bonsoir|comment\s+allez-vous|comment\s+ça\s+va|comment\s+s['’]est\s+pass[ée]e|on\s+ouvre\s+(?:la\s+|cette\s+)?(?:s[ée]ance|r[ée]union|dip[oô]le)|on\s+reprend\s+aujourd['’]hui)/iu;
+const SESSION_OPEN =
+  /\bon\s+ouvre\s+(?:la\s+|cette\s+)?(?:s[ée]ance|r[ée]union|dip[oô]le)\b/i;
 const ITALIC_DATE = new RegExp(
   `^_(?:${WEEKDAY})\\s+\\d{1,2}(?:er)?\\s+(?:${MONTH})\\s+\\d{4}[^_]*_$`,
   "i",
@@ -266,6 +274,82 @@ function partOf(text: string, index: number): SessionPart {
   };
 }
 
+/**
+ * Cuts from the spoken text when titles, dates and separators are missing.
+ * A close then a greeting, or a second “on ouvre la séance / réunion / dipôle”.
+ */
+function findContentCuts(lines: string[]): number[] {
+  const cuts: number[] = [];
+  let seenClose = false;
+  let seenOpen = false;
+  let words = 0;
+  let turns = 0;
+
+  const leftReady = () => words >= MIN_WORDS || turns >= MIN_TURNS;
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]!;
+    const t = raw.trim();
+    if (!t) continue;
+    const plain = stripMd(t);
+    const speaker = speakerOnLine(raw);
+    if (speaker) turns++;
+    if (!speaker && !DIARIZATION_H2.test(t) && !FILE_DATE.test(plain) && !FILE_DURATION.test(plain) && !FILE_SPEAKERS.test(plain)) {
+      words += countWords(plain);
+    }
+
+    if (SESSION_OPEN.test(plain) && seenOpen && leftReady()) {
+      const start = turnStartAt(lines, i);
+      if (start > 0) cuts.push(start);
+      seenClose = false;
+      words = 0;
+      turns = 0;
+      continue;
+    }
+    if (SESSION_OPEN.test(plain) || OPEN_PHRASE.test(plain)) seenOpen = true;
+
+    if (CLOSE_PHRASE.test(plain) && leftReady()) {
+      seenClose = true;
+      continue;
+    }
+
+    if (seenClose && OPEN_PHRASE.test(plain)) {
+      const start = turnStartAt(lines, i);
+      if (start > 0) {
+        cuts.push(start);
+        seenClose = false;
+        seenOpen = true;
+        words = countWords(plain);
+        turns = speaker ? 1 : 0;
+      }
+    }
+  }
+  return cuts;
+}
+
+function keepSubstantialCuts(lines: string[], rawCuts: number[]): number[] {
+  const ordered = [...new Set(rawCuts.filter((n) => n > 0 && n < lines.length))].sort((a, b) => a - b);
+  const collapsed: number[] = [];
+  for (const cut of ordered) {
+    const prev = collapsed[collapsed.length - 1];
+    if (prev != null && cut - prev <= 10) continue;
+    collapsed.push(cut);
+  }
+  const kept: number[] = [];
+  let start = 0;
+  for (let i = 0; i < collapsed.length; i++) {
+    const cut = collapsed[i]!;
+    const end = collapsed[i + 1] ?? lines.length;
+    const left = lines.slice(start, cut).join("\n");
+    const right = lines.slice(cut, end).join("\n");
+    if (substantial(left) && substantial(right)) {
+      kept.push(cut);
+      start = cut;
+    }
+  }
+  return kept;
+}
+
 /** Line indexes where a new session begins (never 0). */
 function findCuts(src: string): number[] {
   const lines = src.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
@@ -388,24 +472,11 @@ function findCuts(src: string): number[] {
     }
   }
 
-  const ordered = [...cuts].sort((a, b) => a - b);
-  const collapsed: number[] = [];
-  for (const cut of ordered) {
-    const prev = collapsed[collapsed.length - 1];
-    if (prev != null && cut - prev <= 10) continue;
-    collapsed.push(cut);
-  }
-  const kept: number[] = [];
-  let start = 0;
-  for (let i = 0; i < collapsed.length; i++) {
-    const cut = collapsed[i]!;
-    const end = collapsed[i + 1] ?? lines.length;
-    const left = lines.slice(start, cut).join("\n");
-    const right = lines.slice(cut, end).join("\n");
-    if (substantial(left) && substantial(right)) {
-      kept.push(cut);
-      start = cut;
-    }
+  const kept = keepSubstantialCuts(lines, [...cuts]);
+
+  // Spoken content when titles, dates, separators and clocks did not cut.
+  if (!kept.length) {
+    kept.push(...keepSubstantialCuts(lines, findContentCuts(lines)));
   }
 
   // Speaker turnover fallback when no strong cut was kept.
@@ -455,6 +526,33 @@ export function autoCutLines(src: string): number[] {
   const text = normalizeSessionSource(src);
   if (!text) return [];
   return splitSessions(text).cuts;
+}
+
+export type AutoCutProposal = {
+  cuts: number[];
+  partCount: number;
+  multiple: boolean;
+  message: string;
+};
+
+/** Read the diarized text and say whether it holds one part or several. */
+export function autoCutProposal(src: string): AutoCutProposal {
+  const split = splitSessions(src);
+  if (!split.multiple) {
+    return {
+      cuts: [],
+      partCount: 1,
+      multiple: false,
+      message: "Ce texte forme une seule partie. Aucune coupe automatique d’après le texte.",
+    };
+  }
+  const n = split.parts.length;
+  return {
+    cuts: split.cuts,
+    partCount: n,
+    multiple: true,
+    message: `${n} parties trouvées d’après le texte. Les coupes restent modifiables.`,
+  };
 }
 
 function uniqueCuts(cuts: number[], lineCount: number): number[] {
