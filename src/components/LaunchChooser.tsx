@@ -33,7 +33,9 @@ export function LaunchChooser() {
           <p className="lede">
             Une seule chose : partir d’une diarisation texte (souvent depuis{" "}
             <strong>Interlocuteurs</strong>) et produire un compte rendu.
-            Téléphone, iPad et ordinateur — même parcours. Pas d’audio ici.
+            Téléphone, iPad et ordinateur — même parcours. Le résumé n’envoie
+            pas d’audio. Un enregistrement se découpe par séance, sans
+            diarisation.
           </p>
 
           {handoff ? (
@@ -84,6 +86,14 @@ export function LaunchChooser() {
               <span className="chooser-copy">
                 Même flux résumé sur grand écran. Import texte uniquement —
                 la diarisation Plaud se fait dans Interlocuteurs.
+              </span>
+            </Link>
+            <Link href="/seances" className="chooser-card chooser-seances">
+              <span className="chooser-kicker">Audio</span>
+              <span className="chooser-title">Découper par séance</span>
+              <span className="chooser-copy">
+                Un enregistrement, une copie par séance. L’original reste
+                intact. Ce n’est pas une diarisation.
               </span>
             </Link>
           </div>

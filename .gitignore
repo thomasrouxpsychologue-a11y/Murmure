@@ -39,6 +39,9 @@ yarn-error.log*
 # vercel
 .vercel
 
+# séance audio copies (original + pieces)
+/.seance-audio/
+
 # typescript
 *.tsbuildinfo
 next-env.d.ts
