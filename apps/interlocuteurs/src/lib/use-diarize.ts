@@ -7,7 +7,7 @@ import { dropSlices, reopenSpool } from "./slice-store";
 import { pendingImport, pendingImports, updateImport, type PendingImport } from "./import-store";
 import { holdScreenAwake } from "./page-lifecycle";
 import { hasPendingPiece, type ResumeHint } from "./cut-handoff";
-import { bindSourceFile, holdSourceFile } from "./source-audio";
+import { bindSourceFile, holdSourceFile, restoreSourceFile } from "./source-audio";
 import { ImportQueue, importQueue, savedQueueImports, STOPPED_MESSAGE, type QueueOutcome, type QueueSettings } from "./import-queue";
 import {
   apiFetch,
@@ -197,6 +197,7 @@ export function useDiarize(
   const plaudRestRef = useRef<{ id: string; name: string }[]>([]);
   const [proposal, setProposal] = useState<CountProposal | null>(null);
   const [resumeHint, setResumeHint] = useState<ResumeHint | null>(null);
+  const resumeReturnRef = useRef<string | null>(null);
   const proposalRef = useRef<CountProposal | null>(null);
   const setCountProposal = (next: CountProposal | null) => {
     proposalRef.current = next;
@@ -866,16 +867,17 @@ export function useDiarize(
     return () => stop.abort();
   }, [elsewhere, listPaused]);
 
-  const beginImport = useCallback((message: string) => {
+  const beginImport = useCallback((message: string, keepResult = false) => {
     start();
     setStatusMsg(message);
-    clearResult();
+    if (!keepResult) clearResult();
   }, [clearResult, start]);
 
   const importPickedFile = useCallback(
     async (file: File, clearInput: () => void, hint?: ResumeHint | null) => {
       holdSourceFile(file);
       setResumeHint(hint ?? null);
+      resumeReturnRef.current = hint ? (saved.entry?.id ?? null) : null;
       // A piece sent from /decoupe joins a waiting list that is already there.
       await queue.restore();
       if (queue.hasWork() || busyRef.current || awaitingRef.current || draftingRef.current) {
@@ -885,6 +887,7 @@ export function useDiarize(
       }
       beginImport(
         `Fichier sélectionné (${formatPickSize(file.size)}) — préparation…`,
+        Boolean(hint),
       );
       const signal = armWork();
       try {
@@ -958,7 +961,7 @@ export function useDiarize(
         setStatusMsg(withStep(msg, "lecture", "erreur locale"));
       }
     },
-    [beginImport, sameAsPending, continueWith, queue, setDraft, armWork, start, lockOpenAi, engine],
+    [beginImport, sameAsPending, continueWith, queue, setDraft, armWork, start, lockOpenAi, engine, saved.entry?.id],
   );
 
   /** Any number of files: one alone takes the usual path, more go to the waiting list. */
@@ -1080,6 +1083,8 @@ export function useDiarize(
       setAwaiting(null);
       setCountProposal(null);
       setResumeHint(null);
+      resumeReturnRef.current = null;
+      clearResult();
       await runDiarize(waiting.file, { gatewayPrepared: waiting.gateway, options, uploadId: waiting.uploadId });
       const rest = plaudRestRef.current;
       plaudRestRef.current = [];
@@ -1126,6 +1131,9 @@ export function useDiarize(
     setAwaiting(null);
     setCountProposal(null);
     setResumeHint(null);
+    const back = resumeReturnRef.current;
+    resumeReturnRef.current = null;
+    if (back) void restoreSourceFile(back);
     void queue.drive();
   }, [queue, setDraft, haltWork]);
 

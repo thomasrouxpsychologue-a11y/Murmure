@@ -72,8 +72,7 @@ export async function bindSourceFile(id: string, file = memory?.file ?? null): P
   }
 }
 
-export async function loadSourceFile(id: string): Promise<File | null> {
-  if (memory?.file && (memory.id === id || memory.id == null)) return memory.file;
+async function readStored(id: string): Promise<File | null> {
   if (typeof indexedDB === "undefined") return null;
   try {
     const db = await openDb();
@@ -83,11 +82,21 @@ export async function loadSourceFile(id: string): Promise<File | null> {
       req.onerror = () => reject(req.error);
     });
     db.close();
-    if (!row) return memory?.file ?? null;
+    if (!row) return null;
     const file = new File([row.blob], row.name, { type: row.type });
     memory = { id, file };
     return file;
   } catch {
-    return memory?.file ?? null;
+    return null;
   }
+}
+
+export async function loadSourceFile(id: string): Promise<File | null> {
+  if (memory?.file && (memory.id === id || memory.id == null)) return memory.file;
+  return readStored(id);
+}
+
+/** Put back the recording of a diarization after a part resume is cancelled. */
+export async function restoreSourceFile(id: string): Promise<void> {
+  await readStored(id);
 }
