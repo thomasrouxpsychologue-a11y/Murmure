@@ -8,6 +8,7 @@ import {
   findCutByClock,
   findCutByPassage,
   listNarrationPoints,
+  turnFullText,
   type NarrationPoint,
 } from "../lib/session-parts";
 
@@ -28,10 +29,14 @@ type Props = {
 
 const PAGE = 24;
 
-function pointLabel(point: NarrationPoint): string {
+function pointLabel(point: NarrationPoint, full?: string): string {
   const who = point.speaker ? point.speaker : "Passage";
   const time = point.time ? `${point.time} · ` : "";
-  return `${time}${who} — ${point.preview}`;
+  const body = (full ?? point.preview)
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return `${time}${who} — ${body}`;
 }
 
 /** Cut a diarization by clock, by a narration passage, or by a point in the text. */
@@ -85,6 +90,18 @@ export function SessionCutBar({
         : "Coupe placée. Chaque partie garde ses notes et son résumé.",
     );
     onCutAt(result.line);
+  }
+
+  function applyMarkers(start: number, end: number) {
+    const found = cutsFromMarkers(source, start, end, cutLines);
+    if (!found.ok) {
+      setNotice(null);
+      setError(found.error);
+      return;
+    }
+    setError(null);
+    setNotice("Le texte entre le marqueur de début et le marqueur de fin est une partie distincte.");
+    onCutInto?.(found.cuts, found.cuts.length + 1);
   }
 
   function placeMovedCut(line: number) {
@@ -240,7 +257,7 @@ export function SessionCutBar({
         <p className="session-cut-kicker">Marqueurs dans le texte</p>
         <p className="pipeline-note">
           Posez un marqueur de début et un marqueur de fin sur deux passages.
-          Le texte entre les deux devient une partie.
+          Dès que les deux sont posés, le texte entre les deux devient une partie distincte.
         </p>
         <p className="status-line" role="status" data-testid="session-marker-status">
           {markerStart == null && markerEnd == null
@@ -268,7 +285,7 @@ export function SessionCutBar({
                 <p>
                   {isStart ? <span className="session-marker-flag">Début · </span> : null}
                   {isEnd ? <span className="session-marker-flag">Fin · </span> : null}
-                  {pointLabel(point)}
+                  {pointLabel(point, turnFullText(source, point.line))}
                 </p>
                 <span className="session-cut-mark-actions">
                   <button
@@ -278,7 +295,8 @@ export function SessionCutBar({
                     onClick={() => {
                       setMarkerStart(point.line);
                       setError(null);
-                      setNotice("Marqueur de début posé dans le texte.");
+                      if (markerEnd != null) applyMarkers(point.line, markerEnd);
+                      else setNotice("Marqueur de début posé dans le texte.");
                     }}
                   >
                     {isStart ? "Début posé" : "Marqueur de début"}
@@ -290,7 +308,8 @@ export function SessionCutBar({
                     onClick={() => {
                       setMarkerEnd(point.line);
                       setError(null);
-                      setNotice("Marqueur de fin posé dans le texte.");
+                      if (markerStart != null) applyMarkers(markerStart, point.line);
+                      else setNotice("Marqueur de fin posé dans le texte.");
                     }}
                   >
                     {isEnd ? "Fin posée" : "Marqueur de fin"}
@@ -323,15 +342,7 @@ export function SessionCutBar({
           disabled={markerStart == null || markerEnd == null}
           onClick={() => {
             if (markerStart == null || markerEnd == null) return;
-            const found = cutsFromMarkers(source, markerStart, markerEnd, cutLines);
-            if (!found.ok) {
-              setNotice(null);
-              setError(found.error);
-              return;
-            }
-            setError(null);
-            setNotice("Partie délimitée par le marqueur de début et le marqueur de fin.");
-            onCutInto?.(found.cuts, found.cuts.length + 1);
+            applyMarkers(markerStart, markerEnd);
           }}
         >
           Délimiter cette partie

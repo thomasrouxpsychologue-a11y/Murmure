@@ -1,8 +1,15 @@
 /**
- * Three Markdown report models for Murmure (FR).
+ * Markdown report and analysis models for Murmure (FR).
  */
 
-export type ReportKind = "seance" | "reunion" | "dipole";
+export type ReportKind =
+  | "resume"
+  | "clinique"
+  | "prochain"
+  | "facture"
+  | "seance"
+  | "reunion"
+  | "dipole";
 
 export type ReportTemplate = {
   kind: ReportKind;
@@ -16,6 +23,48 @@ export type ReportTemplate = {
 };
 
 export const REPORT_TEMPLATES: Record<ReportKind, ReportTemplate> = {
+  resume: {
+    kind: "resume",
+    label: "Résumé",
+    shortLabel: "Résumé",
+    description: "Synthèse fidèle du texte de cette partie seulement.",
+    sections: ["Résumé"],
+    writingHints: [
+      "Résumé : une synthèse complète du texte fourni, du début à la fin, sans rien ajouter d’une autre partie.",
+    ],
+  },
+  clinique: {
+    kind: "clinique",
+    label: "Analyse clinique",
+    shortLabel: "Analyse clinique",
+    description: "Enjeux, hypothèses prudentes, uniquement d’après cette partie.",
+    sections: ["Analyse clinique", "Hypothèses"],
+    writingHints: [
+      "Analyse clinique : synthèse des enjeux présents dans ce texte seulement.",
+      "Hypothèses : puces prudentes, appuyées uniquement sur ce texte.",
+    ],
+  },
+  prochain: {
+    kind: "prochain",
+    label: "Travail pour le prochain patient",
+    shortLabel: "Travail pour le prochain patient",
+    description: "Ce qu’il faut retenir et préparer pour la suite, d’après cette partie.",
+    sections: ["Travail pour le prochain patient"],
+    writingHints: [
+      "Travail pour le prochain patient : points à retenir, questions ouvertes et préparation, uniquement d’après ce texte.",
+    ],
+  },
+  facture: {
+    kind: "facture",
+    label: "Facture",
+    shortLabel: "Facture",
+    description: "Date, personnes, prestation, durée et montant s’ils sont dits.",
+    sections: ["Date", "Personnes", "Prestation", "Durée", "Montant", "Mentions"],
+    writingHints: [
+      "N’invente aucun montant, aucune durée et aucune date absents du texte.",
+      "Si une information manque, écris « Non précisé dans le texte ».",
+    ],
+  },
   seance: {
     kind: "seance",
     label: "Compte rendu de séance",
@@ -62,12 +111,28 @@ export const REPORT_TEMPLATES: Record<ReportKind, ReportTemplate> = {
   },
 };
 
-export const REPORT_KIND_LIST: ReportKind[] = ["seance", "reunion", "dipole"];
+export const REPORT_KIND_LIST: ReportKind[] = [
+  "resume",
+  "clinique",
+  "prochain",
+  "facture",
+  "seance",
+  "reunion",
+  "dipole",
+];
 
 export const DEFAULT_REPORT_KIND: ReportKind = "seance";
 
 export function isReportKind(value: unknown): value is ReportKind {
-  return value === "seance" || value === "reunion" || value === "dipole";
+  return (
+    value === "resume" ||
+    value === "clinique" ||
+    value === "prochain" ||
+    value === "facture" ||
+    value === "seance" ||
+    value === "reunion" ||
+    value === "dipole"
+  );
 }
 
 export function getReportTemplate(kind: ReportKind): ReportTemplate {

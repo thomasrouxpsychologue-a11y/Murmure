@@ -7,6 +7,10 @@ import type { ReportKind } from "./report-templates";
 
 /** Section of each plan that holds the spoken exchange. */
 export const NARRATIVE_SECTION: Record<ReportKind, string> = {
+  resume: "Résumé",
+  clinique: "Analyse clinique",
+  prochain: "Travail pour le prochain patient",
+  facture: "Mentions",
   seance: "Analyse clinique",
   reunion: "Discussion",
   dipole: "Résumé",

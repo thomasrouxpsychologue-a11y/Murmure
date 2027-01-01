@@ -3,6 +3,8 @@
  * Audio / Whisper live in the Interlocuteurs app, not here.
  */
 
+import type { ReportKind } from "./report-templates";
+
 /** Strip quotes/whitespace that break Authorization headers. */
 export function sanitizeApiKey(value: string | undefined | null): string {
   if (!value) return "";
@@ -57,7 +59,7 @@ export async function chatSummary(transcript: string): Promise<string> {
 export async function chatReportMarkdown(opts: {
   transcript: string;
   title?: string;
-  kind: "seance" | "reunion" | "dipole";
+  kind: ReportKind;
   sections: string[];
   label: string;
   writingHints?: string[];

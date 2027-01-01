@@ -205,6 +205,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
   const [apiStatus, setApiStatus] = useState<StatusResponse | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [reportKind, setReportKind] = useState<ReportKind>(DEFAULT_REPORT_KIND);
+  const [acceptedPart, setAcceptedPart] = useState<number | null>(null);
   const [writeBusy, setWriteBusy] = useState(false);
   const [writeProgress, setWriteProgress] = useState<LongProgress | null>(null);
   const [writeError, setWriteError] = useState<string | null>(null);
@@ -437,6 +438,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
         reportMd: undefined,
       }),
     );
+    setAcceptedPart(null);
   }
 
   function dropCut(line: number) {
@@ -451,6 +453,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
         reportMd: undefined,
       }),
     );
+    setAcceptedPart(null);
   }
 
   function moveCut(from: number, to: number) {
@@ -467,6 +470,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
         reportMd: undefined,
       }),
     );
+    setAcceptedPart(null);
   }
 
   function restoreAutoCuts() {
@@ -481,6 +485,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
         reportMd: undefined,
       }),
     );
+    setAcceptedPart(null);
   }
 
   function cutDraftInto(cuts: number[]) {
@@ -496,6 +501,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
         selectedPart: 0,
       }),
     );
+    setAcceptedPart(null);
   }
 
   /** Step 1 → 2 : text diarization ready → plan choice. */
@@ -632,6 +638,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
   /** Step 3 → 4 : plan chosen, ChatGPT writes, show docx preview. */
   async function runPlanAndShowDocx(partIndex?: number) {
     if (!draft?.transcript.trim()) return;
+    if (multiParts(draft) && acceptedPart !== (partIndex ?? draft.selectedPart ?? 0)) return;
     const current =
       partIndex == null ? draft : { ...draft, selectedPart: partIndex, reportMd: undefined };
     if (partIndex != null) setDraft(current);
@@ -1050,6 +1057,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                       onSelect={(index) => {
                         const hint = partsNow[index]?.kindHint;
                         setDraft({ ...draft, selectedPart: index, reportMd: undefined });
+                        setAcceptedPart(null);
                         if (hint) setReportKind(hint);
                       }}
                     />
@@ -1076,8 +1084,11 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                         selected={draft.selectedPart ?? 0}
                         saved={draft.savedParts}
                         autoDetected={!draft.cutsCustomized}
+                        accepted={acceptedPart === (draft.selectedPart ?? 0)}
                         summarizeBusy={writeBusy}
-                        onTreatAsSingle={() =>
+                        onAccept={() => setAcceptedPart(draft.selectedPart ?? 0)}
+                        onTreatAsSingle={() => {
+                          setAcceptedPart(null);
                           setDraft(
                             applySplit({
                               ...draft,
@@ -1086,8 +1097,8 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                               cutLines: [],
                               cutsCustomized: true,
                             }),
-                          )
-                        }
+                          );
+                        }}
                         onSummarize={(index) => {
                           void runPlanAndShowDocx(index);
                         }}
@@ -1143,35 +1154,45 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                 </div>
                 <aside className="pipeline-aside" id="choix-du-plan">
                   <p className="pipeline-step-label">3 — Choix du plan</p>
-                  {partsNow ? (
-                    <p className="pipeline-note">
-                      Plan pour la partie {(draft.selectedPart ?? 0) + 1} —{" "}
-                      {partsNow[draft.selectedPart ?? 0]?.title}
+                  {partsNow && acceptedPart !== (draft.selectedPart ?? 0) ? (
+                    <p className="pipeline-note" data-testid="session-part-need-ok">
+                      Relisez tout le texte de la partie {(draft.selectedPart ?? 0) + 1}, puis
+                      validez-le. L’analyse sera proposée ensuite, seulement sur cette partie.
                     </p>
-                  ) : null}
-                  <ReportKindPicker
-                    value={reportKind}
-                    onChange={setReportKind}
-                    disabled={writeBusy}
-                    legend="Modèle de compte rendu"
-                  />
-                  {tooLong ? (
-                    <p className="form-error" role="alert">
-                      {REPORT_TOO_LONG}
-                    </p>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="solid-btn"
-                    disabled={writeBusy || tooLong}
-                    onClick={() => void runPlanAndShowDocx()}
-                  >
-                    {writeBusy
-                      ? "Rédaction…"
-                      : partsNow
-                        ? `Rédiger « ${tpl.shortLabel} » pour cette partie → document`
-                        : `Rédiger « ${tpl.shortLabel} » → document`}
-                  </button>
+                  ) : (
+                    <>
+                      {partsNow ? (
+                        <p className="pipeline-note">
+                          Analyse de la partie {(draft.selectedPart ?? 0) + 1} —{" "}
+                          {partsNow[draft.selectedPart ?? 0]?.title}. Elle ne lit que le texte de
+                          cette partie.
+                        </p>
+                      ) : null}
+                      <ReportKindPicker
+                        value={reportKind}
+                        onChange={setReportKind}
+                        disabled={writeBusy}
+                        legend={partsNow ? "Analyse de cette partie" : "Modèle de compte rendu"}
+                      />
+                      {tooLong ? (
+                        <p className="form-error" role="alert">
+                          {REPORT_TOO_LONG}
+                        </p>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="solid-btn"
+                        disabled={writeBusy || tooLong}
+                        onClick={() => void runPlanAndShowDocx()}
+                      >
+                        {writeBusy
+                          ? "Rédaction…"
+                          : partsNow
+                            ? `Rédiger « ${tpl.shortLabel} » pour cette partie → document`
+                            : `Rédiger « ${tpl.shortLabel} » → document`}
+                      </button>
+                    </>
+                  )}
                 </aside>
               </section>
             ) : null}

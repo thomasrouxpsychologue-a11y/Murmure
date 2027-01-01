@@ -873,11 +873,7 @@ export type MarkerLookup =
 
 function nextTurnAfter(src: string, endLine: number, lineCount: number): number | null {
   const later = listNarrationPoints(src).find((p) => p.line > endLine);
-  if (later && later.line < lineCount) return later.line;
-  const lines = sessionSplitSource(src).split("\n");
-  for (let i = endLine + 1; i < lines.length; i++) {
-    if (lines[i]!.trim()) return i < lineCount ? i : null;
-  }
+  if (later && later.line > 0 && later.line < lineCount) return later.line;
   return null;
 }
 
@@ -901,18 +897,29 @@ export function cutsFromMarkers(
     return { ok: false, error: "Le marqueur de fin doit venir après le marqueur de début." };
   }
   const startCut = startLine > 0 ? turnStartAt(lines, startLine) : 0;
-  const endCut = nextTurnAfter(text, endLine, lines.length);
+  const endTurn = endLine > 0 ? turnStartAt(lines, endLine) : 0;
+  const endCut = nextTurnAfter(text, endTurn, lines.length);
   if (startCut <= 0 && endCut == null) {
     return { ok: false, error: "Ces marqueurs couvrent tout le texte. Choisissez un début ou une fin plus serrés." };
   }
+  const outside = existing.filter((n) => n < startCut || (endCut != null && n >= endCut));
   const added = uniqueCuts(
-    [...existing, ...(startCut > 0 ? [startCut] : []), ...(endCut != null ? [endCut] : [])],
+    [...outside, ...(startCut > 0 ? [startCut] : []), ...(endCut != null ? [endCut] : [])],
     lines.length,
   );
   if (added.length < 1) {
     return { ok: false, error: "Ces marqueurs ne délimitent pas une partie distincte." };
   }
-  return { ok: true, cuts: added, startLine: startCut, endLine, endCut };
+  const parts = partsFromCutLines(text, added);
+  const marked = parts.find((part, index) => {
+    const from = index === 0 ? 0 : added[index - 1]!;
+    const to = added[index] ?? lines.length;
+    return from === startCut && (endCut == null || to === endCut);
+  });
+  if (!marked) {
+    return { ok: false, error: "Ces marqueurs ne délimitent pas une partie distincte." };
+  }
+  return { ok: true, cuts: added, startLine: startCut, endLine: endTurn, endCut };
 }
 
 export function insertCutLine(cuts: number[], line: number, lineCount: number): number[] | null {
@@ -997,16 +1004,40 @@ function speakerOnLine(line: string): string | null {
   return null;
 }
 
-function previewOf(lines: string[], from: number): string {
+function headingTurnsIn(lines: string[]): boolean {
+  return lines.some((line) => /^#{2,6}\s+/.test(line.trim()) && Boolean(speakerOnLine(line)));
+}
+
+function previewOf(lines: string[], from: number, headingTurns = headingTurnsIn(lines)): string {
+  return turnTextOf(lines, from, headingTurns).replace(/\s+/g, " ").trim();
+}
+
+/** Spoken text of one turn, from its first line to the next turn. */
+function turnTextOf(lines: string[], from: number, headingTurns: boolean): string {
   const bits: string[] = [];
-  for (let i = from; i < lines.length && bits.join(" ").length < 90; i++) {
-    const t = stripMd(lines[i]!.trim());
+  for (let i = from; i < lines.length; i++) {
+    const raw = lines[i]!;
+    const t = stripMd(raw.trim());
     if (!t) continue;
-    if (speakerOnLine(lines[i]!) && bits.length) break;
+    if (i > from) {
+      const heading = /^#{2,6}\s+/.test(raw.trim());
+      if (headingTurns ? heading && speakerOnLine(raw) : Boolean(speakerOnLine(raw))) break;
+      if (headingTurns && speakerOnLine(raw) && heading) break;
+    }
     bits.push(t);
   }
-  const text = bits.join(" ").replace(/\s+/g, " ").trim();
-  return text.length > 88 ? `${text.slice(0, 86)}…` : text;
+  return bits.join(" ").replace(/\s+/g, " ").trim();
+}
+
+/** Full text of the turn that starts at this line. */
+export function turnFullText(src: string, line: number): string {
+  const text = sessionSplitSource(src);
+  if (!text) return "";
+  const lines = text.split("\n");
+  const points = listNarrationPoints(src);
+  const index = points.findIndex((point) => point.line === line);
+  const end = index >= 0 ? (points[index + 1]?.line ?? lines.length) : lines.length;
+  return lines.slice(Math.max(0, line), end).join("\n").trim();
 }
 
 function turnStartAt(lines: string[], i: number): number {
@@ -1029,10 +1060,12 @@ export function listNarrationPoints(src: string): NarrationPoint[] {
   const lines = text.split("\n");
   const points: NarrationPoint[] = [];
   const seen = new Set<number>();
+  const headingTurns = headingTurnsIn(lines);
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i]!;
     if (!raw.trim()) continue;
     const speaker = speakerOnLine(raw);
+    const heading = /^#{2,6}\s+/.test(raw.trim());
     const clocks = clocksOnLine(raw);
     const timed =
       clocks.length > 0 &&
@@ -1040,9 +1073,10 @@ export function listNarrationPoints(src: string): NarrationPoint[] {
         /^\s*\d{1,2}:\d{2}/.test(raw.trim()) ||
         /-->/.test(raw) ||
         Boolean(speaker));
+    if (headingTurns && speaker && !heading && !timed) continue;
     if (!speaker && !timed) continue;
     const line = turnStartAt(lines, i);
-    if (line <= 0) continue;
+    if (line < 0) continue;
     const seconds = clocks[0] ?? clocksOnLine(lines[line]!)[0] ?? null;
     if (seen.has(line)) {
       const existing = points.find((p) => p.line === line);
@@ -1059,7 +1093,7 @@ export function listNarrationPoints(src: string): NarrationPoint[] {
       time: seconds != null ? formatClockLabel(seconds) : null,
       seconds,
       speaker: speaker ?? speakerOnLine(lines[line]!),
-      preview: previewOf(lines, line),
+      preview: previewOf(lines, line, headingTurns),
     });
   }
   return points;

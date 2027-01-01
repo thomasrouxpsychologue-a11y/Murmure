@@ -131,6 +131,7 @@ Les nuits sont plus calmes depuis jeudi. J’ai gardé le même horaire, et la d
 test("un marqueur de début et un marqueur de fin délimitent une partie", () => {
   const points = listNarrationPoints(ONE);
   assert.ok(points.length >= 4);
+  assert.equal(points[0].speaker, "Camille");
   const start = points[1];
   const end = points[2];
   const found = cutsFromMarkers(ONE, start.line, end.line, []);
@@ -144,6 +145,58 @@ test("un marqueur de début et un marqueur de fin délimitent une partie", () =>
   assert.match(parts[1].transcript, /On peut reprendre/);
   assert.doesNotMatch(parts[1].transcript, /sommeil/);
   assert.match(parts[2].text, /sommeil/);
+  assert.match(parts[2].text, /### Patient/);
+});
+
+test("les marqueurs coupent même si une coupe existait dans l’intervalle", () => {
+  const text = `### Camille
+
+On peut revenir sur ce qui s’est passé ensuite, concrètement, dans ces soirs plus calmes.
+
+### Léa
+
+Oui, et ce qui s’est passé ensuite à la maison, avec les enfants, a aussi pesé.
+
+### Nora
+
+Passons au budget de l’équipe. Il reste douze mille euros pour l’année.
+
+### Marc
+
+On peut financer la formation, pas le mobilier du bureau.
+
+### Nora
+
+Décision : formation oui, mobilier plus tard cette année.
+`;
+  const points = listNarrationPoints(text);
+  assert.equal(points[0]?.speaker, "Camille");
+  const start = points.find((p) => p.speaker === "Léa");
+  const end = points.find((p) => p.speaker === "Marc");
+  assert.ok(start && end);
+  const auto = splitSessions(text);
+  const found = cutsFromMarkers(text, start.line, end.line, auto.cuts);
+  assert.equal(found.ok, true);
+  if (!found.ok) return;
+  const parts = partsFromCutLines(text, found.cuts);
+  const marked = parts.find((p) => /Oui, et ce qui s’est passé/.test(p.transcript) && /financer la formation/.test(p.transcript));
+  assert.ok(marked);
+  assert.doesNotMatch(marked.transcript, /On peut revenir/);
+  assert.doesNotMatch(marked.transcript, /formation oui/);
+  assert.match(marked.text, /budget de l’équipe/);
+});
+
+test("un marqueur de fin sur le dernier tour garde tout ce tour", () => {
+  const points = listNarrationPoints(ONE);
+  const start = points[1];
+  const end = points[points.length - 1];
+  const found = cutsFromMarkers(ONE, start.line, end.line, []);
+  assert.equal(found.ok, true);
+  if (!found.ok) return;
+  const parts = partsFromCutLines(ONE, found.cuts);
+  const last = parts[parts.length - 1];
+  assert.match(last.text, /### Patient/);
+  assert.match(last.text, /sommeil/);
 });
 
 test("sans horodatage, la coupe au temps l’explique", () => {

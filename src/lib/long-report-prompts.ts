@@ -4,6 +4,14 @@ import { writeGroups, type StepRequest } from "./long-report";
 import { getReportTemplate, type ReportKind } from "./report-templates";
 
 const FOCUS: Record<ReportKind, string> = {
+  resume:
+    "Résume tout le texte fourni, du début à la fin. Garde les noms, les faits et ce qui est prévu ensuite. N’utilise aucun passage absent de ce texte.",
+  clinique:
+    "Dégage les enjeux cliniques, les émotions et difficultés exprimées, et des hypothèses prudentes. N’utilise que le texte fourni.",
+  prochain:
+    "Relève ce qu’il faut retenir et préparer pour la suite du travail. N’utilise que le texte fourni.",
+  facture:
+    "Relève la date, les personnes, la prestation, la durée et le montant seulement s’ils sont dits. N’invente aucun chiffre.",
   seance:
     "Relève chaque sujet abordé, les faits et événements marquants, les émotions et difficultés exprimées, les pistes d’analyse évoquées, les objectifs et ce qui est prévu pour la prochaine séance. Note aussi la date et le numéro de cette séance s’ils sont dits explicitement.",
   reunion:
@@ -28,6 +36,13 @@ const SECTION_HINTS: Record<string, string> = {
   "Pour la prochaine séance": "Pour la prochaine séance : 3 à 5 puces, d’abord ce qui a été convenu ou demandé pour la suite, souvent dit en fin de séance.",
   Résumé: "Résumé : une synthèse de 6 à 12 puces qui regroupe les thèmes et couvre l’ensemble de l’échange, de la première à la dernière partie.",
   "Les décisions": "Les décisions : une puce par décision réellement prise ou engagement convenu, sur tout l’échange. Laisse de côté les simples suggestions et intentions vagues.",
+  "Travail pour le prochain patient":
+    "Travail pour le prochain patient : points à retenir, questions ouvertes et préparation, uniquement d’après les notes.",
+  Personnes: "Personnes : les personnes nommées dans le texte.",
+  Prestation: "Prestation : la nature de la rencontre si elle est dite.",
+  Durée: "Durée : seulement si elle est dite.",
+  Montant: "Montant : seulement s’il est dit. N’invente aucun chiffre.",
+  Mentions: "Mentions : uniquement ce que le texte permet d’écrire.",
 };
 
 const bullets = (words: number) => Math.max(4, Math.round(words / 20));

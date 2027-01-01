@@ -90,6 +90,13 @@ test("un marqueur de début et un marqueur de fin délimitent une partie", () =>
   assert.deepEqual(found.starts, [1, 3]);
 });
 
+test("les marqueurs retirent une coupe déjà placée dans l’intervalle", () => {
+  const found = startsFromMarkers(twoSessions, 1, 2, [2]);
+  assert.equal(found.ok, true);
+  if (!found.ok) return;
+  assert.deepEqual(found.starts, [1, 3]);
+});
+
 test("une seule séance qui finit par au revoir reste une partie", () => {
   const one = {
     ...twoSessions,

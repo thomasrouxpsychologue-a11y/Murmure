@@ -950,6 +950,34 @@ ol.doc-preview-ul {
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--lichen) 35%, transparent);
 }
 
+.session-part-full-wrap {
+  display: grid;
+  gap: 0.4rem;
+}
+
+.session-part-full-kicker {
+  margin: 0;
+  font-size: 0.82rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.session-part-full {
+  margin: 0;
+  padding: 0.75rem 0.85rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: visible;
+  max-height: none;
+  font: inherit;
+  line-height: 1.5;
+  color: var(--sand-bright);
+  background: rgba(10, 18, 13, 0.45);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
 .session-part-bar {
   display: flex;
   flex-wrap: wrap;

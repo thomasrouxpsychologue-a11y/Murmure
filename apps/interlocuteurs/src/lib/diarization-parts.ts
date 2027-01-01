@@ -245,7 +245,7 @@ export function partsFromStarts(result: DiarizationResult, starts: number[]): Di
     const endMs = next == null ? durationMs : Math.round(segments[next]!.start * 1000);
     if (endMs - startMs < MIN_PIECE_MS) continue;
     const ids = speakersIn(segments, startMs / 1000, endMs / 1000);
-    const preview = segments.slice(from, next ?? segments.length).map((s) => s.text.trim()).filter(Boolean).join(" ").slice(0, 140);
+    const preview = segments.slice(from, next ?? segments.length).map((s) => s.text.trim()).filter(Boolean).join(" ");
     parts.push({
       index: parts.length,
       fromSegment: from,
@@ -339,7 +339,8 @@ export function startsFromMarkers(
   if (startIndex <= 0 && after == null) {
     return { ok: false, error: "Ces marqueurs couvrent tout le texte. Choisissez un début ou une fin plus serrés." };
   }
-  const starts = [...new Set([...existing, ...(startIndex > 0 ? [startIndex] : []), ...(after != null ? [after] : [])])]
+  const outside = existing.filter((n) => n < startIndex || (after != null && n >= after));
+  const starts = [...new Set([...outside, ...(startIndex > 0 ? [startIndex] : []), ...(after != null ? [after] : [])])]
     .filter((n) => n > 0 && n < segments.length)
     .sort((a, b) => a - b);
   if (!starts.length) {
