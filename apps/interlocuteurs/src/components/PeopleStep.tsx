@@ -18,6 +18,11 @@ type Props = {
   autoFocus?: boolean;
   /** Voice count proposed from the recording, before diarization. */
   proposal?: CountProposal | null;
+  /** Exact count of a part being resumed. The proposal does not replace it. */
+  initialCount?: number;
+  initialPeople?: string[];
+  /** Hide “Passer” so the resumed part keeps its count unless the user changes it. */
+  lockCount?: boolean;
   onStart: (choice: PeopleChoice) => void;
   onSkip: () => void;
   onCancel: () => void;
@@ -34,11 +39,11 @@ function peopleWord(n: number): string {
 }
 
 /** Optional step between choosing a file and starting the diarization. */
-export function PeopleStep({ file, disabled, extra, autoFocus, proposal, onStart, onSkip, onCancel }: Props) {
-  const [people, setPeople] = useState<string[]>([]);
+export function PeopleStep({ file, disabled, extra, autoFocus, proposal, initialCount, initialPeople, lockCount, onStart, onSkip, onCancel }: Props) {
+  const [people, setPeople] = useState<string[]>(initialPeople ?? []);
   const [draft, setDraft] = useState("");
-  const [count, setCount] = useState<number | undefined>();
-  const [touched, setTouched] = useState(false);
+  const [count, setCount] = useState<number | undefined>(initialCount);
+  const [touched, setTouched] = useState(Boolean(initialCount));
   const [inOrder, setInOrder] = useState(false);
   const [last, setLast] = useState<PeopleChoice | null>(null);
   const rootRef = useRef<HTMLElement>(null);
@@ -104,7 +109,9 @@ export function PeopleStep({ file, disabled, extra, autoFocus, proposal, onStart
       : listed.length > 1 && !chosen
         ? `La diarisation cherchera ${effective} voix, une par nom.`
         : chosen
-          ? `Après validation, la diarisation retiendra ${effective} voix.`
+          ? lockCount
+            ? `Cette partie compte ${effective} ${peopleWord(effective ?? 1)}. La diarisation reprendra avec ce nombre exact.`
+            : `Après validation, la diarisation retiendra ${effective} voix.`
           : "Indiquez les noms, le nombre de personnes, ou les deux.";
 
   return (
@@ -112,7 +119,7 @@ export function PeopleStep({ file, disabled, extra, autoFocus, proposal, onStart
       <div className="people-head">
         <p className="result-kicker">Avant la diarisation</p>
         <h2 id="people-step-title" ref={titleRef} tabIndex={-1}>
-          Personnes présentes
+          {lockCount ? "Reprise de la partie" : "Personnes présentes"}
         </h2>
         <p className="people-file">
           {file.name} · {file.size}
@@ -252,9 +259,11 @@ export function PeopleStep({ file, disabled, extra, autoFocus, proposal, onStart
         <button type="button" id="people-start" className="solid-btn" disabled={disabled || waiting || (mustValidate && !locked)} onClick={start}>
           {mustValidate ? "Valider et lancer la diarisation" : "Lancer la diarisation"}
         </button>
-        <button type="button" id="people-skip" className="ghost-btn" disabled={disabled} onClick={onSkip}>
-          Passer cette étape
-        </button>
+        {lockCount ? null : (
+          <button type="button" id="people-skip" className="ghost-btn" disabled={disabled} onClick={onSkip}>
+            Passer cette étape
+          </button>
+        )}
         <button type="button" className="people-link" onClick={onCancel}>
           Annuler
         </button>

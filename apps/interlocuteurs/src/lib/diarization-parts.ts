@@ -1,0 +1,145 @@
+/**
+ * Parts of a diarization, each with the audio span and the exact speaker count
+ * of that span. Cuts follow the spoken text; the user can move them.
+ */
+
+import type { DiarizationResult, DiarizationSegment } from "./diarization-types";
+import { MIN_PIECE_MS } from "./cut-plan";
+
+export type DiarizationPart = {
+  index: number;
+  /** First segment of this part. */
+  fromSegment: number;
+  startMs: number;
+  endMs: number;
+  speakerIds: string[];
+  speakerLabels: string[];
+  speakerCount: number;
+  preview: string;
+};
+
+const CLOSE =
+  /(?:fin\s+(?:de\s+la\s+|de\s+l['’]|du\s+)?(?:séance|seance|réunion|reunion|dip[oô]le|enregistrement)|(?:séance|réunion|dip[oô]le)\s+suivante|nouvelle\s+(?:séance|réunion)|à\s+la\s+semaine\s+prochaine|à\s+bientôt|au\s+revoir|on\s+s['’]arr[eê]te|c['’]est\s+tout\s+pour\s+aujourd|s[ée]ance\s+termin|r[ée]union\s+est\s+termin)/i;
+const OPEN =
+  /(?:^|[^\p{L}])(?:bonjour|bonsoir|on\s+ouvre|on\s+reprend\s+aujourd|début\s+de\s+la\s+(?:séance|réunion)|séance\s+suivante|nouvelle\s+(?:séance|réunion))/iu;
+const TITLE = /^(?:séance|seance|réunion|reunion|dip[oô]le)\b/i;
+/** A pause long enough, after a closing, to start the next encounter. */
+const CLOSE_GAP_SEC = 2.5;
+/** A silence this long splits even without a spoken marker. */
+const LONG_GAP_SEC = 12;
+
+function fold(text: string): string {
+  return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+}
+
+function durationMsOf(result: DiarizationResult): number {
+  const last = result.segments.reduce((n, s) => Math.max(n, s.end), 0);
+  return Math.max(0, Math.round(Math.max(result.durationSec || 0, last) * 1000));
+}
+
+/** Segment indexes where a new part begins, never 0. */
+export function detectPartStarts(segments: DiarizationSegment[]): number[] {
+  const starts: number[] = [];
+  let closed = false;
+  let words = 0;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    const text = seg.text.trim();
+    words += (text.match(/[\p{L}\p{N}]+/gu) ?? []).length;
+    if (i === 0) {
+      if (CLOSE.test(text)) closed = true;
+      continue;
+    }
+    const prev = segments[i - 1]!;
+    const gap = seg.start - prev.end;
+    const opens = OPEN.test(text) || TITLE.test(text);
+    const afterClose = closed && (opens || gap >= CLOSE_GAP_SEC);
+    const longGap = gap >= LONG_GAP_SEC && words >= 8;
+    if ((afterClose || opens && closed || longGap) && words >= 8) {
+      const at = Math.round(seg.start * 1000);
+      const prevAt = starts.length ? Math.round(segments[starts[starts.length - 1]!]!.start * 1000) : 0;
+      if (at - prevAt >= MIN_PIECE_MS) {
+        starts.push(i);
+        words = (text.match(/[\p{L}\p{N}]+/gu) ?? []).length;
+        closed = !opens && CLOSE.test(text);
+        continue;
+      }
+    }
+    if (opens) closed = false;
+    else if (CLOSE.test(text)) closed = true;
+  }
+  return starts;
+}
+
+function labelsOf(result: DiarizationResult, ids: string[]): string[] {
+  const map = new Map(result.speakers.map((s) => [s.id, s.label]));
+  return ids.map((id) => map.get(id) || id);
+}
+
+function speakersIn(segments: DiarizationSegment[], startSec: number, endSec: number): string[] {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const seg of segments) {
+    if (seg.end <= startSec || seg.start >= endSec) continue;
+    if (seen.has(seg.speakerId)) continue;
+    seen.add(seg.speakerId);
+    ids.push(seg.speakerId);
+  }
+  return ids;
+}
+
+/** Build contiguous audio parts from segment starts. The last part runs to the end of the recording. */
+export function partsFromStarts(result: DiarizationResult, starts: number[]): DiarizationPart[] {
+  const segments = result.segments;
+  const durationMs = durationMsOf(result);
+  if (!segments.length || durationMs < MIN_PIECE_MS) return [];
+  const bounds = [0, ...starts.filter((i) => i > 0 && i < segments.length)];
+  const parts: DiarizationPart[] = [];
+  for (let p = 0; p < bounds.length; p++) {
+    const from = bounds[p]!;
+    const next = bounds[p + 1];
+    const startMs = p === 0 ? 0 : Math.round(segments[from]!.start * 1000);
+    const endMs = next == null ? durationMs : Math.round(segments[next]!.start * 1000);
+    if (endMs - startMs < MIN_PIECE_MS) continue;
+    const ids = speakersIn(segments, startMs / 1000, endMs / 1000);
+    const preview = segments.slice(from, next ?? segments.length).map((s) => s.text.trim()).filter(Boolean).join(" ").slice(0, 140);
+    parts.push({
+      index: parts.length,
+      fromSegment: from,
+      startMs,
+      endMs,
+      speakerIds: ids,
+      speakerLabels: labelsOf(result, ids),
+      speakerCount: Math.max(1, ids.length),
+      preview,
+    });
+  }
+  return parts;
+}
+
+export function splitDiarization(result: DiarizationResult, manualStarts?: number[] | null): DiarizationPart[] {
+  const starts = manualStarts ?? detectPartStarts(result.segments);
+  return partsFromStarts(result, starts);
+}
+
+/** Why a cut cannot start a new part at this segment. */
+export function partCutRefusal(result: DiarizationResult, starts: number[], segmentIndex: number): string | null {
+  if (segmentIndex <= 0 || segmentIndex >= result.segments.length) return "Choisissez un tour après le début.";
+  if (starts.includes(segmentIndex)) return "Une coupe est déjà placée ici.";
+  const parts = partsFromStarts(result, [...starts, segmentIndex].sort((a, b) => a - b));
+  if (parts.length < 2) return "Cette coupe est trop près du début ou de la fin.";
+  return null;
+}
+
+export function humanSpeakerNames(labels: string[]): string[] {
+  return labels.filter((label) => !/^locuteur\s+\d+$/i.test(label.trim()) && !/^speaker\s*\d+$/i.test(label.trim()));
+}
+
+export function interlocuteurWord(n: number): string {
+  return n > 1 ? "interlocuteurs" : "interlocuteur";
+}
+
+/** Used by tests: folded markers stay readable. */
+export function marksClose(text: string): boolean {
+  return CLOSE.test(text) || CLOSE.test(fold(text));
+}

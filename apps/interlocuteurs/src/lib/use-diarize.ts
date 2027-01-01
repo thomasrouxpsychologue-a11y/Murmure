@@ -6,7 +6,8 @@ import type { PeopleChoice } from "./people-memory";
 import { dropSlices, reopenSpool } from "./slice-store";
 import { pendingImport, pendingImports, updateImport, type PendingImport } from "./import-store";
 import { holdScreenAwake } from "./page-lifecycle";
-import { hasPendingPiece } from "./cut-handoff";
+import { hasPendingPiece, type ResumeHint } from "./cut-handoff";
+import { bindSourceFile, holdSourceFile } from "./source-audio";
 import { ImportQueue, importQueue, savedQueueImports, STOPPED_MESSAGE, type QueueOutcome, type QueueSettings } from "./import-queue";
 import {
   apiFetch,
@@ -195,6 +196,7 @@ export function useDiarize(
   const awaitingRef = useRef<{ file: File; gateway: GatewayParts; uploadId?: string } | null>(null);
   const plaudRestRef = useRef<{ id: string; name: string }[]>([]);
   const [proposal, setProposal] = useState<CountProposal | null>(null);
+  const [resumeHint, setResumeHint] = useState<ResumeHint | null>(null);
   const proposalRef = useRef<CountProposal | null>(null);
   const setCountProposal = (next: CountProposal | null) => {
     proposalRef.current = next;
@@ -430,6 +432,7 @@ export function useDiarize(
         unsavedRef.current.delete(uploadId);
         releaseImport(uploadId);
       });
+      void bindSourceFile(uploadId);
       setStatusMsg(READY);
       return unsavedRef.current.has(uploadId) ? { kind: "unsaved", uploadId, message: UNSAVED } : { kind: "done", uploadId };
     },
@@ -645,6 +648,7 @@ export function useDiarize(
           throw new Error(`Fichier trop volumineux (max ${sizeCap(UPLOAD_MAX_BYTES)}).`);
         }
 
+        holdSourceFile(file);
         const picked = gateway ? file : await attachSniffedMetaToPickedFile(file);
         const entryTitle = optsRun?.titleHint || displayTitleFromFileName(picked.name) || "Diarisation";
 
@@ -869,7 +873,9 @@ export function useDiarize(
   }, [clearResult, start]);
 
   const importPickedFile = useCallback(
-    async (file: File, clearInput: () => void) => {
+    async (file: File, clearInput: () => void, hint?: ResumeHint | null) => {
+      holdSourceFile(file);
+      setResumeHint(hint ?? null);
       // A piece sent from /decoupe joins a waiting list that is already there.
       await queue.restore();
       if (queue.hasWork() || busyRef.current || awaitingRef.current || draftingRef.current) {
@@ -1073,6 +1079,7 @@ export function useDiarize(
       awaitingRef.current = null;
       setAwaiting(null);
       setCountProposal(null);
+      setResumeHint(null);
       await runDiarize(waiting.file, { gatewayPrepared: waiting.gateway, options, uploadId: waiting.uploadId });
       const rest = plaudRestRef.current;
       plaudRestRef.current = [];
@@ -1118,6 +1125,7 @@ export function useDiarize(
     plaudRestRef.current = [];
     setAwaiting(null);
     setCountProposal(null);
+    setResumeHint(null);
     void queue.drive();
   }, [queue, setDraft, haltWork]);
 
@@ -1206,6 +1214,7 @@ export function useDiarize(
     startImport,
     cancelImport,
     proposal,
+    resumeHint,
     vocabulary,
     setVocabulary,
     showMd: saved.showMd,

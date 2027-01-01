@@ -17,6 +17,7 @@ import {
 } from "../lib/murmure-link";
 import type { SaveState } from "../lib/use-history";
 import { DiarizationTimeline } from "./DiarizationTimeline";
+import { SessionAudioParts, type PartResume } from "./SessionAudioParts";
 import { SpeakerEditor, speakerColor } from "./SpeakerEditor";
 
 type Props = {
@@ -38,6 +39,8 @@ type Props = {
   saveState?: SaveState;
   saveError?: string | null;
   onRetrySave?: () => void;
+  historyId?: string | null;
+  onResumePart?: (resume: PartResume) => void;
 };
 
 /** Turns of a recording of many hours shown at a time. */
@@ -60,6 +63,8 @@ export function DiarizeResultPanel({
   saveState,
   saveError,
   onRetrySave,
+  historyId = null,
+  onResumePart,
 }: Props) {
   const [handoffMsg, setHandoffMsg] = useState<string | null>(null);
   const [handoffBusy, setHandoffBusy] = useState(false);
@@ -172,6 +177,10 @@ export function DiarizeResultPanel({
         <p className="status-line" role="status">
           {handoffMsg}
         </p>
+      ) : null}
+
+      {onResumePart ? (
+        <SessionAudioParts historyId={historyId} result={result} busy={busy} onResume={onResumePart} />
       ) : null}
 
       {transcriptFirst ? null : <SpeakerEditor speakers={result.speakers} people={result.people} onRename={onRename} />}

@@ -2,7 +2,9 @@
 
 import Link from "next/link";
 import { useEffect, useRef } from "react";
-import { hasPendingPiece, takePendingPiece } from "../lib/cut-handoff";
+import { hasPendingPiece, takePendingPiece, takePendingResume } from "../lib/cut-handoff";
+import { bindSourceFile } from "../lib/source-audio";
+import type { PartResume } from "./SessionAudioParts";
 import { MAX_VOCABULARY_CHARS } from "../lib/import-options";
 import { formatRemaining } from "../lib/import-eta";
 import { MURMURE_LIVE_URL } from "../lib/murmure-link";
@@ -45,8 +47,18 @@ export function DiarizeApp({ surface }: Props) {
   useEffect(() => {
     if (!apiStatus || !hasPendingPiece()) return;
     const file = takePendingPiece();
-    if (file) void importPickedFile(file, () => undefined);
+    const hint = takePendingResume();
+    if (file) void importPickedFile(file, () => undefined, hint);
   }, [apiStatus, importPickedFile]);
+
+  const historyId = d.saved.entry?.id ?? null;
+  useEffect(() => {
+    if (historyId) void bindSourceFile(historyId);
+  }, [historyId]);
+
+  const resumePart = (resume: PartResume) => {
+    void d.importPickedFile(resume.file, () => undefined, { speakerCount: resume.speakerCount, people: resume.people });
+  };
 
   const precisionUp = Boolean(d.apiStatus?.precisionReady);
   const openaiUp = Boolean(d.apiStatus?.openaiReady);
@@ -93,6 +105,9 @@ export function DiarizeApp({ surface }: Props) {
       }
       autoFocus={surface === "desktop"}
       proposal={d.proposal}
+      initialCount={d.resumeHint?.speakerCount}
+      initialPeople={d.resumeHint?.people}
+      lockCount={Boolean(d.resumeHint)}
       onStart={(choice) => void d.startImport(choice)}
       onSkip={() => void d.startImport()}
       onCancel={d.cancelImport}
@@ -284,6 +299,8 @@ export function DiarizeApp({ surface }: Props) {
             onNewAudio={() => inputRef.current?.click()}
             compact={isMobile}
             surface={surface}
+            historyId={historyId}
+            onResumePart={resumePart}
           />
         ) : null}
 

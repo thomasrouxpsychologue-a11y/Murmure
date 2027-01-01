@@ -1656,3 +1656,96 @@ textarea {
   opacity: 0.45;
   cursor: not-allowed;
 }
+
+/* Parts of a diarization, recut and resumed with the exact speaker count. */
+.session-parts {
+  margin-top: 1.2rem;
+  padding: 1rem 1.05rem 1.15rem;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.session-parts h3 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.25rem;
+  font-weight: 600;
+}
+
+.session-parts-lede,
+.session-parts-one,
+.session-part-preview {
+  margin: 0;
+  color: rgba(243, 239, 228, 0.78);
+  line-height: 1.45;
+}
+
+.session-part-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.session-part {
+  padding: 0.85rem 0.9rem;
+  border-radius: 14px;
+  background: rgba(243, 239, 228, 0.06);
+  display: grid;
+  gap: 0.4rem;
+}
+
+.session-part-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.session-part-count {
+  margin: 0;
+  font-weight: 600;
+}
+
+.session-part-actions,
+.session-cut-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  align-items: center;
+}
+
+.session-cut-select {
+  min-height: 44px;
+  max-width: 100%;
+  flex: 1 1 12rem;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(8, 16, 12, 0.35);
+  color: var(--paper);
+  padding: 0.4rem 0.6rem;
+}
+
+.session-file {
+  position: relative;
+  overflow: hidden;
+  width: fit-content;
+}
+
+.session-file input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.desk.ipad .session-part-actions .solid-btn,
+.desk.ipad .session-part-actions .ghost-btn,
+.desk.ipad .session-parts .solid-btn,
+.desk.ipad .session-parts .ghost-btn,
+.desk.ipad .session-cut-select {
+  min-height: 48px;
+}
