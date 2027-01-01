@@ -174,7 +174,7 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
           type="button"
           className="solid-btn"
           data-testid="session-part-count-go"
-          disabled={locked || turns.length < 2}
+          disabled={locked || result.segments.length < 2}
           onClick={() => {
             const found = startsForPartCount(result, partCount);
             if (!found.ok) {
