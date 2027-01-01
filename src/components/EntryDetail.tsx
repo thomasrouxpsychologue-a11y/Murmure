@@ -315,6 +315,13 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
     setReportMd("");
   }
 
+  function cutIntoParts(cuts: number[]) {
+    setCutLines(cuts);
+    setCutsCustomized(true);
+    setSelectedPart(0);
+    setReportMd("");
+  }
+
   async function savePartsToJournal(toSave: SessionPart[]) {
     const now = new Date().toISOString();
     let lastId = "";
@@ -539,6 +546,8 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
           onRemoveCut={dropCut}
           onRestoreAuto={restoreAutoCuts}
           onAutoCut={restoreAutoCuts}
+          onCutInto={cutIntoParts}
+          onRedoDetect={restoreAutoCuts}
         />
       ) : null}
       {showNotes && parts ? (
@@ -767,10 +776,15 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
         <button
           type="button"
           className="ghost-btn"
+          data-testid="redo-diarization"
           onClick={() => void runTextDiarization()}
           disabled={exportBusy || !transcript.trim()}
         >
-          {exportBusy ? "Diarisation…" : "Diariser par interlocuteur"}
+          {exportBusy
+            ? "Diarisation…"
+            : hasDiarization
+              ? "Refaire la diarisation"
+              : "Diariser par interlocuteur"}
         </button>
         {diarizationMd.trim() || hasStructured ? (
           <>

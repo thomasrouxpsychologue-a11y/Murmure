@@ -900,7 +900,8 @@ ol.doc-preview-ul {
   gap: 0.45rem;
 }
 
-.session-cut-auto .solid-btn {
+.session-cut-auto .solid-btn,
+.session-cut-auto .ghost-btn {
   justify-self: start;
   min-height: 48px;
   width: min(100%, 28rem);

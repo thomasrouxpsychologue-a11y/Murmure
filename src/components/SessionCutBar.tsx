@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react";
 import {
   autoCutProposal,
+  cutsForPartCount,
   findCutByClock,
   findCutByPassage,
   listNarrationPoints,
@@ -19,6 +20,8 @@ type Props = {
   onRemoveCut: (line: number) => void;
   onRestoreAuto?: () => void;
   onAutoCut?: () => void;
+  onCutInto?: (cuts: number[], partCount: number) => void;
+  onRedoDetect?: () => void;
 };
 
 const PAGE = 24;
@@ -40,9 +43,12 @@ export function SessionCutBar({
   onRemoveCut,
   onRestoreAuto,
   onAutoCut,
+  onCutInto,
+  onRedoDetect,
 }: Props) {
   const [clock, setClock] = useState("");
   const [passage, setPassage] = useState("");
+  const [partCount, setPartCount] = useState("2");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [showPoints, setShowPoints] = useState(false);
@@ -75,9 +81,9 @@ export function SessionCutBar({
       <p className="session-cut-kicker">Couper la diarisation</p>
       <h2 className="session-cut-title">Autant de parties et de résumés que vous voulez</h2>
       <p className="pipeline-note">
-        Découpez automatiquement d’après le texte, ou coupez à un horodatage,
-        à un passage de la narration, ou à un point du texte.
-        Les coupes restent modifiables.
+        Découpez automatiquement d’après le texte, indiquez le nombre de parties,
+        ou coupez à un horodatage, à un passage de la narration, ou à un point
+        du texte. Les coupes restent modifiables.
       </p>
 
       <div className="session-cut-auto">
@@ -98,6 +104,59 @@ export function SessionCutBar({
           Murmure lit les titres, les dates, les séparateurs, les fins de séance
           et le contenu de la narration.
         </p>
+        {onRedoDetect ? (
+          <button
+            type="button"
+            className="ghost-btn"
+            data-testid="session-redo-detect"
+            onClick={() => {
+              const proposal = autoCutProposal(source);
+              setError(null);
+              setNotice(
+                proposal.multiple
+                  ? `Détection relancée : ${proposal.message}`
+                  : "Détection relancée. Ce texte forme une seule partie.",
+              );
+              onRedoDetect();
+            }}
+          >
+            Relancer la détection
+          </button>
+        ) : null}
+      </div>
+
+      <div className="session-cut-fields">
+        <label className="field">
+          <span>Nombre de parties</span>
+          <input
+            data-testid="session-cut-count"
+            inputMode="numeric"
+            autoComplete="off"
+            placeholder="3"
+            value={partCount}
+            onChange={(e) => setPartCount(e.target.value)}
+          />
+        </label>
+        <button
+          type="button"
+          className="solid-btn"
+          data-testid="session-cut-count-go"
+          onClick={() => {
+            const found = cutsForPartCount(source, partCount);
+            if (!found.ok) {
+              setNotice(null);
+              setError(found.error);
+              return;
+            }
+            setError(null);
+            setNotice(
+              `${found.partCount} parties. Chaque partie garde ses notes et son résumé.`,
+            );
+            onCutInto?.(found.cuts, found.partCount);
+          }}
+        >
+          Découper en ce nombre de parties
+        </button>
       </div>
 
       <div className="session-cut-fields">

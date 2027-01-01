@@ -1,7 +1,13 @@
 "use client";
 
 import { useState, type CSSProperties, type ReactNode } from "react";
-import type { FormattedNotes, NotesBlock, NotesContent } from "../lib/notes-format";
+import {
+  shownSpeakers,
+  speakerSharePercent,
+  type FormattedNotes,
+  type NotesBlock,
+  type NotesContent,
+} from "../lib/notes-format";
 import { speakerColor } from "./SpeakerEditor";
 
 /** Bold and italics from Markdown; anything else stays as written. */
@@ -90,9 +96,10 @@ type Props = {
 
 export function NotesView({ notes, fallbackTitle, kicker, actions, children }: Props) {
   const title = notes.title || fallbackTitle?.trim() || null;
-  const spoken = notes.speakers.reduce((s, x) => s + x.words, 0);
+  const speakers = shownSpeakers(notes);
+  const spoken = speakers.reduce((s, x) => s + x.words, 0);
   const stats = [
-    notes.speakers.length ? plural(notes.speakers.length, "locuteur") : null,
+    speakers.length ? plural(speakers.length, "locuteur") : null,
     notes.turns ? plural(notes.turns, "tour de parole", "tours de parole") : null,
     plural(notes.words, "mot"),
   ].filter(Boolean);
@@ -123,17 +130,17 @@ export function NotesView({ notes, fallbackTitle, kicker, actions, children }: P
 
       {children ?? (
         <>
-          {notes.speakers.length ? (
+          {speakers.length ? (
             <ul className="notes-speakers" aria-label="Locuteurs">
-              {notes.speakers.map((s, i) => (
-                <li key={i} className="notes-chip" style={tint(s.color)}>
+              {speakers.map((s, i) => (
+                <li key={`${s.label}-${i}`} className="notes-chip" style={tint(s.color)}>
                   <span className="notes-avatar" aria-hidden>
                     {initials(s.label)}
                   </span>
                   <span className="notes-chip-name">{s.label}</span>
-                  {spoken && notes.speakers.length > 1 ? (
+                  {spoken && speakers.length > 1 ? (
                     <span className="notes-chip-share" title="Part des mots prononcés">
-                      {Math.round((s.words / spoken) * 100)} %
+                      {speakerSharePercent(s.words, spoken)} %
                     </span>
                   ) : null}
                 </li>

@@ -510,7 +510,7 @@ async function main() {
   console.log("ok people present: names, implied count, reuse, reliable naming only");
 
   {
-    const { detectPartStarts, partsFromStarts, splitDiarization } = await import("../src/lib/diarization-parts");
+    const { detectPartStarts, partsFromStarts, splitDiarization, startsForPartCount } = await import("../src/lib/diarization-parts");
     const result = {
       title: "Deux séances",
       createdAt: "2027-01-01T00:00:00.000Z",
@@ -542,6 +542,12 @@ async function main() {
     assert.equal(parts[1]!.startMs, 18000);
     assert.equal(parts[1]!.endMs, 40000);
     assert.equal(partsFromStarts(result, [3])[1]!.speakerLabels.join(","), "Camille,Léa,Thomas");
+    const counted = startsForPartCount(result, 3);
+    assert.equal(counted.ok, true);
+    if (counted.ok) {
+      assert.equal(counted.partCount, 3);
+      assert.equal(partsFromStarts(result, counted.starts).length, 3);
+    }
     console.log("ok diarization parts keep each span and its exact speaker count");
   }
 

@@ -7,7 +7,7 @@ import { dropSlices, reopenSpool } from "./slice-store";
 import { pendingImport, pendingImports, updateImport, type PendingImport } from "./import-store";
 import { holdScreenAwake } from "./page-lifecycle";
 import { hasPendingPiece, type ResumeHint } from "./cut-handoff";
-import { bindSourceFile, holdSourceFile, restoreSourceFile } from "./source-audio";
+import { bindSourceFile, heldSourceFile, holdSourceFile, loadSourceFile, restoreSourceFile } from "./source-audio";
 import { ImportQueue, importQueue, savedQueueImports, STOPPED_MESSAGE, type QueueOutcome, type QueueSettings } from "./import-queue";
 import {
   apiFetch,
@@ -1163,6 +1163,29 @@ export function useDiarize(
     [openResult, queue],
   );
 
+  const [redoNeedsFile, setRedoNeedsFile] = useState(false);
+
+  const redoWithFile = useCallback(
+    async (file: File) => {
+      setRedoNeedsFile(false);
+      await importPickedFile(file, () => undefined);
+    },
+    [importPickedFile],
+  );
+
+  const redoAnalysis = useCallback(async () => {
+    if (busyRef.current || queue.isRunning()) return;
+    const id = saved.entry?.id ?? null;
+    const file = id ? await loadSourceFile(id) : heldSourceFile();
+    if (!file) {
+      setRedoNeedsFile(true);
+      setStatusMsg("L’enregistrement d’origine n’est plus sur cet appareil. Choisissez-le pour refaire la diarisation, sans repartir d’un autre fichier.");
+      return;
+    }
+    setRedoNeedsFile(false);
+    await importPickedFile(file, () => undefined);
+  }, [importPickedFile, queue, saved.entry?.id]);
+
   const stopWork = useCallback(() => {
     if (savingRef.current) {
       queue.stop();
@@ -1232,6 +1255,9 @@ export function useDiarize(
     runDiarize,
     importPickedFile,
     importPickedFiles,
+    redoAnalysis,
+    redoWithFile,
+    redoNeedsFile,
     importPlaudFiles,
     beginImport,
     onRename: saved.rename,

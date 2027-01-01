@@ -297,6 +297,9 @@ export function DiarizeApp({ surface }: Props) {
             onToggleMd={() => d.setShowMd((v) => !v)}
             onMarkdownChange={d.setMarkdown}
             onNewAudio={() => inputRef.current?.click()}
+            onRedoAnalysis={() => void d.redoAnalysis()}
+            redoNeedsFile={d.redoNeedsFile}
+            onRedoFile={(file) => void d.redoWithFile(file)}
             compact={isMobile}
             surface={surface}
             historyId={historyId}
