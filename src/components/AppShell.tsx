@@ -15,6 +15,7 @@ import { resolveNotes } from "../lib/notes-format";
 import {
   autoCutLines,
   insertCutLine,
+  moveCutLine,
   normalizeSessionSource,
   partsFromCutLines,
   removeCutLine,
@@ -444,6 +445,22 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
       applySplit({
         ...draft,
         cutLines: removeCutLine(currentCutLines(draft), line),
+        cutsCustomized: true,
+        treatAsSingle: false,
+        savedParts: undefined,
+        reportMd: undefined,
+      }),
+    );
+  }
+
+  function moveCut(from: number, to: number) {
+    if (!draft) return;
+    const next = moveCutLine(currentCutLines(draft), from, to, draftLineCount(draft));
+    if (!next) return;
+    setDraft(
+      applySplit({
+        ...draft,
+        cutLines: next,
         cutsCustomized: true,
         treatAsSingle: false,
         savedParts: undefined,
@@ -1034,6 +1051,7 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                     canRestoreAuto={autoCutLines(draftSource(draft)).length > 0}
                     onCutAt={placeCut}
                     onRemoveCut={dropCut}
+                    onMoveCut={moveCut}
                     onRestoreAuto={restoreAutoCuts}
                     onAutoCut={restoreAutoCuts}
                     onCutInto={cutDraftInto}

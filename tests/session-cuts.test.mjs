@@ -6,8 +6,10 @@ import {
   findCutByPassage,
   insertCutLine,
   listNarrationPoints,
+  moveCutLine,
   partsFromCutLines,
   removeCutLine,
+  sessionSplitSource,
   splitSessions,
 } from "../src/lib/session-parts.ts";
 
@@ -98,6 +100,31 @@ test("le nombre de parties indiqué découpe le texte en autant de parties", () 
   assert.equal(parts.length, 3);
   assert.match(parts[0].text, /comment s’est passée/);
   assert.match(parts[2].text, /sommeil/);
+});
+
+test("déplacer une coupe de mots-clés change les deux parties", () => {
+  const text = `### Camille
+
+Bonjour, comment s’est passée la semaine ? On reprend le travail et la dispute de mardi, avec ce qui s’est passé ensuite à la maison. Au revoir, à bientôt. Bonjour, on reprend aujourd’hui sur le sommeil. Les nuits ont-elles été plus calmes depuis jeudi ?
+
+### Patient
+
+Les nuits sont plus calmes depuis jeudi. J’ai gardé le même horaire, et la dispute n’est plus revenue.
+`;
+  const split = splitSessions(text);
+  assert.equal(split.multiple, true);
+  assert.equal(split.cuts.length, 1);
+  const prepared = sessionSplitSource(text);
+  const later = findCutByPassage(prepared, "Les nuits sont plus calmes");
+  assert.equal(later.ok, true);
+  if (!later.ok) return;
+  const moved = moveCutLine(split.cuts, split.cuts[0], later.line, prepared.split("\n").length);
+  assert.ok(moved);
+  const parts = partsFromCutLines(text, moved);
+  assert.equal(parts.length, 2);
+  assert.match(parts[0].transcript, /on reprend aujourd’hui sur le sommeil/);
+  assert.doesNotMatch(parts[1].transcript, /sommeil/);
+  assert.match(parts[1].transcript, /Les nuits sont plus calmes/);
 });
 
 test("sans horodatage, la coupe au temps l’explique", () => {

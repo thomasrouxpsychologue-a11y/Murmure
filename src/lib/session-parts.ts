@@ -72,7 +72,15 @@ const CLOSE_PHRASE =
   /(?:à\s+la\s+semaine\s+prochaine|à\s+la\s+prochaine(?:\s+(?:séance|réunion|fois))?|à\s+bientôt|au\s+revoir|bonne\s+(?:soirée|journée|continuation)|on\s+s['’]arr[eê]te\s+l[àa]|c['’]est\s+tout\s+pour\s+aujourd['’]hui|merci\s+(?:d['’][eê]tre\s+venu(?:e)?s?|à\s+tous)|on\s+se\s+revoit|s[ée]ance\s+termin[ée]e|fin\s+pour\s+aujourd['’]hui|(?:la\s+)?r[ée]union\s+est\s+termin[ée]e)/i;
 /** Opening of the next encounter, after a close or a previous start. */
 const OPEN_PHRASE =
-  /(?:^|[^\p{L}])(?:bonjour|bonsoir|comment\s+allez-vous|comment\s+ça\s+va|comment\s+s['’]est\s+pass[ée]e|on\s+ouvre\s+(?:la\s+|cette\s+)?(?:s[ée]ance|r[ée]union|dip[oô]le)|on\s+reprend\s+aujourd['’]hui)/iu;
+  /(?:^|[^\p{L}])(?:bonjour|bonsoir|rebonjour|comment\s+allez-vous|comment\s+ça\s+va|comment\s+s['’]est\s+pass[ée]e|on\s+ouvre\s+(?:la\s+|cette\s+)?(?:s[ée]ance|r[ée]union|dip[oô]le)|on\s+reprend\s+aujourd['’]hui)/iu;
+/** Greeting that can begin a séance, réunion or dipôle. */
+const START_KEYWORD =
+  /(?:^|[^\p{L}])(?:bonjour|bonsoir|rebonjour)\b/iu;
+const START_AT =
+  /(?:bonjour|bonsoir|rebonjour)\b/iu;
+/** Spoken ending used to split sessions, including inside a turn. */
+const END_KEYWORD =
+  /(?:au\s+revoir|à\s+bientôt|a\s+bientot|bonne\s+(?:journée|journee|soirée|soiree|continuation))/iu;
 const SESSION_OPEN =
   /\bon\s+ouvre\s+(?:la\s+|cette\s+)?(?:s[ée]ance|r[ée]union|dip[oô]le)\b/i;
 const ITALIC_DATE = new RegExp(
@@ -96,6 +104,101 @@ function fold(text: string): string {
     .toLowerCase()
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function spokenBody(line: string): string {
+  const t = stripMd(line.trim());
+  const inline = t.match(/^(?:\*\*)?([^:*]{1,40}?)(?:\*\*)?\s*:\s*(.*)$/);
+  if (inline && speakerOnLine(line)) return inline[2] ?? "";
+  return t;
+}
+
+function startsWithKeyword(text: string): boolean {
+  const plain = fold(spokenBody(text) || text);
+  return /^(?:bonjour|bonsoir|rebonjour)\b/.test(plain);
+}
+
+function hasEndKeyword(text: string): boolean {
+  return END_KEYWORD.test(text) || END_KEYWORD.test(fold(text)) || CLOSE_PHRASE.test(text);
+}
+
+function hasStartKeyword(text: string): boolean {
+  return START_KEYWORD.test(text) || START_AT.test(fold(text));
+}
+
+/** Index where a new session begins inside one spoken turn, or -1. */
+function keywordBreakAt(text: string): number {
+  const raw = text.trim();
+  if (!raw) return -1;
+  const endMatch = raw.match(END_KEYWORD);
+  if (!endMatch || endMatch.index == null) return -1;
+  const endAt = endMatch.index;
+  const afterEnd = raw.slice(endAt + endMatch[0].length);
+  const startMatch = afterEnd.match(START_AT);
+  if (startMatch?.index != null && startMatch.index >= 0) {
+    const at = endAt + endMatch[0].length + startMatch.index;
+    if (at > 0 && at < raw.length && raw.slice(0, at).trim()) return at;
+  }
+  const sentence = afterEnd.match(/[.!?…]["»”’)\]]*\s+(?=\S)/);
+  if (sentence?.index != null) {
+    const at = endAt + endMatch[0].length + sentence.index + sentence[0].length;
+    if (at > 0 && at < raw.length && raw.slice(at).trim()) return at;
+  }
+  return -1;
+}
+
+function splitSpokenLine(line: string): string[] {
+  const speaker = speakerOnLine(line);
+  const body = speaker ? spokenBody(line) : stripMd(line.trim());
+  if (!body || (!speaker && !hasEndKeyword(body) && !hasStartKeyword(body))) return [line];
+  const at = keywordBreakAt(body);
+  if (at <= 0) return [line];
+  const left = body.slice(0, at).trim();
+  const right = body.slice(at).trim();
+  if (!left || !right) return [line];
+  if (speaker && /^(?:\*\*)?[^:*]{1,40}?(?:\*\*)?\s*:/.test(line.trim()) && !/^#{2,6}\s+/.test(line.trim())) {
+    return [`${speaker} : ${left}`, `${speaker} : ${right}`];
+  }
+  return [left, right];
+}
+
+/**
+ * Put a mid-turn ending or a following greeting on its own turn,
+ * so a cut can fall between the two sessions. The words stay the same.
+ */
+export function prepareKeywordSource(src: string): string {
+  const text = normalizeSessionSource(src);
+  if (!text) return "";
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let speaker: string | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]!;
+    const heading = speakerOnLine(raw);
+    if (heading && /^#{2,6}\s+/.test(raw.trim())) {
+      speaker = heading;
+      out.push(raw);
+      continue;
+    }
+    const inlineSpeaker = heading && !/^#{2,6}\s+/.test(raw.trim()) ? heading : null;
+    const who: string | null = inlineSpeaker ?? speaker;
+    const pieces = who || hasEndKeyword(raw) ? splitSpokenLine(raw) : [raw];
+    if (pieces.length === 1) {
+      out.push(raw);
+      continue;
+    }
+    out.push(pieces[0]!);
+    for (let p = 1; p < pieces.length; p++) {
+      if (out[out.length - 1]?.trim()) out.push("");
+      if (who) {
+        out.push(`### ${who}`);
+        out.push("");
+      }
+      out.push(pieces[p]!);
+    }
+    speaker = who;
+  }
+  return out.join("\n").trim();
 }
 
 function stripMd(line: string): string {
@@ -274,9 +377,13 @@ function partOf(text: string, index: number): SessionPart {
   };
 }
 
+function shortClosingTail(text: string): boolean {
+  return countWords(spokenBody(text) || text) <= 6 && !startsWithKeyword(text);
+}
+
 /**
- * Cuts from the spoken text when titles, dates and separators are missing.
- * A close then a greeting, or a second “on ouvre la séance / réunion / dipôle”.
+ * Cuts from start and end keywords, including a greeting or a goodbye
+ * that sits in the middle of a turn. A second “on ouvre” still cuts.
  */
 function findContentCuts(lines: string[]): number[] {
   const cuts: number[] = [];
@@ -286,6 +393,15 @@ function findContentCuts(lines: string[]): number[] {
   let turns = 0;
 
   const leftReady = () => words >= MIN_WORDS || turns >= MIN_TURNS;
+
+  const cutHere = (i: number) => {
+    const start = turnStartAt(lines, i);
+    if (start > 0) cuts.push(start);
+    seenClose = false;
+    seenOpen = startsWithKeyword(lines[i]!) || OPEN_PHRASE.test(stripMd(lines[i]!.trim()));
+    words = countWords(spokenBody(lines[i]!) || stripMd(lines[i]!.trim()));
+    turns = speakerOnLine(lines[i]!) ? 1 : 0;
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i]!;
@@ -299,40 +415,34 @@ function findContentCuts(lines: string[]): number[] {
     }
 
     if (SESSION_OPEN.test(plain) && seenOpen && leftReady()) {
-      const start = turnStartAt(lines, i);
-      if (start > 0) cuts.push(start);
-      seenClose = false;
-      words = 0;
-      turns = 0;
+      cutHere(i);
       continue;
     }
-    if (SESSION_OPEN.test(plain) || OPEN_PHRASE.test(plain)) seenOpen = true;
+    if (SESSION_OPEN.test(plain) || OPEN_PHRASE.test(plain) || startsWithKeyword(plain)) seenOpen = true;
 
-    if (CLOSE_PHRASE.test(plain) && leftReady()) {
-      seenClose = true;
-      continue;
-    }
-
-    if (seenClose && OPEN_PHRASE.test(plain)) {
-      const start = turnStartAt(lines, i);
-      if (start > 0) {
-        cuts.push(start);
-        seenClose = false;
-        seenOpen = true;
-        words = countWords(plain);
-        turns = speaker ? 1 : 0;
+    if (seenClose && leftReady()) {
+      const speech = spokenBody(raw) || plain;
+      const closingOnly = hasEndKeyword(speech) && !startsWithKeyword(speech);
+      if (!closingOnly && !shortClosingTail(raw) && (speaker || startsWithKeyword(speech) || countWords(speech) >= 4)) {
+        cutHere(i);
+        if (hasEndKeyword(speech)) seenClose = true;
+        continue;
       }
+    }
+
+    if ((hasEndKeyword(plain) || CLOSE_PHRASE.test(plain)) && leftReady()) {
+      seenClose = true;
     }
   }
   return cuts;
 }
 
-function keepSubstantialCuts(lines: string[], rawCuts: number[]): number[] {
+function keepSubstantialCuts(lines: string[], rawCuts: number[], minGap = 10): number[] {
   const ordered = [...new Set(rawCuts.filter((n) => n > 0 && n < lines.length))].sort((a, b) => a - b);
   const collapsed: number[] = [];
   for (const cut of ordered) {
     const prev = collapsed[collapsed.length - 1];
-    if (prev != null && cut - prev <= 10) continue;
+    if (prev != null && cut - prev <= minGap) continue;
     collapsed.push(cut);
   }
   const kept: number[] = [];
@@ -474,10 +584,12 @@ function findCuts(src: string): number[] {
 
   const kept = keepSubstantialCuts(lines, [...cuts]);
 
-  // Spoken content when titles, dates, separators and clocks did not cut.
-  if (!kept.length) {
-    kept.push(...keepSubstantialCuts(lines, findContentCuts(lines)));
+  // Start and end keywords, including a goodbye or a greeting inside a turn.
+  for (const cut of keepSubstantialCuts(lines, findContentCuts(lines), 2)) {
+    if (kept.some((n) => Math.abs(n - cut) <= 2)) continue;
+    kept.push(cut);
   }
+  kept.sort((a, b) => a - b);
 
   // Speaker turnover fallback when no strong cut was kept.
   if (!kept.length) {
@@ -522,8 +634,13 @@ export function normalizeSessionSource(src: string): string {
   return src.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").trim();
 }
 
+/** Source used for automatic cuts, manual cuts and the displayed parts. */
+export function sessionSplitSource(src: string): string {
+  return prepareKeywordSource(src);
+}
+
 export function autoCutLines(src: string): number[] {
-  const text = normalizeSessionSource(src);
+  const text = sessionSplitSource(src);
   if (!text) return [];
   return splitSessions(text).cuts;
 }
@@ -537,7 +654,7 @@ export type AutoCutProposal = {
 
 /** Read the diarized text and say whether it holds one part or several. */
 export function autoCutProposal(src: string): AutoCutProposal {
-  const split = splitSessions(src);
+  const split = splitSessions(sessionSplitSource(src));
   if (!split.multiple) {
     return {
       cuts: [],
@@ -563,7 +680,7 @@ function uniqueCuts(cuts: number[], lineCount: number): number[] {
 
 /** Split at the given line cuts. Manual cuts keep short slices; the source stays intact. */
 export function partsFromCutLines(src: string, cutLines: number[]): SessionPart[] {
-  const text = normalizeSessionSource(src);
+  const text = sessionSplitSource(src);
   if (!text) return [partOf("", 0)];
   const lines = text.split("\n");
   const cuts = uniqueCuts(cutLines, lines.length);
@@ -595,7 +712,7 @@ export function cutsForPartCount(src: string, rawCount: string | number): PartCo
   if (partCount > 40) {
     return { ok: false, error: "Indiquez au plus 40 parties." };
   }
-  const text = normalizeSessionSource(src);
+  const text = sessionSplitSource(src);
   if (!text) return { ok: false, error: "Aucun texte à découper." };
   const lines = text.split("\n");
   const points = listNarrationPoints(text).filter((p) => p.line > 0 && p.line < lines.length);
@@ -639,6 +756,13 @@ export function insertCutLine(cuts: number[], line: number, lineCount: number): 
 
 export function removeCutLine(cuts: number[], line: number): number[] {
   return cuts.filter((n) => n !== line);
+}
+
+/** Move one cut to another line. The other cuts stay where they are. */
+export function moveCutLine(cuts: number[], from: number, to: number, lineCount: number): number[] | null {
+  if (!cuts.includes(from) || from === to) return null;
+  const without = removeCutLine(cuts, from);
+  return insertCutLine(without, to, lineCount);
 }
 
 export function parseClockInput(raw: string): number | null {
@@ -736,7 +860,7 @@ function turnStartAt(lines: string[], i: number): number {
 }
 
 export function listNarrationPoints(src: string): NarrationPoint[] {
-  const text = normalizeSessionSource(src);
+  const text = sessionSplitSource(src);
   if (!text) return [];
   const lines = text.split("\n");
   const points: NarrationPoint[] = [];
@@ -782,7 +906,7 @@ export function findCutByClock(src: string, rawClock: string): CutLookup {
   if (seconds == null) {
     return { ok: false, error: "Indiquez un horodatage comme 12:30 ou 1:05:00." };
   }
-  const text = normalizeSessionSource(src);
+  const text = sessionSplitSource(src);
   const lines = text.split("\n");
   const timedPoints = listNarrationPoints(text).filter((p) => p.seconds != null);
   const firstClock = (() => {
@@ -818,7 +942,7 @@ export function findCutByPassage(src: string, passage: string): CutLookup {
   if (needle.length < 3) {
     return { ok: false, error: "Indiquez au moins quelques mots du passage." };
   }
-  const text = normalizeSessionSource(src);
+  const text = sessionSplitSource(src);
   const lines = text.split("\n");
   const hits: number[] = [];
   for (let i = 0; i < lines.length; i++) {
@@ -847,7 +971,7 @@ export function findCutByPassage(src: string, passage: string): CutLookup {
 }
 
 export function splitSessions(src: string): SessionSplit {
-  const text = normalizeSessionSource(src);
+  const text = sessionSplitSource(src);
   if (!text) {
     const empty = partOf("", 0);
     return { parts: [empty], multiple: false, cuts: [] };
@@ -883,5 +1007,5 @@ export function sourceForSplit(opts: {
   diarizationMd?: string | null;
   transcript: string;
 }): string {
-  return opts.diarizationMd?.trim() || opts.transcript;
+  return sessionSplitSource(opts.diarizationMd?.trim() || opts.transcript);
 }

@@ -37,6 +37,7 @@ import { SpeakerEditor } from "./SpeakerEditor";
 import {
   autoCutLines,
   insertCutLine,
+  moveCutLine,
   normalizeSessionSource,
   partsFromCutLines,
   removeCutLine,
@@ -308,6 +309,14 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
     setReportMd("");
   }
 
+  function moveCut(from: number, to: number) {
+    const next = moveCutLine(activeCuts, from, to, sourceLineCount);
+    if (!next) return;
+    setCutLines(next);
+    setCutsCustomized(true);
+    setReportMd("");
+  }
+
   function restoreAutoCuts() {
     setCutsCustomized(false);
     setCutLines(autoCutLines(splitSource));
@@ -544,6 +553,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
           canRestoreAuto={autoCutLines(splitSource).length > 0}
           onCutAt={placeCut}
           onRemoveCut={dropCut}
+          onMoveCut={moveCut}
           onRestoreAuto={restoreAutoCuts}
           onAutoCut={restoreAutoCuts}
           onCutInto={cutIntoParts}

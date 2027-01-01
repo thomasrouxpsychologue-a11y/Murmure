@@ -18,6 +18,7 @@ type Props = {
   canRestoreAuto?: boolean;
   onCutAt: (line: number) => void;
   onRemoveCut: (line: number) => void;
+  onMoveCut?: (from: number, to: number) => void;
   onRestoreAuto?: () => void;
   onAutoCut?: () => void;
   onCutInto?: (cuts: number[], partCount: number) => void;
@@ -41,6 +42,7 @@ export function SessionCutBar({
   canRestoreAuto,
   onCutAt,
   onRemoveCut,
+  onMoveCut,
   onRestoreAuto,
   onAutoCut,
   onCutInto,
@@ -53,6 +55,7 @@ export function SessionCutBar({
   const [notice, setNotice] = useState<string | null>(null);
   const [showPoints, setShowPoints] = useState(false);
   const [shown, setShown] = useState(PAGE);
+  const [movingFrom, setMovingFrom] = useState<number | null>(null);
   const points = useMemo(() => listNarrationPoints(source), [source]);
   const lineCount = source.replace(/\r\n?/g, "\n").split("\n").length;
 
@@ -60,6 +63,10 @@ export function SessionCutBar({
     if (!result.ok) {
       setNotice(null);
       setError(result.error);
+      return;
+    }
+    if (movingFrom != null) {
+      placeMovedCut(result.line);
       return;
     }
     if (cutLines.includes(result.line)) {
@@ -76,14 +83,34 @@ export function SessionCutBar({
     onCutAt(result.line);
   }
 
+  function placeMovedCut(line: number) {
+    if (movingFrom == null || !onMoveCut) return;
+    if (line === movingFrom) {
+      setNotice(null);
+      setError("Choisissez un autre endroit pour déplacer cette coupe.");
+      return;
+    }
+    if (cutLines.includes(line)) {
+      setNotice(null);
+      setError("Une coupe existe déjà à cet endroit.");
+      return;
+    }
+    setError(null);
+    setNotice("Coupe déplacée. Chaque partie garde ses notes et son résumé.");
+    onMoveCut(movingFrom, line);
+    setMovingFrom(null);
+  }
+
   return (
     <section className="session-cut" aria-label="Couper la diarisation">
       <p className="session-cut-kicker">Couper la diarisation</p>
       <h2 className="session-cut-title">Autant de parties et de résumés que vous voulez</h2>
       <p className="pipeline-note">
-        Découpez automatiquement d’après le texte, indiquez le nombre de parties,
-        ou coupez à un horodatage, à un passage de la narration, ou à un point
-        du texte. Les coupes restent modifiables.
+        Découpez automatiquement d’après le texte, y compris les mots de début
+        comme bonjour ou bonsoir, et les mots de fin comme au revoir, à bientôt
+        ou bonne journée. Vous pouvez aussi indiquer le nombre de parties, ou
+        couper à un horodatage, à un passage, ou à un point du texte. Ensuite,
+        déplacez, ajoutez ou retirez une coupe.
       </p>
 
       <div className="session-cut-auto">
@@ -101,8 +128,9 @@ export function SessionCutBar({
           Découper automatiquement d’après le texte
         </button>
         <p className="pipeline-note">
-          Murmure lit les titres, les dates, les séparateurs, les fins de séance
-          et le contenu de la narration.
+          Murmure lit les titres, les dates, les séparateurs, les mots de début
+          et de fin, et le contenu de la narration. Une formule au milieu d’un
+          tour peut aussi séparer deux séances.
         </p>
         {onRedoDetect ? (
           <button
@@ -211,11 +239,19 @@ export function SessionCutBar({
         {showPoints ? "Masquer les points du texte" : "Choisir un point dans le texte"}
       </button>
 
-      {showPoints ? (
+      {movingFrom != null ? (
+        <p className="status-line" role="status">
+          Choisissez le nouvel endroit de la coupe : un point du texte, un
+          passage, ou un horodatage.
+        </p>
+      ) : null}
+
+      {showPoints || movingFrom != null ? (
         <ol className="session-cut-points">
           {points.slice(0, shown).map((point) => {
             const already = cutLines.includes(point.line);
             const tooSoon = point.line <= 0 || point.line >= lineCount;
+            const moving = movingFrom != null;
             return (
               <li key={point.line}>
                 <p>{pointLabel(point)}</p>
@@ -223,14 +259,24 @@ export function SessionCutBar({
                   type="button"
                   className="ghost-btn"
                   data-testid={`session-cut-point-${point.line}`}
-                  disabled={already || tooSoon}
+                  disabled={tooSoon || (already && point.line !== movingFrom) || point.line === movingFrom}
                   onClick={() => {
+                    if (moving) {
+                      placeMovedCut(point.line);
+                      return;
+                    }
                     setError(null);
                     setNotice("Coupe placée. Chaque partie garde ses notes et son résumé.");
                     onCutAt(point.line);
                   }}
                 >
-                  {already ? "Déjà coupé ici" : "Couper ici"}
+                  {point.line === movingFrom
+                    ? "Coupe actuelle"
+                    : already
+                      ? "Déjà coupé ici"
+                      : moving
+                        ? "Déplacer ici"
+                        : "Couper ici"}
                 </button>
               </li>
             );
@@ -258,14 +304,34 @@ export function SessionCutBar({
                 Coupe {i + 1}
                 {autoCuts && !customized ? " · automatique" : " · à la main"}
               </span>
-              <button
-                type="button"
-                className="ghost-btn"
-                data-testid={`session-cut-remove-${line}`}
-                onClick={() => onRemoveCut(line)}
-              >
-                Retirer cette coupe
-              </button>
+              <span className="session-cut-mark-actions">
+                {onMoveCut ? (
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    data-testid={`session-cut-move-${line}`}
+                    onClick={() => {
+                      setError(null);
+                      setMovingFrom(line);
+                      setShowPoints(true);
+                      setNotice("Choisissez le nouvel endroit de cette coupe.");
+                    }}
+                  >
+                    Déplacer cette coupe
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  data-testid={`session-cut-remove-${line}`}
+                  onClick={() => {
+                    if (movingFrom === line) setMovingFrom(null);
+                    onRemoveCut(line);
+                  }}
+                >
+                  Retirer cette coupe
+                </button>
+              </span>
             </li>
           ))}
         </ul>

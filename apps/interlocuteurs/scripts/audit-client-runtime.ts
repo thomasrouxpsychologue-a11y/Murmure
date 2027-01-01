@@ -551,6 +551,35 @@ async function main() {
     console.log("ok diarization parts keep each span and its exact speaker count");
   }
 
+  {
+    const { expandKeywordSegments, resultForParts, detectPartStarts, splitDiarization } = await import("../src/lib/diarization-parts");
+    const mid = {
+      title: "Tour mixte",
+      createdAt: "2027-01-01T00:00:00.000Z",
+      method: "demo",
+      durationSec: 36,
+      rawSegmentCount: 3,
+      speakers: [
+        { id: "s1", label: "Camille" },
+        { id: "s2", label: "Patient" },
+      ],
+      segments: [
+        { id: "a", speakerId: "s1", start: 0.2, end: 10, text: "Bonjour, on commence la séance et on reprend le travail de la semaine." },
+        { id: "b", speakerId: "s1", start: 10.2, end: 24, text: "On s’arrête là. Au revoir, à bientôt. Bonjour, on reprend aujourd’hui sur le sommeil." },
+        { id: "c", speakerId: "s2", start: 24.2, end: 34, text: "Les nuits sont plus calmes depuis jeudi, et la dispute n’est plus revenue." },
+      ],
+    };
+    const expanded = expandKeywordSegments(mid.segments);
+    assert.ok(expanded.length > mid.segments.length);
+    const starts = detectPartStarts(resultForParts(mid).segments);
+    assert.equal(starts.length, 1);
+    const parts = splitDiarization(mid);
+    assert.equal(parts.length, 2);
+    assert.match(parts[0]!.preview, /Au revoir/);
+    assert.match(parts[1]!.preview, /Bonjour, on reprend aujourd’hui sur le sommeil/);
+    console.log("ok keyword cuts split a turn that ends then starts a session");
+  }
+
   // A failed import stops its other requests and names the failing step.
   const realFetch = globalThis.fetch;
   {
