@@ -104,6 +104,17 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
     });
   }
 
+  function applyMarkerSpan(start: number, end: number) {
+    const found = startsFromMarkers(partResult, start, end, starts);
+    if (!found.ok) {
+      setError(found.error);
+      return;
+    }
+    setError(null);
+    applyStarts(found.starts);
+    setSelected(0);
+  }
+
   async function onPick(file: File | undefined) {
     if (!file || !historyId) return;
     await bindSourceFile(historyId, file);
@@ -192,6 +203,14 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
                 <PartCard
                   key={`${part.startMs}-${part.endMs}`}
                   part={part}
+                  fullText={partResult.segments
+                    .slice(part.fromSegment, parts[part.index + 1]?.fromSegment ?? partResult.segments.length)
+                    .map((seg) => {
+                      const speaker = partResult.speakers.find((s) => s.id === seg.speakerId)?.label ?? "Locuteur";
+                      return `${speaker} — ${seg.text.trim()}`;
+                    })
+                    .filter(Boolean)
+                    .join("\n\n")}
                   ready={ready[part.index] ?? null}
                   locked={locked}
                   onResume={onResume}
@@ -217,7 +236,7 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
 
       <div className="session-cut-markers" data-testid="session-cut-markers">
         <p className="session-parts-lede">
-          Posez un marqueur de début et un marqueur de fin dans le texte. Le passage entre les deux devient une partie.
+          Posez un marqueur de début et un marqueur de fin dans le texte. Dès que les deux sont posés, le passage entre les deux devient une partie distincte.
         </p>
         <p className="status-line" role="status" data-testid="session-marker-status">
           {markerStart == null && markerEnd == null
@@ -250,6 +269,7 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
                     onClick={() => {
                       setMarkerStart(index);
                       setError(null);
+                      if (markerEnd != null) applyMarkerSpan(index, markerEnd);
                     }}
                   >
                     {isStart ? "Début posé" : "Marqueur de début"}
@@ -262,6 +282,7 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
                     onClick={() => {
                       setMarkerEnd(index);
                       setError(null);
+                      if (markerStart != null) applyMarkerSpan(markerStart, index);
                     }}
                   >
                     {isEnd ? "Fin posée" : "Marqueur de fin"}
@@ -278,13 +299,7 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
           disabled={locked || markerStart == null || markerEnd == null}
           onClick={() => {
             if (markerStart == null || markerEnd == null) return;
-            const found = startsFromMarkers(partResult, markerStart, markerEnd, starts);
-            if (!found.ok) {
-              setError(found.error);
-              return;
-            }
-            setError(null);
-            applyStarts(found.starts);
+            applyMarkerSpan(markerStart, markerEnd);
           }}
         >
           Délimiter cette partie
@@ -448,6 +463,7 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
 
 function PartCard({
   part,
+  fullText,
   ready,
   locked,
   onResume,
@@ -455,6 +471,7 @@ function PartCard({
   onMove,
 }: {
   part: DiarizationPart;
+  fullText: string;
   ready: Ready | null;
   locked: boolean;
   onResume: (resume: PartResume) => void;
@@ -473,7 +490,11 @@ function PartCard({
         {count} {interlocuteurWord(count)}
         {names.length ? ` · ${names.join(", ")}` : part.speakerLabels.length ? ` · ${part.speakerLabels.join(", ")}` : ""}
       </p>
-      {part.preview ? <p className="session-part-preview">{part.preview}</p> : null}
+      {fullText ? (
+        <pre className="session-part-preview" data-testid="session-part-full-text">
+          {fullText}
+        </pre>
+      ) : null}
       <div className="session-part-actions">
         {ready ? (
           <a className="ghost-btn" href={ready.url} download={ready.file.name} data-testid="part-audio">

@@ -17,7 +17,15 @@ export const REPORT_TOO_LONG =
   "Ce texte est trop long : Murmure résume au plus 1 000 000 caractères, soit plus de 8 heures d’enregistrement. Découpez-le en plusieurs textes.";
 
 /** Up to this length one request to /api/report writes the whole report. */
-export const DIRECT_MAX_CHARS: Record<ReportKind, number> = { seance: 14_000, reunion: 20_000, dipole: 14_000 };
+export const DIRECT_MAX_CHARS: Record<ReportKind, number> = {
+  resume: 14_000,
+  clinique: 14_000,
+  prochain: 14_000,
+  facture: 14_000,
+  seance: 14_000,
+  reunion: 20_000,
+  dipole: 14_000,
+};
 
 export const isLongReport = (transcript: string, kind: ReportKind) => transcript.trim().length > DIRECT_MAX_CHARS[kind];
 
@@ -93,6 +101,20 @@ export type WriteGroup = {
 
 /** Sections written in separate requests, each short enough for the time budget. */
 export function writeGroups(kind: ReportKind, parts: number): WriteGroup[] {
+  if (kind === "resume") return [{ sections: ["Résumé"], words: 650 }];
+  if (kind === "clinique") {
+    return [
+      { sections: ["Analyse clinique"], words: 650 },
+      { sections: ["Hypothèses"], words: 400 },
+    ];
+  }
+  if (kind === "prochain") return [{ sections: ["Travail pour le prochain patient"], words: 500 }];
+  if (kind === "facture") {
+    return [
+      { sections: ["Date", "Personnes", "Prestation"], words: 400 },
+      { sections: ["Durée", "Montant", "Mentions"], words: 350 },
+    ];
+  }
   if (kind === "dipole") {
     return [
       { sections: ["Résumé"], words: 650 },

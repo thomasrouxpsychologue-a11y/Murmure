@@ -109,6 +109,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
   const [showRaw, setShowRaw] = useState(true);
   const [showDetails, setShowDetails] = useState(false);
   const [selectedPart, setSelectedPart] = useState(0);
+  const [acceptedPart, setAcceptedPart] = useState<number | null>(null);
   const [cutLines, setCutLines] = useState<number[]>([]);
   const [cutsCustomized, setCutsCustomized] = useState(false);
   const [editReport, setEditReport] = useState(false);
@@ -300,12 +301,14 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
     if (!next) return;
     setCutLines(next);
     setCutsCustomized(true);
+    setAcceptedPart(null);
     setReportMd("");
   }
 
   function dropCut(line: number) {
     setCutLines(removeCutLine(activeCuts, line));
     setCutsCustomized(true);
+    setAcceptedPart(null);
     setReportMd("");
   }
 
@@ -314,6 +317,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
     if (!next) return;
     setCutLines(next);
     setCutsCustomized(true);
+    setAcceptedPart(null);
     setReportMd("");
   }
 
@@ -321,6 +325,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
     setCutsCustomized(false);
     setCutLines(autoCutLines(splitSource));
     setSelectedPart(0);
+    setAcceptedPart(null);
     setReportMd("");
   }
 
@@ -328,6 +333,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
     setCutLines(cuts);
     setCutsCustomized(true);
     setSelectedPart(0);
+    setAcceptedPart(null);
     setReportMd("");
   }
 
@@ -441,6 +447,10 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
   }
 
   async function proposeWriting(force: boolean, partIndex?: number) {
+    if (parts && acceptedPart !== (partIndex ?? Math.min(selectedPart, parts.length - 1))) {
+      setExportMsg("Validez d’abord le texte de cette partie.");
+      return;
+    }
     setExportBusy(true);
     setExportMsg(null);
     try {
@@ -550,6 +560,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
           selected={Math.min(selectedPart, parts.length - 1)}
           onSelect={(index) => {
             setSelectedPart(index);
+            setAcceptedPart(null);
             setReportMd("");
           }}
         />
@@ -576,11 +587,14 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
             parts={parts}
             selected={Math.min(selectedPart, parts.length - 1)}
             autoDetected={!cutsCustomized}
+            accepted={acceptedPart === Math.min(selectedPart, parts.length - 1)}
             summarizeBusy={exportBusy}
+            onAccept={() => setAcceptedPart(Math.min(selectedPart, parts.length - 1))}
             onTreatAsSingle={() => {
               setCutLines([]);
               setCutsCustomized(true);
               setSelectedPart(0);
+              setAcceptedPart(null);
               setReportMd("");
             }}
             onSummarize={(index) => void proposeWriting(true, index)}
@@ -681,12 +695,19 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
 
       {notesFirst ? notesSection : null}
 
-      <ReportKindPicker
-        value={reportKind}
-        onChange={onKindChange}
-        disabled={exportBusy}
-        legend="Plan de rédaction ChatGPT"
-      />
+      {parts && acceptedPart !== Math.min(selectedPart, parts.length - 1) ? (
+        <p className="pipeline-note" data-testid="session-part-need-ok">
+          Relisez tout le texte de la partie {Math.min(selectedPart, parts.length - 1) + 1}, puis
+          validez-le. L’analyse sera proposée ensuite, seulement sur cette partie.
+        </p>
+      ) : (
+        <ReportKindPicker
+          value={reportKind}
+          onChange={onKindChange}
+          disabled={exportBusy}
+          legend={parts ? "Analyse de cette partie" : "Plan de rédaction ChatGPT"}
+        />
+      )}
 
       <div className="summary-block result-propose">
         <h2>Résultat proposé — {tpl.label}</h2>
@@ -748,7 +769,11 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
           type="button"
           className="solid-btn"
           onClick={() => void proposeWriting(true)}
-          disabled={exportBusy || !transcript.trim()}
+          disabled={
+            exportBusy ||
+            !transcript.trim() ||
+            Boolean(parts && acceptedPart !== Math.min(selectedPart, parts.length - 1))
+          }
         >
           {exportBusy
             ? "ChatGPT rédige…"

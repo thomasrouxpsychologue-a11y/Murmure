@@ -15,7 +15,9 @@ type Props = {
   parts: SessionPart[];
   selected: number;
   saved?: boolean[];
+  accepted?: boolean;
   onTreatAsSingle?: () => void;
+  onAccept?: () => void;
   onSummarize?: (index: number) => void;
   summarizeBusy?: boolean;
   autoDetected?: boolean;
@@ -69,12 +71,14 @@ export function SessionPartTabs({ parts, selected, saved, onSelect }: TabProps) 
   );
 }
 
-/** The chosen session, with its own formatted notes and speakers. */
+/** The chosen session, with its full text, then analysis once the text is accepted. */
 export function SessionPartsPanel({
   parts,
   selected,
   saved,
+  accepted,
   onTreatAsSingle,
+  onAccept,
   onSummarize,
   summarizeBusy,
   autoDetected,
@@ -85,6 +89,7 @@ export function SessionPartsPanel({
   if (!part) return null;
   const notes = parseNotes(part.text);
   const done = Boolean(saved?.[index]);
+  const fullText = part.text.trim();
   return (
     <section className="session-parts" aria-label="Parties de la diarisation">
       <header className="session-parts-head">
@@ -95,7 +100,7 @@ export function SessionPartsPanel({
           {n} parties distinctes — notes, locuteurs et compte rendu séparés
         </h2>
         <p className="pipeline-note">
-          Les onglets en haut ouvrent chaque partie. Les textes ne sont pas mélangés.
+          Les onglets en haut ouvrent chaque partie. Chaque partie montre tout son texte.
         </p>
         {onTreatAsSingle ? (
           <button type="button" className="ghost-btn" onClick={onTreatAsSingle}>
@@ -118,7 +123,17 @@ export function SessionPartsPanel({
             {done ? <span> · enregistrée</span> : null}
           </p>
           <div className="session-part-actions">
-            {onSummarize ? (
+            {onAccept && !accepted ? (
+              <button
+                type="button"
+                className="solid-btn"
+                data-testid="session-part-accept"
+                onClick={onAccept}
+              >
+                OK, ce texte est bon
+              </button>
+            ) : null}
+            {accepted && onSummarize ? (
               <button
                 type="button"
                 className="solid-btn"
@@ -126,11 +141,26 @@ export function SessionPartsPanel({
                 disabled={summarizeBusy}
                 onClick={() => onSummarize(index)}
               >
-                {summarizeBusy ? "Rédaction…" : "Rédiger le résumé"}
+                {summarizeBusy ? "Rédaction…" : "Lancer l’analyse choisie"}
               </button>
             ) : null}
           </div>
         </div>
+        <div className="session-part-full-wrap">
+          <p className="session-part-full-kicker">Texte intégral de la partie {index + 1}</p>
+          <pre className="session-part-full" data-testid="session-part-full-text">
+            {fullText}
+          </pre>
+        </div>
+        {accepted ? (
+          <p className="status-line" role="status" data-testid="session-part-accepted">
+            Texte de la partie {index + 1} validé. Choisissez une analyse : elle ne lit que ce texte.
+          </p>
+        ) : (
+          <p className="pipeline-note">
+            Relisez tout le texte de cette partie. S’il est bon, validez-le pour proposer une analyse.
+          </p>
+        )}
         <NotesView
           notes={notes}
           fallbackTitle={part.title}
