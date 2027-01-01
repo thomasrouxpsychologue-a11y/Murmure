@@ -428,6 +428,24 @@ async function main() {
   const { holdSpeakerCount } = await import("../src/lib/speaker-lock");
   assert.equal(countSpeakerVoices([]), 1);
   assert.equal(countSpeakerVoices([[1, 0], [0.99, 0.01], [0, 1], [0.02, 0.98]]), 2);
+  // Two clips of one quieter voice can sit near 0.40: still one person, not two.
+  const quiet = [0, 0.4, Math.sqrt(1 - 0.4 * 0.4)];
+  assert.equal(countSpeakerVoices([[1, 0, 0], [0.99, 0.1, 0], [0, 1, 0], quiet, [0.98, 0.05, 0]]), 2);
+  // The same near clips of a third voice still count as that third person.
+  const third = [0, 0, 0.4, Math.sqrt(1 - 0.4 * 0.4)];
+  assert.equal(countSpeakerVoices([[1, 0, 0, 0], [0.99, 0.08, 0, 0], [0, 1, 0, 0], [0.05, 0.99, 0, 0], [0, 0, 1, 0], third]), 3);
+  // Two short clips of the second voice can match only around 0.24: still two people, not three.
+  const faint = (v: number[]) => {
+    const n = Math.hypot(...v);
+    return v.map((x) => x / n);
+  };
+  assert.equal(countSpeakerVoices([
+    [1, 0, 0, 0],
+    [0.99, 0.08, 0, 0],
+    [0.98, 0.05, 0.04, 0],
+    faint([0.06, 0.12, 1, 0]),
+    faint([0.04, 1, 0.12, 0.05]),
+  ]), 2);
   const { searchRanges } = await import("../src/lib/voice-refs");
   const shortRanges = searchRanges(40 * 16000);
   assert.ok(shortRanges.length >= 1 && shortRanges.every((r) => r.to - r.from >= 3.5 * 16000), "short recordings still yield voice clips");
