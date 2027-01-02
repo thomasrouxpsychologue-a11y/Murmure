@@ -419,13 +419,22 @@ function snapNameCut(lines: string[], cut: number): number {
 function findNameCuts(lines: string[]): number[] {
   const turns = speakerTurns(lines);
   if (turns.length < 4) return [];
+  const rightNamesAt: string[][] = Array.from({ length: turns.length }, () => []);
+  let rightAcc: string[] = [];
+  for (let i = turns.length - 1; i >= 0; i--) {
+    rightAcc = namedSpeakers([turns[i]!.speaker, ...rightAcc]);
+    rightNamesAt[i] = rightAcc;
+  }
   const cuts: number[] = [];
   let from = 0;
+  let leftNames: string[] = [];
+  let leftBuilt = 0;
   for (let k = 2; k <= turns.length - 2; k++) {
-    const leftTurns = turns.slice(from, k);
-    const rightTurns = turns.slice(k);
-    const leftNames = namedSpeakers(leftTurns.map((t) => t.speaker));
-    const rightNames = namedSpeakers(rightTurns.map((t) => t.speaker));
+    while (leftBuilt < k) {
+      leftNames = namedSpeakers([...leftNames, turns[leftBuilt]!.speaker]);
+      leftBuilt++;
+    }
+    const rightNames = rightNamesAt[k] ?? [];
     if (!leftNames.length || !rightNames.length) continue;
     if (namesOverlap(leftNames, rightNames)) continue;
     const at = snapNameCut(lines, turns[k]!.line);
@@ -434,6 +443,8 @@ function findNameCuts(lines: string[]): number[] {
     if (!substantial(left) || !substantial(right)) continue;
     cuts.push(at);
     from = k;
+    leftNames = [];
+    leftBuilt = k;
   }
   return cuts;
 }
@@ -753,9 +764,15 @@ export function normalizeSessionSource(src: string): string {
   return src.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").trim();
 }
 
+let splitSourceIn = "";
+let splitSourceOut = "";
+
 /** Source used for automatic cuts, manual cuts and the displayed parts. */
 export function sessionSplitSource(src: string): string {
-  return prepareKeywordSource(src);
+  if (src === splitSourceIn) return splitSourceOut;
+  splitSourceIn = src;
+  splitSourceOut = prepareKeywordSource(src);
+  return splitSourceOut;
 }
 
 export function autoCutLines(src: string): number[] {

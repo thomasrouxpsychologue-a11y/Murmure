@@ -281,7 +281,8 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
   }
 
   const splitSource = sourceForSplit({ diarizationMd, transcript });
-  const split = splitSessions(splitSource);
+  const split = useMemo(() => splitSessions(splitSource), [splitSource]);
+  const canRestoreAuto = useMemo(() => autoCutLines(splitSource).length > 0, [splitSource]);
   const customParts = cutsCustomized ? partsFromCutLines(splitSource, cutLines) : null;
   const parts =
     customParts && customParts.length > 1
@@ -571,7 +572,7 @@ export function EntryDetail({ entry, onSave, onDelete, onBack, onCreated }: Prop
           cutLines={activeCuts}
           autoCuts={Boolean(!cutsCustomized && split.multiple)}
           customized={cutsCustomized}
-          canRestoreAuto={autoCutLines(splitSource).length > 0}
+          canRestoreAuto={canRestoreAuto}
           onCutAt={placeCut}
           onRemoveCut={dropCut}
           onMoveCut={moveCut}
