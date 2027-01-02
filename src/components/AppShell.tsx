@@ -934,6 +934,17 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
   const writeSlice = draft ? writingSlice(draft) : null;
   const tooLong = reportWritingSource(writeSlice?.transcript ?? "", writeSlice?.markdown).length > REPORT_MAX_CHARS;
   const partsNow = multiParts(draft);
+  const draftSplitSource = useMemo(
+    () =>
+      draftTranscript === undefined
+        ? ""
+        : sourceForSplit({ diarizationMd: draftMd, transcript: draftTranscript }),
+    [draftMd, draftTranscript],
+  );
+  const draftAutoCutCount = useMemo(
+    () => (draftSplitSource ? autoCutLines(draftSplitSource).length : 0),
+    [draftSplitSource],
+  );
 
   return (
     <div className={`shell shell-${surface}`}>
@@ -1064,11 +1075,11 @@ export function AppShell({ surface = "mobile" }: AppShellProps) {
                   ) : null}
                   <p className="pipeline-step-label">2 — Texte (intégral)</p>
                   <SessionCutBar
-                    source={draftSource(draft)}
+                    source={draftSplitSource}
                     cutLines={currentCutLines(draft)}
                     autoCuts={Boolean(draft.parts && draft.parts.length > 1 && !draft.cutsCustomized)}
                     customized={Boolean(draft.cutsCustomized)}
-                    canRestoreAuto={autoCutLines(draftSource(draft)).length > 0}
+                    canRestoreAuto={draftAutoCutCount > 0}
                     onCutAt={placeCut}
                     onRemoveCut={dropCut}
                     onMoveCut={moveCut}

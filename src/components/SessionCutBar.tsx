@@ -9,7 +9,6 @@ import {
   findCutByClock,
   findCutByPassage,
   listNarrationPoints,
-  turnFullText,
   type NarrationPoint,
 } from "../lib/session-parts";
 
@@ -67,6 +66,13 @@ export function SessionCutBar({
   const [markerEnd, setMarkerEnd] = useState<number | null>(null);
   const [markerShown, setMarkerShown] = useState(PAGE);
   const points = useMemo(() => listNarrationPoints(source), [source]);
+  const turnTexts = useMemo(() => {
+    const lines = source.replace(/\r\n?/g, "\n").split("\n");
+    return points.map((point, index) => {
+      const end = points[index + 1]?.line ?? lines.length;
+      return lines.slice(Math.max(0, point.line), end).join("\n").trim();
+    });
+  }, [points, source]);
   const lineCount = source.replace(/\r\n?/g, "\n").split("\n").length;
 
   function applyLookup(result: ReturnType<typeof findCutByClock>) {
@@ -313,7 +319,7 @@ export function SessionCutBar({
               }`}
         </p>
         <ol className="session-marker-text" data-testid="session-marker-text">
-          {points.slice(0, markerShown).map((point) => {
+          {points.slice(0, markerShown).map((point, index) => {
             const isStart = markerStart === point.line;
             const isEnd = markerEnd === point.line;
             const inside =
@@ -331,7 +337,7 @@ export function SessionCutBar({
                 <p>
                   {isStart ? <span className="session-marker-flag">Début · </span> : null}
                   {isEnd ? <span className="session-marker-flag">Fin · </span> : null}
-                  {pointLabel(point, turnFullText(source, point.line))}
+                  {pointLabel(point, turnTexts[index])}
                 </p>
                 <span className="session-cut-mark-actions">
                   <button
