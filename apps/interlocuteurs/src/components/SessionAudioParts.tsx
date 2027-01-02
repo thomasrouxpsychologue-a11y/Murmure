@@ -127,6 +127,20 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
     setSelected(0);
   }
 
+  /** An end after the previous end closes the current selection. The old start must not stay attached. */
+  function placeEndMarker(index: number) {
+    setError(null);
+    if (markerEnd != null && index > markerEnd) {
+      setMarkerStart(null);
+      setMarkerEnd(index);
+      applyEndMarker(index);
+      return;
+    }
+    setMarkerEnd(index);
+    if (markerStart != null) applyMarkerSpan(markerStart, index);
+    else applyEndMarker(index);
+  }
+
   /** A start after the previous end opens the next part. The old end must not stay attached. */
   function placeStartMarker(index: number) {
     setError(null);
@@ -299,12 +313,7 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
                     className={isEnd ? "solid-btn" : "ghost-btn"}
                     data-testid={`session-marker-end-${index}`}
                     disabled={locked}
-                    onClick={() => {
-                      setMarkerEnd(index);
-                      setError(null);
-                      if (markerStart != null) applyMarkerSpan(markerStart, index);
-                      else applyEndMarker(index);
-                    }}
+                    onClick={() => placeEndMarker(index)}
                   >
                     {isEnd ? "Fin posée" : "Marqueur de fin"}
                   </button>
