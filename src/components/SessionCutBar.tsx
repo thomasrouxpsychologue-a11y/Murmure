@@ -119,6 +119,20 @@ export function SessionCutBar({
     onCutInto?.(found.cuts, found.cuts.length + 1);
   }
 
+  /** A start after the previous end opens the next part. The old end must not stay attached. */
+  function placeStartMarker(line: number) {
+    setError(null);
+    if (markerEnd != null && line > markerEnd) {
+      setMarkerStart(line);
+      setMarkerEnd(null);
+      setNotice("Marqueur de début de la partie suivante posé dans le texte.");
+      return;
+    }
+    setMarkerStart(line);
+    if (markerEnd != null) applyMarkers(line, markerEnd);
+    else setNotice("Marqueur de début posé dans le texte.");
+  }
+
   function placeMovedCut(line: number) {
     if (movingFrom == null || !onMoveCut) return;
     if (line === movingFrom) {
@@ -310,12 +324,7 @@ export function SessionCutBar({
                     type="button"
                     className={isStart ? "solid-btn" : "ghost-btn"}
                     data-testid={`session-marker-start-${point.line}`}
-                    onClick={() => {
-                      setMarkerStart(point.line);
-                      setError(null);
-                      if (markerEnd != null) applyMarkers(point.line, markerEnd);
-                      else setNotice("Marqueur de début posé dans le texte.");
-                    }}
+                    onClick={() => placeStartMarker(point.line)}
                   >
                     {isStart ? "Début posé" : "Marqueur de début"}
                   </button>
