@@ -127,6 +127,18 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
     setSelected(0);
   }
 
+  /** A start after the previous end opens the next part. The old end must not stay attached. */
+  function placeStartMarker(index: number) {
+    setError(null);
+    if (markerEnd != null && index > markerEnd) {
+      setMarkerStart(index);
+      setMarkerEnd(null);
+      return;
+    }
+    setMarkerStart(index);
+    if (markerEnd != null) applyMarkerSpan(index, markerEnd);
+  }
+
   async function onPick(file: File | undefined) {
     if (!file || !historyId) return;
     await bindSourceFile(historyId, file);
@@ -278,11 +290,7 @@ export function SessionAudioParts({ historyId, result, busy, onResume }: Props) 
                     className={isStart ? "solid-btn" : "ghost-btn"}
                     data-testid={`session-marker-start-${index}`}
                     disabled={locked}
-                    onClick={() => {
-                      setMarkerStart(index);
-                      setError(null);
-                      if (markerEnd != null) applyMarkerSpan(index, markerEnd);
-                    }}
+                    onClick={() => placeStartMarker(index)}
                   >
                     {isStart ? "Début posé" : "Marqueur de début"}
                   </button>
