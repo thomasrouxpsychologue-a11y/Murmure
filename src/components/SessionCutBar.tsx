@@ -119,6 +119,20 @@ export function SessionCutBar({
     onCutInto?.(found.cuts, found.cuts.length + 1);
   }
 
+  /** An end after the previous end closes the current selection. The old start must not stay attached. */
+  function placeEndMarker(line: number) {
+    setError(null);
+    if (markerEnd != null && line > markerEnd) {
+      setMarkerStart(null);
+      setMarkerEnd(line);
+      applyEndMarker(line);
+      return;
+    }
+    setMarkerEnd(line);
+    if (markerStart != null) applyMarkers(markerStart, line);
+    else applyEndMarker(line);
+  }
+
   /** A start after the previous end opens the next part. The old end must not stay attached. */
   function placeStartMarker(line: number) {
     setError(null);
@@ -332,12 +346,7 @@ export function SessionCutBar({
                     type="button"
                     className={isEnd ? "solid-btn" : "ghost-btn"}
                     data-testid={`session-marker-end-${point.line}`}
-                    onClick={() => {
-                      setMarkerEnd(point.line);
-                      setError(null);
-                      if (markerStart != null) applyMarkers(markerStart, point.line);
-                      else applyEndMarker(point.line);
-                    }}
+                    onClick={() => placeEndMarker(point.line)}
                   >
                     {isEnd ? "Fin posée" : "Marqueur de fin"}
                   </button>
